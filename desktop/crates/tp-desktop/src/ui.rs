@@ -10,6 +10,63 @@ use gpui_kit::{
 use std::rc::Rc;
 use tp_core::ProfileColor;
 
+/// Tracks pending model -> GPUI `InputState`/`TextareaState` synchronization
+/// when async handlers mutate input-backed fields without `&mut Window`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingInputSync {
+    pending: bool,
+    syncing: bool,
+}
+
+impl PendingInputSync {
+    /// Queue a model -> widget sync for the next render pass.
+    pub fn mark_pending(&mut self) {
+        self.pending = true;
+    }
+
+    /// Clear any queued widget sync (e.g. when widget was updated directly).
+    pub fn clear_pending(&mut self) {
+        self.pending = false;
+    }
+
+    /// Reset both pending and syncing flags (e.g. on modal or profile reset).
+    pub fn reset(&mut self) {
+        self.pending = false;
+        self.syncing = false;
+    }
+
+    /// Whether a model -> widget sync is currently queued.
+    pub const fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    /// Whether a programmatic `set_value` sync is currently in progress.
+    pub const fn is_syncing(&self) -> bool {
+        self.syncing
+    }
+
+    /// Whether input change listeners should ignore events (during an active
+    /// programmatic `set_value` or while a queued sync has not yet flushed).
+    pub const fn should_ignore_change(&self) -> bool {
+        self.syncing || self.pending
+    }
+
+    /// Consume the pending flag and return `true` iff a sync was queued.
+    pub fn take_pending(&mut self) -> bool {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Mark programmatic `set_value` sync started.
+    pub fn begin_sync(&mut self) {
+        self.syncing = true;
+    }
+
+    /// Mark programmatic `set_value` sync finished.
+    pub fn end_sync(&mut self) {
+        self.syncing = false;
+    }
+}
+
 /// 13px at 100% scale (scales with window rem size).
 #[inline]
 pub fn text_secondary_size() -> Rems {
@@ -524,5 +581,36 @@ mod tests {
             assert_ne!(style.active_fg, style.inactive_fg);
             assert_ne!(style.inactive_hover_bg, style.container_bg);
         }
+    }
+
+    #[test]
+    fn pending_input_sync_tracks_queued_and_active_sync_transitions() {
+        let mut sync = PendingInputSync::default();
+        assert!(!sync.is_pending());
+        assert!(!sync.is_syncing());
+        assert!(!sync.should_ignore_change());
+        assert!(!sync.take_pending());
+
+        sync.mark_pending();
+        assert!(sync.is_pending());
+        assert!(sync.should_ignore_change());
+
+        assert!(sync.take_pending());
+        assert!(!sync.is_pending());
+        assert!(!sync.take_pending());
+
+        sync.begin_sync();
+        assert!(sync.is_syncing());
+        assert!(sync.should_ignore_change());
+        sync.end_sync();
+        assert!(!sync.is_syncing());
+        assert!(!sync.should_ignore_change());
+
+        sync.mark_pending();
+        sync.begin_sync();
+        sync.reset();
+        assert!(!sync.is_pending());
+        assert!(!sync.is_syncing());
+        assert!(!sync.should_ignore_change());
     }
 }

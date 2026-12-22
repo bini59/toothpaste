@@ -1397,8 +1397,7 @@ impl DesktopShell {
             |this, entity, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change)
                     && this.chat_state.memory_modal.loaded
-                    && !this.chat_state.memory_modal.syncing_input
-                    && !this.chat_state.memory_modal.pending_input_sync
+                    && !this.chat_state.memory_modal.input_sync.should_ignore_change()
                 {
                     this.chat_state.memory_modal.content = entity.read(cx).value().to_string();
                     this.chat_state.memory_modal.notice = None;
@@ -1502,8 +1501,7 @@ impl DesktopShell {
                     this.submit_chat_composer(window, cx);
                 }
                 InputEvent::Change
-                    if !this.chat_state.syncing_composer_input
-                        && !this.chat_state.pending_composer_sync =>
+                    if !this.chat_state.composer_sync.should_ignore_change() =>
                 {
                     let value = entity.read(cx).value().to_string();
                     this.save_active_chat_draft_text(value);
@@ -2532,7 +2530,7 @@ impl DesktopShell {
                         self.chat_state.memory_modal.max_length = mem.max_length;
                         self.chat_state.memory_modal.updated_at = mem.updated_at;
                         self.chat_state.memory_modal.updated_by = mem.updated_by;
-                        self.chat_state.memory_modal.pending_input_sync = true;
+                        self.chat_state.memory_modal.input_sync.mark_pending();
                         self.sync_pending_chat_memory_input(window, cx);
                     }
                     Err(err) => {
@@ -2563,7 +2561,7 @@ impl DesktopShell {
                         self.chat_state.memory_modal.updated_by = saved.updated_by;
                         self.chat_state.memory_modal.notice =
                             Some("프로젝트 메모리를 저장했어요.".to_string());
-                        self.chat_state.memory_modal.pending_input_sync = true;
+                        self.chat_state.memory_modal.input_sync.mark_pending();
                         self.sync_pending_chat_memory_input(window, cx);
                     }
                     Err(err) => {
@@ -2783,7 +2781,7 @@ impl DesktopShell {
                             self.chat_state.memory_modal.max_length = promoted.max_length;
                             self.chat_state.memory_modal.updated_at = promoted.updated_at;
                             self.chat_state.memory_modal.updated_by = promoted.updated_by;
-                            self.chat_state.memory_modal.pending_input_sync = true;
+                            self.chat_state.memory_modal.input_sync.mark_pending();
                             self.sync_pending_chat_memory_input(window, cx);
                         }
                     }
@@ -3175,7 +3173,7 @@ impl DesktopShell {
                             self.chat_state.active_draft_key = None;
                             self.chat_state.draft_attachments.clear();
                             self.chat_state.draft_images.clear();
-                            self.chat_state.pending_composer_sync = true;
+                            self.chat_state.composer_sync.mark_pending();
                         }
                     }
                     self.chat_state
@@ -4178,7 +4176,7 @@ impl DesktopShell {
                         }
                         self.monitoring_state.mark_modal_open = false;
                         self.monitoring_state.mark_error = None;
-                        self.monitoring_state.pending_clear_mark_input = true;
+                        self.monitoring_state.mark_input_sync.mark_pending();
                         self.monitoring_state.metrics_tab = MetricsSubTab::Comparison;
                         self.select_comparison_marker(marker_id, cx);
                         self.fetch_metrics_data(cx);
@@ -4499,6 +4497,8 @@ impl DesktopShell {
         self.gardener_dismiss_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.tickets_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.dev_port_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.blocked_reply_input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -6260,15 +6260,14 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.chat_state.pending_composer_sync {
+        if !self.chat_state.composer_sync.take_pending() {
             return;
         }
-        self.chat_state.pending_composer_sync = false;
         let target_text = self.chat_state.active_draft_text();
-        self.chat_state.syncing_composer_input = true;
+        self.chat_state.composer_sync.begin_sync();
         self.chat_composer_input
             .update(cx, |input, cx| input.set_value(target_text, window, cx));
-        self.chat_state.syncing_composer_input = false;
+        self.chat_state.composer_sync.end_sync();
     }
 
     pub(crate) fn select_chat_project(
@@ -6302,7 +6301,7 @@ impl DesktopShell {
             self.chat_state.main_conversation_id = None;
             if !self.chat_state.conversation_search_query.is_empty() {
                 self.chat_state.conversation_search_query.clear();
-                self.chat_state.pending_clear_search_input = true;
+                self.chat_state.search_input_sync.mark_pending();
             }
             self.chat_state.new_draft_mode = false;
             self.chat_state.thread = None;
@@ -6424,15 +6423,14 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.chat_state.memory_modal.pending_input_sync {
+        if !self.chat_state.memory_modal.input_sync.take_pending() {
             return;
         }
-        self.chat_state.memory_modal.pending_input_sync = false;
         let content = self.chat_state.memory_modal.content.clone();
-        self.chat_state.memory_modal.syncing_input = true;
+        self.chat_state.memory_modal.input_sync.begin_sync();
         self.chat_memory_input
             .update(cx, |input, cx| input.set_value(content, window, cx));
-        self.chat_state.memory_modal.syncing_input = false;
+        self.chat_state.memory_modal.input_sync.end_sync();
     }
 
     pub(crate) fn open_chat_memory_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6453,11 +6451,11 @@ impl DesktopShell {
         self.chat_state.memory_modal.updated_by = None;
         self.chat_state.memory_modal.error = None;
         self.chat_state.memory_modal.notice = None;
-        self.chat_state.memory_modal.pending_input_sync = false;
-        self.chat_state.memory_modal.syncing_input = true;
+        self.chat_state.memory_modal.input_sync.clear_pending();
+        self.chat_state.memory_modal.input_sync.begin_sync();
         self.chat_memory_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.chat_state.memory_modal.syncing_input = false;
+        self.chat_state.memory_modal.input_sync.end_sync();
         let tx = self.event_tx.clone();
         let pid = project_id.clone();
         self.runtime.spawn(async move {
@@ -7164,10 +7162,10 @@ impl DesktopShell {
                         self.chat_state.drafts.clear(&key);
                     }
                     self.chat_state.send_error = None;
-                    self.chat_state.syncing_composer_input = true;
+                    self.chat_state.composer_sync.begin_sync();
                     self.chat_composer_input
                         .update(cx, |input, cx| input.set_value("", window, cx));
-                    self.chat_state.syncing_composer_input = false;
+                    self.chat_state.composer_sync.end_sync();
                     self.open_btw_panel(window, cx);
                 }
                 MainComposerBtwAction::OpenAndSend(question) => {
@@ -7178,10 +7176,10 @@ impl DesktopShell {
                         self.chat_state.drafts.clear(&key);
                     }
                     self.chat_state.send_error = None;
-                    self.chat_state.syncing_composer_input = true;
+                    self.chat_state.composer_sync.begin_sync();
                     self.chat_composer_input
                         .update(cx, |input, cx| input.set_value("", window, cx));
-                    self.chat_state.syncing_composer_input = false;
+                    self.chat_state.composer_sync.end_sync();
                     self.open_btw_panel(window, cx);
                     self.send_btw_question(question, cx);
                 }
@@ -7258,12 +7256,12 @@ impl DesktopShell {
                         res.is_ok(),
                     );
                     if should_clear_active {
-                        shell.chat_state.pending_composer_sync = false;
-                        shell.chat_state.syncing_composer_input = true;
+                        shell.chat_state.composer_sync.clear_pending();
+                        shell.chat_state.composer_sync.begin_sync();
                         shell
                             .chat_composer_input
                             .update(cx, |input, cx| input.set_value("", window, cx));
-                        shell.chat_state.syncing_composer_input = false;
+                        shell.chat_state.composer_sync.end_sync();
                         shell.chat_state.draft_attachments.clear();
                         shell.chat_state.draft_images.clear();
                     }
@@ -7322,12 +7320,12 @@ impl DesktopShell {
                             succeeded,
                         );
                         if should_clear_active {
-                            shell.chat_state.pending_composer_sync = false;
-                            shell.chat_state.syncing_composer_input = true;
+                            shell.chat_state.composer_sync.clear_pending();
+                            shell.chat_state.composer_sync.begin_sync();
                             shell
                                 .chat_composer_input
                                 .update(cx, |input, cx| input.set_value("", window, cx));
-                            shell.chat_state.syncing_composer_input = false;
+                            shell.chat_state.composer_sync.end_sync();
                             shell.chat_state.draft_attachments.clear();
                             shell.chat_state.draft_images.clear();
                         } else if !succeeded {
@@ -8294,7 +8292,7 @@ impl DesktopShell {
 
     pub(crate) fn clear_chat_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chat_state.conversation_search_query.clear();
-        self.chat_state.pending_clear_search_input = false;
+        self.chat_state.search_input_sync.clear_pending();
         self.chat_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
@@ -10316,21 +10314,16 @@ impl DesktopShell {
         });
         cx.notify();
     }
-}
-
-impl Render for DesktopShell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sync_pending_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(draft) = self.automations_state.pending_hydrate_draft.take() {
             self.routine_inputs
                 .hydrate_from_draft(&draft, &mut self.automations_state.form, window, cx);
         }
-        if self.monitoring_state.pending_clear_mark_input {
-            self.monitoring_state.pending_clear_mark_input = false;
+        if self.monitoring_state.mark_input_sync.take_pending() {
             self.monitoring_mark_label_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
-        if self.chat_state.pending_clear_search_input {
-            self.chat_state.pending_clear_search_input = false;
+        if self.chat_state.search_input_sync.take_pending() {
             self.chat_search_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
@@ -10338,6 +10331,12 @@ impl Render for DesktopShell {
         self.sync_pending_onboard_repo_inputs(window, cx);
         self.sync_pending_chat_composer(window, cx);
         self.sync_pending_chat_memory_input(window, cx);
+    }
+}
+
+impl Render for DesktopShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pending_inputs(window, cx);
         if matches!(
             self.route,
             NavRoute::Project {
@@ -12487,7 +12486,7 @@ fn finalize_chat_drafts_for_session_switch(
     composer_text: &str,
     deleted_profile_id: Option<&str>,
 ) {
-    if !chat_state.pending_composer_sync
+    if !chat_state.composer_sync.is_pending()
         && let Some(prev_key) = chat_state.active_draft_key.clone()
         && deleted_profile_id != Some(prev_key.profile_id.as_str())
     {
@@ -13794,7 +13793,7 @@ mod tests {
         // Normal switch preserves p1's composer draft.
         let mut state = ChatViewState::default();
         state.active_draft_key = Some(p1_key.clone());
-        state.pending_composer_sync = false;
+        state.composer_sync.clear_pending();
         state
             .drafts
             .save_composer(p2_key.clone(), "keep p2".to_string(), Vec::new());
@@ -13812,7 +13811,7 @@ mod tests {
 
         // PR #444: Deleting active profile p1 must not re-save p1's composer text and must drop all p1 drafts.
         state.active_draft_key = Some(p1_key.clone());
-        state.pending_composer_sync = false;
+        state.composer_sync.clear_pending();
         finalize_chat_drafts_for_session_switch(&mut state, "deleted p1 draft", Some("p1"));
         assert!(state.drafts.get(&p1_key).is_none());
         assert_eq!(

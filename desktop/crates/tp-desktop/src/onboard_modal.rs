@@ -1,6 +1,6 @@
 use crate::shell::{DesktopShell, ProjectTab, SettingsCallback, ShellAsyncEvent};
 use crate::theme::TpTheme;
-use crate::ui::{PillTone, pill_badge, text_secondary_size};
+use crate::ui::{PendingInputSync, PillTone, pill_badge, text_secondary_size};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -212,8 +212,7 @@ pub struct OnboardModalState {
     pub clone_poll_abort: Option<AbortHandle>,
     pub repo_req: RequestSlot<()>,
     pub repo_error: Option<String>,
-    pub pending_repo_inputs_sync: bool,
-    pub syncing_repo_inputs: bool,
+    pub repo_inputs_sync: PendingInputSync,
     pub create_owner: String,
     pub create_name: String,
     pub create_desc: String,
@@ -368,7 +367,7 @@ impl OnboardModalState {
         self.repo_path.clear();
         self.clone_job = None;
         self.repo_search.clear();
-        self.pending_repo_inputs_sync = false;
+        self.repo_inputs_sync.clear_pending();
         self.reset_repo_check();
         self.inputs
             .repo_name
@@ -545,7 +544,7 @@ impl DesktopShell {
                 if matches!(ev, InputEvent::Change) {
                     let val = entity.read(cx).value().to_string();
                     if let Some(m) = this.onboard_modal.as_mut()
-                        && !m.syncing_repo_inputs
+                        && !m.repo_inputs_sync.should_ignore_change()
                         && m.repo_name != val
                     {
                         m.repo_name = val;
@@ -569,7 +568,7 @@ impl DesktopShell {
             |this, entity, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change)
                     && let Some(m) = this.onboard_modal.as_mut()
-                    && !m.syncing_repo_inputs
+                    && !m.repo_inputs_sync.should_ignore_change()
                 {
                     let val = entity.read(cx).value().to_string();
                     if m.repo_desc != val {
@@ -584,7 +583,7 @@ impl DesktopShell {
             |this, entity, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change)
                     && let Some(m) = this.onboard_modal.as_mut()
-                    && !m.syncing_repo_inputs
+                    && !m.repo_inputs_sync.should_ignore_change()
                 {
                     let val = entity.read(cx).value().to_string();
                     if m.repo_path != val {
@@ -674,8 +673,7 @@ impl DesktopShell {
             clone_poll_abort: None,
             repo_req: RequestSlot::default(),
             repo_error: None,
-            pending_repo_inputs_sync: false,
-            syncing_repo_inputs: false,
+            repo_inputs_sync: PendingInputSync::default(),
             create_owner: String::new(),
             create_name: String::new(),
             create_desc: String::new(),
@@ -790,14 +788,13 @@ impl DesktopShell {
         let Some(m) = self.onboard_modal.as_mut() else {
             return;
         };
-        if !m.pending_repo_inputs_sync {
+        if !m.repo_inputs_sync.take_pending() {
             return;
         }
-        m.pending_repo_inputs_sync = false;
         let repo_name = m.repo_name.clone();
         let repo_desc = m.repo_desc.clone();
         let repo_path = m.repo_path.clone();
-        m.syncing_repo_inputs = true;
+        m.repo_inputs_sync.begin_sync();
         if m.inputs.repo_name.read(cx).value().as_ref() != repo_name.as_str() {
             m.inputs
                 .repo_name
@@ -813,7 +810,7 @@ impl DesktopShell {
                 .repo_path
                 .update(cx, |s, cx| s.set_value(repo_path, window, cx));
         }
-        m.syncing_repo_inputs = false;
+        m.repo_inputs_sync.end_sync();
     }
 
     pub(crate) fn reconcile_onboard_modal_draft(&mut self) {
@@ -1299,7 +1296,7 @@ impl DesktopShell {
                         match res {
                             Ok(job) => {
                                 m.repo_path = job.path.clone();
-                                m.pending_repo_inputs_sync = true;
+                                m.repo_inputs_sync.mark_pending();
                                 let path = job.path.clone();
                                 let id = job.id;
                                 let status = job.status.clone();
@@ -1368,7 +1365,7 @@ impl DesktopShell {
                                     }
                                     m.clone_poll_abort = None;
                                     m.repo_path = job.path.clone();
-                                    m.pending_repo_inputs_sync = true;
+                                    m.repo_inputs_sync.mark_pending();
                                     m.clone_job = Some(job);
                                     is_done
                                 };
@@ -3244,7 +3241,7 @@ fn render_step_repos(
                                             m.pending_default = sug.is_default;
                                             m.repo_path.clear();
                                             m.clone_job = None;
-                                            m.pending_repo_inputs_sync = false;
+                                            m.repo_inputs_sync.clear_pending();
                                             m.reset_repo_check();
                                             m.inputs.repo_name.update(cx, |s, cx| {
                                                 s.set_value(sug.name.clone(), window, cx)
@@ -3437,7 +3434,7 @@ fn render_step_repos(
                                     m.pending_default = false;
                                     m.repo_path.clear();
                                     m.clone_job = None;
-                                    m.pending_repo_inputs_sync = false;
+                                    m.repo_inputs_sync.clear_pending();
                                     m.reset_repo_check();
                                     m.inputs
                                         .repo_name
@@ -3564,7 +3561,7 @@ fn render_step_repos(
                                         m.checkout_mode = CheckoutMode::Clone;
                                         m.repo_path.clear();
                                         m.clone_job = None;
-                                        m.pending_repo_inputs_sync = false;
+                                        m.repo_inputs_sync.clear_pending();
                                         m.reset_repo_check();
                                         m.inputs
                                             .repo_path
@@ -3590,7 +3587,7 @@ fn render_step_repos(
                                         m.checkout_mode = CheckoutMode::Path;
                                         m.repo_path.clear();
                                         m.clone_job = None;
-                                        m.pending_repo_inputs_sync = false;
+                                        m.repo_inputs_sync.clear_pending();
                                         m.reset_repo_check();
                                         m.inputs
                                             .repo_path
@@ -4043,7 +4040,7 @@ pub(crate) fn apply_created_repo_to_modal(
     modal.clone_job = Some(sel.clone_job);
     modal.suggested_create_repos.retain(|s| s.name != local_name);
     modal.reset_repo_check();
-    modal.pending_repo_inputs_sync = true;
+    modal.repo_inputs_sync.mark_pending();
 }
 
 pub(crate) fn classify_draft_repos(

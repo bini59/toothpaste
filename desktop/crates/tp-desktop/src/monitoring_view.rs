@@ -1,7 +1,8 @@
 use crate::shell::{DesktopShell, MonitoringSection};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
-    PillTone, format_relative_time, pill_badge, text_badge_size, text_secondary_size,
+    PendingInputSync, PillTone, format_relative_time, pill_badge, text_badge_size,
+    text_secondary_size,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -100,7 +101,7 @@ pub struct MonitoringViewState {
     pub mark_modal_open: bool,
     pub mark_busy: bool,
     pub mark_error: Option<String>,
-    pub pending_clear_mark_input: bool,
+    pub mark_input_sync: PendingInputSync,
 
     // CI/CD
     pub selected_ci_key: String,
