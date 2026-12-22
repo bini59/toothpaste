@@ -149,7 +149,7 @@ def _opt_nonneg_float(val: object) -> float | None:
     return None
 
 
-def _as_dict(val: object) -> dict[str, Any]:
+def _as_dict(val: Any) -> dict[str, Any]:
     if isinstance(val, dict):
         return {str(k): v for k, v in cast(dict[object, Any], val).items()}
     return {}
@@ -526,7 +526,7 @@ def normalize_candidate(raw: Mapping[str, Any]) -> dict[str, Any]:
         norm_effort = raw_effort.strip().lower()
     else:
         raise ModelEvalError("effort는 문자열이어야 해요")
-    allowed_efforts: tuple[str, ...] = tuple(config_schema.AGENT_EFFORTS.get(norm_tool, ()))  # pyright: ignore[reportUnknownArgumentType]
+    allowed_efforts: tuple[str, ...] = config_schema.AGENT_EFFORTS.get(norm_tool, ())
     if norm_effort and norm_effort not in allowed_efforts:
         raise ModelEvalError(f"{norm_tool} effort는 {', '.join(allowed_efforts)} 중 하나여야 해요")
 
@@ -602,7 +602,7 @@ def candidate_catalog(*, refresh: bool = False) -> dict[str, Any]:
             for tool in ALLOWED_TOOLS
         },
         "efforts": {
-            tool: list(cast(tuple[str, ...], config_schema.AGENT_EFFORTS.get(tool, ())))  # pyright: ignore[reportUnknownArgumentType]
+            tool: list(config_schema.AGENT_EFFORTS.get(tool, ()))
             for tool in ALLOWED_TOOLS
         },
         "agy_neon_reason": state.get("agy_neon_reason"),
@@ -942,7 +942,7 @@ def invoke_candidate(
             )
 
         if tool == "agy":
-            saved_key_raw, needs_settings = cast(tuple[str | None, bool], antigravity.credentials())  # pyright: ignore[reportUnknownMemberType]
+            saved_key_raw, needs_settings = antigravity.credentials()
             cmd = [
                 "agy",
                 *(antigravity.SETTINGS if needs_settings else ()),  # pyright: ignore[reportUnknownMemberType]
@@ -1611,12 +1611,13 @@ def get_run_detail(
         entry = cases_map.get(cid)
         if entry is None:
             meta = case_meta.get(cid, {})
+            results_by_candidate: dict[str, Any] = {}
             entry = {
                 "case_id": cid,
                 "suite": str(r["suite"]),
                 "description": str(meta.get("description") or ""),
                 "expected_verdict": r["expected_verdict"] or meta.get("expected_verdict"),
-                "results": {},
+                "results": results_by_candidate,
             }
             cases_map[cid] = entry
         cast(dict[str, Any], entry["results"])[str(r["candidate_key"])] = {
