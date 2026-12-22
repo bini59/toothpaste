@@ -71,7 +71,6 @@ pub struct ReleaseViewState {
     pub action_error: Option<String>,
     pub action_notice: Option<String>,
     pub expanded_diff_notes: HashSet<String>,
-    pub collapsed_diff_notes: HashSet<String>,
     pub expanded_diff_items: HashSet<String>,
 }
 
@@ -82,27 +81,15 @@ impl ReleaseViewState {
         self.action_error = None;
         self.action_notice = None;
         self.expanded_diff_notes.clear();
-        self.collapsed_diff_notes.clear();
         self.expanded_diff_items.clear();
     }
 
-    pub fn is_note_expanded(&self, repo: &str, default_open: bool) -> bool {
-        if self.expanded_diff_notes.contains(repo) {
-            true
-        } else if self.collapsed_diff_notes.contains(repo) {
-            false
-        } else {
-            default_open
-        }
+    pub fn is_note_expanded(&self, repo: &str) -> bool {
+        self.expanded_diff_notes.contains(repo)
     }
 
-    pub fn toggle_note(&mut self, repo: &str, default_open: bool) {
-        let currently_open = self.is_note_expanded(repo, default_open);
-        if currently_open {
-            self.expanded_diff_notes.remove(repo);
-            self.collapsed_diff_notes.insert(repo.to_string());
-        } else {
-            self.collapsed_diff_notes.remove(repo);
+    pub fn toggle_note(&mut self, repo: &str) {
+        if !self.expanded_diff_notes.remove(repo) {
             self.expanded_diff_notes.insert(repo.to_string());
         }
     }
@@ -749,12 +736,26 @@ fn render_staging_diffs_section(
             .into_any_element();
     }
 
-    let mut grid = h_flex()
+    let table_header = h_flex()
         .w_full()
         .min_w_0()
-        .flex_wrap()
-        .items_start()
-        .gap_3();
+        .items_center()
+        .gap_3()
+        .border_b_1()
+        .border_color(palette.border)
+        .bg(palette.grey.s50)
+        .px_3p5()
+        .py_2()
+        .text_size(rems(0.74))
+        .font_semibold()
+        .text_color(palette.text_muted)
+        .child(div().w(rems(8.0)).flex_shrink_0().child("레포"))
+        .child(div().w(rems(10.5)).flex_shrink_0().child("상태"))
+        .child(div().flex_1().min_w(rems(16.0)).child("변경 요약"))
+        .child(div().w(rems(11.5)).flex_shrink_0().child("상세"))
+        .child(div().w(rems(11.0)).flex_shrink_0().child("배포"));
+
+    let mut table_body = v_flex().w_full().min_w_0();
     for (idx, d) in diffs.iter().enumerate() {
         let rule = rules.get(&d.repo);
         let items = parse_diff_items(d.items_json.as_deref());
@@ -765,44 +766,41 @@ fn render_staging_diffs_section(
         let commit_n = pending.iter().filter(|i| i.kind == "commit").count();
         let (vl, vs) = diff_verdict_meta(&d.verdict);
         let has_work = !pending.is_empty() || d.verdict == StagingDiffVerdict::Error.as_str();
-        let note_fresh = d.note_md.as_deref().is_some_and(|s| !s.is_empty())
+        let note_md = d.note_md.as_deref().filter(|s| !s.trim().is_empty());
+        let note_fresh = note_md.is_some()
             && d.note_head.is_some()
             && d.note_head == d.staging_head;
+        let note_expanded = note_md.is_some() && rel_state.is_note_expanded(&d.repo);
+        let items_expanded = !items.is_empty() && rel_state.expanded_diff_items.contains(&d.repo);
+        let asking_all = matches!(
+            &rel_state.confirm_action,
+            Some(ReleaseConfirmAction::All { repo, source, .. })
+                if repo == &d.repo && *source == "diff-all-ask"
+        );
 
         let mut badges = h_flex()
-            .w_full()
-            .min_w_0()
+            .w(rems(10.5))
+            .flex_shrink_0()
             .flex_wrap()
             .items_center()
             .gap_1p5();
-        badges = badges
-            .child(
-                div()
-                    .mr_1()
-                    .min_w_0()
-                    .max_w_full()
-                    .text_sm()
-                    .font_bold()
-                    .text_color(palette.text_main)
-                    .child(d.repo.clone()),
-            )
-            .child(pill_badge(
-                if has_work { vl } else { "새로 나갈 것 없음" },
-                if has_work {
-                    tone_to_pill(vs)
-                } else {
-                    PillTone::Neutral
-                },
-                &palette,
-                None,
-            ));
+        badges = badges.child(pill_badge(
+            if has_work { vl } else { "새로 나갈 것 없음" },
+            if has_work {
+                tone_to_pill(vs)
+            } else {
+                PillTone::Neutral
+            },
+            &palette,
+            None,
+        ));
 
         if let Some(level) = d.note_level.as_deref()
             && note_fresh
             && let Some((nl, nt)) = note_level_meta(level)
         {
             badges = badges.child(pill_badge(nl, tone_to_pill(nt), &palette, None));
-        } else if d.note_md.as_deref().is_some_and(|s| !s.is_empty()) && !note_fresh {
+        } else if note_md.is_some() && !note_fresh {
             badges = badges.child(pill_badge(
                 "AI 메모는 이전 staging 기준",
                 PillTone::Neutral,
@@ -871,26 +869,12 @@ fn render_staging_diffs_section(
                 .into_any_element()
         };
 
-        let mut card = v_flex()
-            .w(rems(28.0))
-            .flex_grow(1.0)
-            .min_w_0()
-            .max_w(rems(46.0))
-            .overflow_hidden()
-            .gap_2p5()
-            .rounded_xl()
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.surface)
-            .px_5()
-            .py_4()
-            .child(badges)
-            .child(summary_el);
+        let mut summary_col = v_flex().flex_1().min_w(rems(16.0)).gap_1().child(summary_el);
 
         if let Some(hotfixes) = d.hotfixes
             && hotfixes > 0
         {
-            card = card.child(
+            summary_col = summary_col.child(
                 div()
                     .w_full()
                     .min_w_0()
@@ -910,7 +894,7 @@ fn render_staging_diffs_section(
             let via_name = rule
                 .and_then(|r| r.via.as_deref())
                 .unwrap_or("via");
-            card = card.child(
+            summary_col = summary_col.child(
                 div()
                     .w_full()
                     .min_w_0()
@@ -924,118 +908,122 @@ fn render_staging_diffs_section(
             );
         }
 
-        // Collapsible AI memo
-        if let Some(note_md) = d.note_md.as_deref().filter(|s| !s.trim().is_empty()) {
-            let default_open = note_fresh && d.note_level.as_deref() != Some("ok");
-            let expanded = rel_state.is_note_expanded(&d.repo, default_open);
+        let note_ago = d
+            .note_at
+            .as_deref()
+            .map(format_relative_time)
+            .unwrap_or_default();
+
+        let mut detail_col = h_flex()
+            .w(rems(11.5))
+            .flex_shrink_0()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5();
+
+        if note_md.is_some() {
             let repo_toggle = d.repo.clone();
-            let note_ago = d
-                .note_at
-                .as_deref()
-                .map(format_relative_time)
-                .unwrap_or_default();
-            card = card.child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .rounded_lg()
+            detail_col = detail_col.child(
+                h_flex()
+                    .id(("diff-note-toggle", idx))
+                    .cursor_pointer()
+                    .items_center()
+                    .gap_1()
+                    .rounded_md()
                     .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.grey.s50)
-                    .px_3()
-                    .py_2()
-                    .gap_2()
+                    .border_color(if note_expanded {
+                        palette.primary_scale.s200
+                    } else {
+                        palette.border
+                    })
+                    .bg(if note_expanded {
+                        palette.primary_scale.s50
+                    } else {
+                        palette.surface
+                    })
+                    .px_2()
+                    .py_1()
+                    .text_size(text_badge_size())
+                    .font_semibold()
+                    .text_color(if note_expanded {
+                        palette.primary_scale.s700
+                    } else {
+                        palette.text_main
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.release_state.toggle_note(&repo_toggle);
+                        cx.notify();
+                    }))
                     .child(
-                        h_flex()
-                            .id(("diff-note-toggle", idx))
-                            .w_full()
-                            .min_w_0()
-                            .cursor_pointer()
-                            .items_center()
-                            .gap_1p5()
-                            .text_size(text_badge_size())
-                            .font_semibold()
-                            .text_color(palette.text_main)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.release_state.toggle_note(&repo_toggle, default_open);
-                                cx.notify();
-                            }))
-                            .child(
-                                Icon::new(if expanded {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .size(rems(0.85)),
-                            )
-                            .child(format!("AI 메모 ({note_ago})")),
+                        Icon::new(if note_expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(rems(0.8)),
                     )
-                    .when(expanded, |note_box| {
-                        note_box.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(text_badge_size())
-                                .text_color(palette.text_main)
-                                .child(note_md.to_string()),
-                        )
-                    }),
+                    .child(format!("AI 메모 ({note_ago})")),
             );
         }
 
-        // Collapsible items list
         if !items.is_empty() {
-            let expanded = rel_state.expanded_diff_items.contains(&d.repo);
             let repo_toggle = d.repo.clone();
-            let mut items_box = v_flex().w_full().min_w_0().gap_1p5().child(
+            detail_col = detail_col.child(
                 h_flex()
                     .id(("diff-items-toggle", idx))
-                    .w_full()
-                    .min_w_0()
                     .cursor_pointer()
                     .items_center()
-                    .gap_1p5()
+                    .gap_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if items_expanded {
+                        palette.primary_scale.s200
+                    } else {
+                        palette.border
+                    })
+                    .bg(if items_expanded {
+                        palette.primary_scale.s50
+                    } else {
+                        palette.surface
+                    })
+                    .px_2()
+                    .py_1()
                     .text_size(text_badge_size())
                     .font_semibold()
-                    .text_color(palette.text_main)
+                    .text_color(if items_expanded {
+                        palette.primary_scale.s700
+                    } else {
+                        palette.text_main
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.release_state.toggle_items(&repo_toggle);
                         cx.notify();
                     }))
                     .child(
-                        Icon::new(if expanded {
+                        Icon::new(if items_expanded {
                             IconName::ChevronDown
                         } else {
                             IconName::ChevronRight
                         })
-                        .size(rems(0.85)),
+                        .size(rems(0.8)),
                     )
                     .child(format!("포함 항목 {}", items.len())),
             );
-            if expanded {
-                let mut list = v_flex().w_full().min_w_0().gap_1().pl_2();
-                for (item_idx, item) in items.iter().enumerate() {
-                    list = list.child(render_diff_item_line(
-                        idx * 1_000 + item_idx,
-                        item,
-                        &d.github,
-                        &palette,
-                    ));
-                }
-                items_box = items_box.child(list);
-            }
-            card = card.child(items_box);
         }
 
-        if !pending.is_empty()
+        if note_md.is_none() && items.is_empty() {
+            detail_col = detail_col.child(
+                div()
+                    .text_size(text_badge_size())
+                    .text_color(palette.text_muted)
+                    .child("-"),
+            );
+        }
+
+        let all_btn = if !pending.is_empty()
             && let Some(r) = rule
         {
-            let train_label = if r.train {
-                format!("평일 {release_at} 자동 배포 대상")
-            } else {
-                "자동 배포 없음".to_string()
-            };
-            let btn = render_all_deploy_button(
+            render_all_deploy_button(
                 "diff-all-ask",
                 "diff-all-confirm",
                 idx,
@@ -1045,42 +1033,191 @@ fn render_staging_diffs_section(
                 rel_state,
                 &palette,
                 cx,
-            );
-            card = card.child(
-                v_flex()
-                    .w_full()
+            )
+        } else {
+            None
+        };
+
+        let (inline_btn, expanded_confirm) = if asking_all {
+            (None, all_btn)
+        } else {
+            (all_btn, None)
+        };
+
+        let deploy_col: AnyElement = if !pending.is_empty()
+            && let Some(r) = rule
+        {
+            let train_label = if r.train {
+                format!("평일 {release_at} 자동 배포 대상")
+            } else {
+                "자동 배포 없음".to_string()
+            };
+            v_flex()
+                .w(rems(11.0))
+                .flex_shrink_0()
+                .min_w_0()
+                .gap_1p5()
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(text_badge_size())
+                        .text_color(palette.text_muted)
+                        .child(train_label),
+                )
+                .when_some(inline_btn, |col, b| col.child(b))
+                .into_any_element()
+        } else {
+            div()
+                .w(rems(11.0))
+                .flex_shrink_0()
+                .text_size(text_badge_size())
+                .text_color(palette.text_muted)
+                .child("-")
+                .into_any_element()
+        };
+
+        let main_row = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .gap_3()
+            .px_3p5()
+            .py_2p5()
+            .child(
+                div()
+                    .w(rems(8.0))
+                    .flex_shrink_0()
                     .min_w_0()
-                    .gap_2()
-                    .pt_1()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .flex_wrap()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_size(text_badge_size())
-                                    .text_color(palette.text_muted)
-                                    .child(train_label),
-                            )
-                            .when_some(btn, |row, b| row.child(b)),
-                    ),
-            );
+                    .text_sm()
+                    .font_bold()
+                    .text_color(palette.text_main)
+                    .child(d.repo.clone()),
+            )
+            .child(badges)
+            .child(summary_col)
+            .child(detail_col)
+            .child(deploy_col);
+
+        let mut row_group = v_flex()
+            .w_full()
+            .min_w_0()
+            .when(idx > 0, |row| row.border_t_1().border_color(palette.border))
+            .child(main_row);
+
+        if expanded_confirm.is_some() || note_expanded || items_expanded {
+            let mut expanded_area = v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2p5()
+                .border_t_1()
+                .border_color(palette.border)
+                .bg(palette.grey.s50)
+                .px_4()
+                .py_3();
+
+            if let Some(confirm_box) = expanded_confirm {
+                expanded_area = expanded_area.child(confirm_box);
+            }
+
+            if note_expanded
+                && let Some(md_text) = note_md
+            {
+                expanded_area = expanded_area.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1p5()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .px_3p5()
+                        .py_2p5()
+                        .child(
+                            div()
+                                .text_size(text_badge_size())
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child(format!("AI 메모 ({note_ago})")),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(text_badge_size())
+                                .text_color(palette.text_main)
+                                .child(md_text.to_string()),
+                        ),
+                );
+            }
+
+            if items_expanded {
+                let mut list = v_flex().w_full().min_w_0().gap_1();
+                for (item_idx, item) in items.iter().enumerate() {
+                    list = list.child(render_diff_item_line(
+                        idx * 1_000 + item_idx,
+                        item,
+                        &d.github,
+                        &palette,
+                    ));
+                }
+                expanded_area = expanded_area.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1p5()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .px_3p5()
+                        .py_2p5()
+                        .child(
+                            div()
+                                .text_size(text_badge_size())
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child(format!("포함 항목 {}", items.len())),
+                        )
+                        .child(list),
+                );
+            }
+
+            row_group = row_group.child(expanded_area);
         }
 
-        grid = grid.child(card);
+        table_body = table_body.child(row_group);
     }
+
+    let table_inner = v_flex()
+        .w_full()
+        .min_w(rems(58.0))
+        .child(table_header)
+        .child(table_body);
+
+    let table_card = div()
+        .w_full()
+        .min_w_0()
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .overflow_hidden()
+        .child(
+            div()
+                .id("release-diffs-table-scroll")
+                .w_full()
+                .min_w_0()
+                .overflow_x_scrollbar()
+                .child(table_inner),
+        );
 
     v_flex()
         .w_full()
         .min_w_0()
         .gap_3()
         .child(header)
-        .child(grid)
+        .child(table_card)
         .into_any_element()
 }
 
@@ -2528,4 +2665,32 @@ fn render_loading_or_error(
                 .child(div().text_sm().text_color(palette.text_muted).child(detail)),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_notes_and_items_start_collapsed_and_toggle_independently() {
+        let mut state = ReleaseViewState::default();
+        assert!(!state.is_note_expanded("tp"));
+        assert!(!state.expanded_diff_items.contains("tp"));
+
+        state.toggle_note("tp");
+        assert!(state.is_note_expanded("tp"));
+        assert!(!state.expanded_diff_items.contains("tp"));
+
+        state.toggle_items("tp");
+        assert!(state.is_note_expanded("tp"));
+        assert!(state.expanded_diff_items.contains("tp"));
+
+        state.toggle_note("tp");
+        assert!(!state.is_note_expanded("tp"));
+        assert!(state.expanded_diff_items.contains("tp"));
+
+        state.reset_for_profile_switch();
+        assert!(!state.is_note_expanded("tp"));
+        assert!(!state.expanded_diff_items.contains("tp"));
+    }
 }
