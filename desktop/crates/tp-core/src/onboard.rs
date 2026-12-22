@@ -3,6 +3,8 @@ use serde_json::Value;
 
 pub const ONBOARD_REPO_ROLES: [&str; 4] = ["fe", "be", "admin", "app"];
 pub const ONBOARD_UNSORTED_PROJECT_ID: &str = "unsorted";
+pub const MAX_CREATE_REPO_NAME_LEN: usize = 100;
+pub const MAX_CREATE_REPO_DESCRIPTION_LEN: usize = 350;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -74,6 +76,46 @@ pub struct OnboardCloneJob {
     pub path: String,
     pub status: OnboardCloneStatus,
     pub error: Option<String>,
+}
+
+/// Request payload for `POST /api/onboard/create-repo`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardCreateRepoRequest {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub private: bool,
+    pub init_readme: bool,
+}
+
+/// Response payload for `POST /api/onboard/create-repo`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct OnboardCreateRepoResponse {
+    pub github: String,
+    pub path: String,
+    pub clone: OnboardCloneJob,
+}
+
+/// New GitHub repo intent carried inside a `project-draft` block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct OnboardCreateRepoSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub init_readme: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -172,6 +214,111 @@ pub fn default_repo_name_from_github(full_name: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or(full_name)
         .to_string()
+}
+
+pub fn normalize_draft_role(role: Option<&str>) -> &'static str {
+    match role.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "fe" | "frontend" => "fe",
+        "be" | "backend" => "be",
+        "admin" => "admin",
+        "app" => "app",
+        _ => "app",
+    }
+}
+
+pub fn validate_create_repo_name(raw_name: &str, taken_names: &[&str]) -> Option<&'static str> {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Some("레포 이름을 정해 주세요");
+    }
+    if !is_valid_repo_name(name)
+        || name.starts_with('-')
+        || name == "."
+        || name == ".."
+        || name.chars().count() > MAX_CREATE_REPO_NAME_LEN
+        || name.to_ascii_lowercase().ends_with(".git")
+    {
+        return Some("영문, 숫자, _ . - 만 써요 (최대 100자, 하이픈 시작/.git 끝 불가)");
+    }
+    if taken_names.contains(&name) {
+        return Some("이미 있는 레포 이름이에요");
+    }
+    None
+}
+
+pub fn validate_create_repo_owner(raw_owner: &str) -> Option<&'static str> {
+    let owner = raw_owner.trim();
+    if owner.is_empty() {
+        return None;
+    }
+    let bytes = owner.as_bytes();
+    let valid_len = !bytes.is_empty() && bytes.len() <= 39;
+    let valid_chars = bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+    let valid_edges = bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric);
+    if !(valid_len && valid_chars && valid_edges) {
+        return Some("owner는 영문, 숫자, - 만 쓸 수 있어요 (1~39자, 시작/끝 하이픈 불가)");
+    }
+    None
+}
+
+pub fn validate_create_repo_description(raw_description: &str) -> Option<&'static str> {
+    let desc = raw_description.trim();
+    if desc.is_empty() {
+        return None;
+    }
+    if desc.chars().count() > MAX_CREATE_REPO_DESCRIPTION_LEN {
+        return Some("설명은 350자 이내여야 해요");
+    }
+    if desc.chars().any(|ch| ch.is_control()) {
+        return Some("설명에 제어 문자를 넣을 수 없어요");
+    }
+    None
+}
+
+pub fn build_create_repo_request(
+    owner: &str,
+    name: &str,
+    description: &str,
+    private: bool,
+    init_readme: bool,
+    taken_names: &[&str],
+) -> Result<OnboardCreateRepoRequest, &'static str> {
+    if let Some(err) = validate_create_repo_name(name, taken_names) {
+        return Err(err);
+    }
+    if let Some(err) = validate_create_repo_owner(owner) {
+        return Err(err);
+    }
+    if let Some(err) = validate_create_repo_description(description) {
+        return Err(err);
+    }
+    let clean_owner = owner.trim();
+    let clean_desc = description.trim();
+    Ok(OnboardCreateRepoRequest {
+        name: name.trim().to_string(),
+        owner: (!clean_owner.is_empty()).then(|| clean_owner.to_string()),
+        description: (!clean_desc.is_empty()).then(|| clean_desc.to_string()),
+        private,
+        init_readme,
+    })
+}
+
+pub fn extract_owner_suggestions(repos: &[OnboardGithubRepo]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for repo in repos {
+        if let Some(owner) = repo.full_name.split('/').next().map(str::trim)
+            && !owner.is_empty()
+            && seen.insert(owner.to_ascii_lowercase())
+        {
+            out.push(owner.to_string());
+        }
+    }
+    out.sort_by_key(|a| a.to_ascii_lowercase());
+    out
 }
 
 #[cfg(test)]
@@ -278,5 +425,61 @@ mod tests {
         };
         let v2 = serde_json::to_value(&updated).unwrap();
         assert!(v2.get("create").is_none());
+    }
+
+    #[test]
+    fn create_repo_validation_and_payload_builder() {
+        assert!(validate_create_repo_name("", &[]).is_some());
+        assert!(validate_create_repo_name("-bad", &[]).is_some());
+        assert!(validate_create_repo_name("..", &[]).is_some());
+        assert!(validate_create_repo_name("repo.git", &[]).is_some());
+        assert!(validate_create_repo_name("taken", &["taken"]).is_some());
+        assert_eq!(validate_create_repo_name("good_repo-1.2", &["taken"]), None);
+
+        assert_eq!(validate_create_repo_owner(""), None);
+        assert_eq!(validate_create_repo_owner("acme"), None);
+        assert!(validate_create_repo_owner("-bad").is_some());
+        assert!(validate_create_repo_owner("bad-").is_some());
+        assert!(validate_create_repo_owner("bad_owner").is_some());
+
+        assert_eq!(validate_create_repo_description(""), None);
+        assert_eq!(validate_create_repo_description("Clean desc"), None);
+        assert!(validate_create_repo_description("bad\nline").is_some());
+        assert!(validate_create_repo_description(&"a".repeat(351)).is_some());
+
+        let req = build_create_repo_request(" acme ", " new-app ", " Desc ", true, true, &[])
+            .expect("valid request");
+        let val = serde_json::to_value(&req).unwrap();
+        assert_eq!(val["name"], "new-app");
+        assert_eq!(val["owner"], "acme");
+        assert_eq!(val["description"], "Desc");
+        assert_eq!(val["private"], true);
+        assert_eq!(val["init_readme"], true);
+
+        let minimal = build_create_repo_request("", "solo", "", false, false, &[]).unwrap();
+        let mval = serde_json::to_value(&minimal).unwrap();
+        assert!(mval.get("owner").is_none());
+        assert!(mval.get("description").is_none());
+
+        assert_eq!(normalize_draft_role(Some("frontend")), "fe");
+        assert_eq!(normalize_draft_role(Some("backend")), "be");
+        assert_eq!(normalize_draft_role(Some("admin")), "admin");
+        assert_eq!(normalize_draft_role(Some("unknown")), "app");
+
+        let owners = extract_owner_suggestions(&[
+            OnboardGithubRepo {
+                full_name: "zeta/one".to_string(),
+                ..Default::default()
+            },
+            OnboardGithubRepo {
+                full_name: "Alpha/two".to_string(),
+                ..Default::default()
+            },
+            OnboardGithubRepo {
+                full_name: "alpha/three".to_string(),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(owners, vec!["Alpha", "zeta"]);
     }
 }

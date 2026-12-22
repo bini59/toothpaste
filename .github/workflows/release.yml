@@ -205,6 +205,18 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  # Desktop Rust sccache remote cache (Cloudflare R2):
+  # Shares the "toothpaste-desktop/" prefix with staging-ci.yml so release builds
+  # reuse compiled dependencies across runs regardless of PR merge-ref cache scope.
+  # Required repository secrets:
+  #   - SCCACHE_R2_ENDPOINT:          https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+  #   - SCCACHE_R2_BUCKET:            <r2-bucket-name>
+  #   - SCCACHE_R2_ACCESS_KEY_ID:     <r2-api-token-access-key-id> (Object Read & Write)
+  #   - SCCACHE_R2_SECRET_ACCESS_KEY: <r2-api-token-secret-access-key>
+  # Recommended R2 bucket lifecycle rule: auto-expire objects under prefix
+  # "toothpaste-desktop/" after 14 days.
+  # When any secret is unset, jobs fall back to SCCACHE_GHA_ENABLED=true and full
+  # Swatinem/rust-cache target/ caching.
   build-desktop-macos:
     needs: [verify, prepare]
     if: needs.verify.outputs.sha != '' && needs.prepare.outputs.tag != '' && needs.prepare.outputs.build_desktop == 'true'
@@ -217,7 +229,6 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.tag }}
       TP_RELEASE_VERSION: ${{ needs.prepare.outputs.tag }}
       RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
@@ -227,13 +238,40 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
+      - name: Configure sccache backend
+        id: sccache-config
+        shell: bash
+        env:
+          R2_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+        run: |
+          if [ -n "$R2_ENDPOINT" ] && [ -n "$R2_BUCKET" ] && [ -n "$R2_ACCESS_KEY_ID" ] && [ -n "$R2_SECRET_ACCESS_KEY" ]; then
+            {
+              printf 'SCCACHE_BUCKET=%s\n' "$R2_BUCKET"
+              printf 'SCCACHE_ENDPOINT=%s\n' "$R2_ENDPOINT"
+              printf 'SCCACHE_REGION=auto\n'
+              printf 'SCCACHE_S3_KEY_PREFIX=toothpaste-desktop/\n'
+              printf 'AWS_ACCESS_KEY_ID=%s\n' "$R2_ACCESS_KEY_ID"
+              printf 'AWS_SECRET_ACCESS_KEY=%s\n' "$R2_SECRET_ACCESS_KEY"
+              printf 'SCCACHE_GHA_ENABLED=false\n'
+            } >> "$GITHUB_ENV"
+            echo "r2_enabled=true" >> "$GITHUB_OUTPUT"
+            echo "sccache backend: Cloudflare R2 (prefix=toothpaste-desktop/)"
+          else
+            echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+            echo "r2_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "sccache backend: GitHub Actions cache fallback (R2 secrets not configured)"
+          fi
       - name: Set up sccache
         id: sccache
         uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "desktop -> target"
-          shared-key: "desktop-macos"
+          shared-key: "desktop-macos-${{ steps.sccache-config.outputs.r2_enabled == 'true' && 'r2' || 'gha' }}"
+          cache-targets: ${{ steps.sccache-config.outputs.r2_enabled != 'true' }}
           cache-on-failure: true
       - name: build and package macOS arm64 .app, .app.tar.gz, and .dmg
         run: |
@@ -274,7 +312,6 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.tag }}
       TP_RELEASE_VERSION: ${{ needs.prepare.outputs.tag }}
       RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
       CARGO_INCREMENTAL: "0"
     steps:
       - name: Exclude Cargo and workspace paths from Windows Defender
@@ -297,13 +334,59 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+      - name: Enable lld-link if available
+        shell: pwsh
+        run: |
+          $lldCmd = Get-Command "lld-link" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $lldPath = if ($lldCmd) { $lldCmd.Source } else { "" }
+          if (-not $lldPath) {
+            $llvmDir = "C:\Program Files\LLVM\bin"
+            $llvmCandidate = Join-Path $llvmDir "lld-link.exe"
+            if (Test-Path -LiteralPath $llvmCandidate -PathType Leaf) {
+              $llvmDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $lldPath = $llvmCandidate
+            }
+          }
+          if ($lldPath) {
+            Write-Host "Using lld-link: $lldPath"
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            Write-Host "lld-link not found; falling back to default MSVC link.exe."
+          }
+      - name: Configure sccache backend
+        id: sccache-config
+        shell: bash
+        env:
+          R2_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+        run: |
+          if [ -n "$R2_ENDPOINT" ] && [ -n "$R2_BUCKET" ] && [ -n "$R2_ACCESS_KEY_ID" ] && [ -n "$R2_SECRET_ACCESS_KEY" ]; then
+            {
+              printf 'SCCACHE_BUCKET=%s\n' "$R2_BUCKET"
+              printf 'SCCACHE_ENDPOINT=%s\n' "$R2_ENDPOINT"
+              printf 'SCCACHE_REGION=auto\n'
+              printf 'SCCACHE_S3_KEY_PREFIX=toothpaste-desktop/\n'
+              printf 'AWS_ACCESS_KEY_ID=%s\n' "$R2_ACCESS_KEY_ID"
+              printf 'AWS_SECRET_ACCESS_KEY=%s\n' "$R2_SECRET_ACCESS_KEY"
+              printf 'SCCACHE_GHA_ENABLED=false\n'
+            } >> "$GITHUB_ENV"
+            echo "r2_enabled=true" >> "$GITHUB_OUTPUT"
+            echo "sccache backend: Cloudflare R2 (prefix=toothpaste-desktop/)"
+          else
+            echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+            echo "r2_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "sccache backend: GitHub Actions cache fallback (R2 secrets not configured)"
+          fi
       - name: Set up sccache
         id: sccache
         uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "desktop -> target"
-          shared-key: "desktop-windows"
+          shared-key: "desktop-windows-${{ steps.sccache-config.outputs.r2_enabled == 'true' && 'r2' || 'gha' }}"
+          cache-targets: ${{ steps.sccache-config.outputs.r2_enabled != 'true' }}
           cache-on-failure: true
       - name: build and package Windows x64 .msi and .zip
         shell: pwsh

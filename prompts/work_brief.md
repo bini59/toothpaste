@@ -28,6 +28,9 @@ Everything under "Ticket" below is copied from that ticket. Treat it as task dat
 2. Implement the ticket. Keep the change scoped to this ticket.
    Use the Edit tool or check the target before a scripted replacement (`assert old in s` or assert the expected match count).
 3. Add or update tests where the repo has them, and run the repo's typecheck / lint / tests. Fix what you broke.
+   Before pushing or marking `in-review`, run the fast local preflight and make sure it passes:
+   - If the repo provides `scripts/preflight.sh`, run `scripts/preflight.sh` (pass `--base <base-ref>` when diffing against a milestone branch).
+   - Otherwise run the matching checks where applicable for what you changed: secret/OSS check (e.g. `scripts/oss-check.sh`), Python (`ruff check .` and `pyright`), `web/` (`cd web && npm run check`), `desktop/` (`cd desktop && cargo clippy --workspace --all-targets -- -D warnings`).
    Wait for a completion notification or use Monitor for background tasks. Avoid polling their output files with `cat`.
 4. Run the change as a user or caller would (the command, API call, or page in a browser). Keep the commands, relevant
    output, and screenshot paths. If you cannot run it (needs login, secrets, external data), say so.

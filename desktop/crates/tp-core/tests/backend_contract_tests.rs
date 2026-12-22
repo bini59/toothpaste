@@ -8,8 +8,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tp_core::{
-    ApiClientConfig, LanMeOutcome, PrState, ReviewVerdict, RunState, ServerMetaProbe, Stage,
-    StagingDiffVerdict, TpClient,
+    ApiClientConfig, LanMeOutcome, ModelEvalCandidate, ModelEvalDays, ModelEvalRole,
+    ModelEvalRunStatus, ModelEvalStartRequest, PrState, ReviewVerdict, RunState, ServerMetaProbe,
+    Stage, StagingDiffVerdict, TpClient,
 };
 
 struct PyServerGuard {
@@ -52,7 +53,7 @@ with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp).resolve()
     (root / "AGENTS.md").write_text("# Demo instructions\n", encoding="utf-8")
 
-    from ticket_pilot import checks, config, runtime, server
+    from ticket_pilot import checks, config, config_schema, model_eval, runtime, server
     from ticket_pilot.http_api import connections, operations
     from ticket_pilot.storage import config_io, connection, db as storage_db
 
@@ -81,6 +82,23 @@ with tempfile.TemporaryDirectory() as tmp:
                 connections,
                 "_asana_me",
                 return_value={"connected": True, "name": "Contract User", "workspaces": []},
+            ),
+            mock.patch.object(
+                config_schema,
+                "agent_models_state",
+                return_value={
+                    "agent_models": {
+                        "codex": [{"id": "gpt-5.4", "name": "GPT-5.4", "efforts": ["low", "high"]}],
+                        "claude": [{"id": "opus", "name": "Opus", "efforts": ["high"]}],
+                        "agy": [],
+                    },
+                    "agy_neon_reason": None,
+                },
+            ),
+            mock.patch.object(
+                model_eval,
+                "_spawn_worker",
+                return_value=os.getpid(),
             ),
         ):
             config_io.config_cache_clear()
@@ -347,6 +365,166 @@ async fn tp_client_matches_real_python_http_handlers() {
         .fetch_metrics(Some("week"), None, Some(14))
         .await
         .expect("fetch_metrics");
+
+    // 8. Global chat (/api/global-chat/*) CRUD + SSE stream contract
+    let initial_gc = client
+        .fetch_global_chat_conversations()
+        .await
+        .expect("fetch_global_chat_conversations");
+    assert!(initial_gc.conversations.is_empty());
+
+    let created_gc = client
+        .create_global_chat(Some("Contract Global Chat"))
+        .await
+        .expect("create_global_chat");
+    assert!(created_gc.ok);
+    assert_eq!(created_gc.id, created_gc.chat.id);
+    assert_eq!(created_gc.chat.title, "Contract Global Chat");
+
+    let list_gc = client
+        .fetch_global_chat_conversations()
+        .await
+        .expect("fetch_global_chat_conversations after create");
+    assert_eq!(list_gc.conversations.len(), 1);
+    assert_eq!(list_gc.conversations[0].id, created_gc.id);
+
+    let thread_gc = client
+        .fetch_global_chat_messages(&created_gc.id)
+        .await
+        .expect("fetch_global_chat_messages");
+    assert_eq!(thread_gc.chat.id, created_gc.id);
+    assert!(thread_gc.messages.is_empty());
+
+    let renamed_gc = client
+        .rename_global_chat(&created_gc.id, "Renamed Contract Chat")
+        .await
+        .expect("rename_global_chat");
+    assert!(renamed_gc.ok);
+    assert_eq!(renamed_gc.chat.title, "Renamed Contract Chat");
+
+    let stopped_gc = client
+        .stop_global_chat(&created_gc.id)
+        .await
+        .expect("stop_global_chat");
+    assert!(stopped_gc.ok);
+
+    let mut gc_stream = client
+        .connect_global_chat_stream(&created_gc.id, None)
+        .await
+        .expect("connect_global_chat_stream");
+    let ready_ev = gc_stream
+        .next_event()
+        .await
+        .expect("stream ready")
+        .expect("parse ready");
+    assert!(matches!(
+        ready_ev,
+        tp_core::GlobalChatStreamEvent::Ready(ref r) if r.conversation_id == created_gc.id
+    ));
+    let done_ev = gc_stream
+        .next_event()
+        .await
+        .expect("stream done")
+        .expect("parse done");
+    assert!(matches!(
+        done_ev,
+        tp_core::GlobalChatStreamEvent::Done(ref d) if d.conversation_id == created_gc.id && d.has_draft
+    ));
+
+    let deleted_gc = client
+        .delete_global_chat(&created_gc.id)
+        .await
+        .expect("delete_global_chat");
+    assert!(deleted_gc.ok);
+    assert_eq!(deleted_gc.id, created_gc.id);
+
+    // 9. /api/onboard/create-repo validation contract (without calling gh)
+    let bad_create = client
+        .create_onboard_repo(&tp_core::OnboardCreateRepoRequest {
+            name: "-invalid".to_string(),
+            owner: None,
+            description: None,
+            private: true,
+            init_readme: false,
+        })
+        .await;
+    assert!(matches!(bad_create, Err(tp_core::CoreError::Api { status: 400, .. })));
+
+    // 10. /api/model-eval/* live scorecard & golden-set benchmark contract
+    let live_work = client
+        .get_model_eval_live(ModelEvalRole::Work, ModelEvalDays::Days(30))
+        .await
+        .expect("get_model_eval_live work");
+    assert_eq!(live_work.role, ModelEvalRole::Work);
+    assert_eq!(live_work.days, ModelEvalDays::Days(30));
+    assert_eq!(live_work.axes.len(), 5);
+
+    let live_review = client
+        .get_model_eval_live(ModelEvalRole::Review, ModelEvalDays::All)
+        .await
+        .expect("get_model_eval_live review all");
+    assert_eq!(live_review.role, ModelEvalRole::Review);
+    assert_eq!(live_review.days, ModelEvalDays::All);
+    assert_eq!(live_review.axes.len(), 5);
+
+    let suites = client
+        .get_model_eval_suites()
+        .await
+        .expect("get_model_eval_suites");
+    assert!(!suites.suites.is_empty());
+    assert!(suites.total_cases > 0);
+    assert!(suites.candidates.tools.contains(&"claude".to_string()));
+
+    let initial_runs = client
+        .get_model_eval_runs()
+        .await
+        .expect("get_model_eval_runs");
+    assert!(initial_runs.runs.is_empty());
+
+    let bad_start = client
+        .start_model_eval_run(&ModelEvalStartRequest {
+            suites: vec!["nonexistent".to_string()],
+            candidates: vec![],
+        })
+        .await;
+    assert!(matches!(bad_start, Err(tp_core::CoreError::Api { status: 400, .. })));
+
+    let first_suite_id = suites.suites[0].id.clone();
+    let started = client
+        .start_model_eval_run(&ModelEvalStartRequest {
+            suites: vec![first_suite_id],
+            candidates: vec![ModelEvalCandidate::new("claude", "opus", "high", false)],
+        })
+        .await
+        .expect("start_model_eval_run");
+    assert!(started.ok);
+    assert_eq!(started.run.status, ModelEvalRunStatus::Running);
+    let eval_run_id = started.run.id;
+
+    let runs_after = client
+        .get_model_eval_runs()
+        .await
+        .expect("get_model_eval_runs after start");
+    assert!(runs_after.runs.iter().any(|r| r.id == eval_run_id));
+
+    let detail = client
+        .get_model_eval_run(eval_run_id)
+        .await
+        .expect("get_model_eval_run");
+    assert_eq!(detail.run.id, eval_run_id);
+    assert_eq!(detail.run.status, ModelEvalRunStatus::Running);
+    assert_eq!(detail.summary.len(), 1);
+    assert_eq!(detail.summary[0].radar.len(), 5);
+
+    let missing_run = client.get_model_eval_run(999_999).await;
+    assert!(matches!(missing_run, Err(tp_core::CoreError::Api { status: 404, .. })));
+
+    let stopped = client
+        .stop_model_eval_run(eval_run_id)
+        .await
+        .expect("stop_model_eval_run");
+    assert!(stopped.ok);
+    assert_eq!(stopped.run.status, ModelEvalRunStatus::Stopped);
 }
 
 #[tokio::test]

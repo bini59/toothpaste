@@ -90,7 +90,7 @@ jobs:
 
   staging-docker:
     name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-docker' || 'staging-docker-metadata-edit' }}
-    needs: changes
+    needs: [changes, oss-check]
     if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -128,6 +128,15 @@ jobs:
           [ "$code" = 401 ] || { echo "/api/state: $code"; docker logs tp; exit 1; }
           docker exec tp tp --help >/dev/null
           docker exec tp claude --version
+          expected_ruff=$(python3 -c 'import tomllib; deps = tomllib.load(open("pyproject.toml", "rb"))["dependency-groups"]["dev"]; print(next(d.split("==", 1)[1] for d in deps if d.startswith("ruff==")))')
+          expected_pyright=$(python3 -c 'import tomllib; deps = tomllib.load(open("pyproject.toml", "rb"))["dependency-groups"]["dev"]; print(next(d.split("==", 1)[1] for d in deps if d.startswith("pyright==")))')
+          ruff_out=$(docker exec tp ruff --version)
+          echo "$ruff_out"
+          printf '%s\n' "$ruff_out" | grep -qE "(^|[[:space:]])${expected_ruff//./\\.}([[:space:]]|$)"
+          pyright_out=$(docker exec tp pyright --version)
+          echo "$pyright_out"
+          printf '%s\n' "$pyright_out" | grep -qE "(^|[[:space:]])${expected_pyright//./\\.}([[:space:]]|$)"
+          docker run --rm --network none ticket-pilot:ci sh -eu -c 'ruff --version >/dev/null && pyright --version >/dev/null'
           docker exec tp rustc --version
           docker exec tp cargo --version
           docker exec tp cargo clippy --version
@@ -152,7 +161,7 @@ jobs:
 
   staging-mode:
     name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-mode' || 'staging-mode-metadata-edit' }}
-    needs: changes
+    needs: [changes, oss-check]
     if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.mode == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -234,16 +243,27 @@ jobs:
         working-directory: docker
         run: docker compose logs tp || true; cat ~/tp-work/mode-state.json || true
 
+  # Desktop Rust sccache remote cache (Cloudflare R2):
+  # Configure these 4 repository secrets to enable R2-backed sccache and disable
+  # multi-GB Swatinem/rust-cache target/ uploads (keeping only lightweight registry cache):
+  #   - SCCACHE_R2_ENDPOINT:          https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+  #   - SCCACHE_R2_BUCKET:            <r2-bucket-name>
+  #   - SCCACHE_R2_ACCESS_KEY_ID:     <r2-api-token-access-key-id> (Object Read & Write)
+  #   - SCCACHE_R2_SECRET_ACCESS_KEY: <r2-api-token-secret-access-key>
+  # Recommended R2 bucket lifecycle rule: auto-expire objects under prefix
+  # "toothpaste-desktop/" after 14 days to keep storage bounded.
+  # When any secret is unset (e.g. before setup or on fork PRs), jobs safely fall
+  # back to SCCACHE_GHA_ENABLED=true and full Swatinem/rust-cache target/ caching.
   staging-desktop-ubuntu:
     name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-desktop-ubuntu' || 'staging-desktop-ubuntu-metadata-edit' }}
-    needs: changes
+    needs: [changes, oss-check]
     if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.desktop == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
       CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -252,7 +272,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libssl-dev \
+            lld pkg-config libssl-dev \
             libxkbcommon-dev libxkbcommon-x11-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libx11-dev libx11-xcb-dev \
@@ -262,13 +282,40 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - name: Configure sccache backend
+        id: sccache-config
+        shell: bash
+        env:
+          R2_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+        run: |
+          if [ -n "$R2_ENDPOINT" ] && [ -n "$R2_BUCKET" ] && [ -n "$R2_ACCESS_KEY_ID" ] && [ -n "$R2_SECRET_ACCESS_KEY" ]; then
+            {
+              printf 'SCCACHE_BUCKET=%s\n' "$R2_BUCKET"
+              printf 'SCCACHE_ENDPOINT=%s\n' "$R2_ENDPOINT"
+              printf 'SCCACHE_REGION=auto\n'
+              printf 'SCCACHE_S3_KEY_PREFIX=toothpaste-desktop/\n'
+              printf 'AWS_ACCESS_KEY_ID=%s\n' "$R2_ACCESS_KEY_ID"
+              printf 'AWS_SECRET_ACCESS_KEY=%s\n' "$R2_SECRET_ACCESS_KEY"
+              printf 'SCCACHE_GHA_ENABLED=false\n'
+            } >> "$GITHUB_ENV"
+            echo "r2_enabled=true" >> "$GITHUB_OUTPUT"
+            echo "sccache backend: Cloudflare R2 (prefix=toothpaste-desktop/)"
+          else
+            echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+            echo "r2_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "sccache backend: GitHub Actions cache fallback (R2 secrets not configured)"
+          fi
       - name: Set up sccache
         id: sccache
         uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "desktop -> target"
-          shared-key: "desktop-ubuntu"
+          shared-key: "desktop-ubuntu-${{ steps.sccache-config.outputs.r2_enabled == 'true' && 'r2' || 'gha' }}"
+          cache-targets: ${{ steps.sccache-config.outputs.r2_enabled != 'true' }}
           cache-on-failure: true
       - name: Run desktop workspace tests
         working-directory: desktop
@@ -282,13 +329,12 @@ jobs:
 
   staging-desktop-macos:
     name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-desktop-macos' || 'staging-desktop-macos-metadata-edit' }}
-    needs: changes
+    needs: [changes, oss-check]
     if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.desktop == 'true'
     runs-on: macos-latest
     timeout-minutes: 30
     env:
       RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
@@ -297,17 +343,41 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
+      - name: Configure sccache backend
+        id: sccache-config
+        shell: bash
+        env:
+          R2_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+        run: |
+          if [ -n "$R2_ENDPOINT" ] && [ -n "$R2_BUCKET" ] && [ -n "$R2_ACCESS_KEY_ID" ] && [ -n "$R2_SECRET_ACCESS_KEY" ]; then
+            {
+              printf 'SCCACHE_BUCKET=%s\n' "$R2_BUCKET"
+              printf 'SCCACHE_ENDPOINT=%s\n' "$R2_ENDPOINT"
+              printf 'SCCACHE_REGION=auto\n'
+              printf 'SCCACHE_S3_KEY_PREFIX=toothpaste-desktop/\n'
+              printf 'AWS_ACCESS_KEY_ID=%s\n' "$R2_ACCESS_KEY_ID"
+              printf 'AWS_SECRET_ACCESS_KEY=%s\n' "$R2_SECRET_ACCESS_KEY"
+              printf 'SCCACHE_GHA_ENABLED=false\n'
+            } >> "$GITHUB_ENV"
+            echo "r2_enabled=true" >> "$GITHUB_OUTPUT"
+            echo "sccache backend: Cloudflare R2 (prefix=toothpaste-desktop/)"
+          else
+            echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+            echo "r2_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "sccache backend: GitHub Actions cache fallback (R2 secrets not configured)"
+          fi
       - name: Set up sccache
         id: sccache
         uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "desktop -> target"
-          shared-key: "desktop-macos"
+          shared-key: "desktop-macos-${{ steps.sccache-config.outputs.r2_enabled == 'true' && 'r2' || 'gha' }}"
+          cache-targets: ${{ steps.sccache-config.outputs.r2_enabled != 'true' }}
           cache-on-failure: true
-      - name: Check desktop workspace on macOS
-        working-directory: desktop
-        run: cargo check --workspace --target aarch64-apple-darwin
       - name: Package and verify macOS .app and .dmg
         run: |
           desktop/macos/package-macos.sh \
@@ -334,13 +404,12 @@ jobs:
 
   staging-desktop-windows:
     name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-desktop-windows' || 'staging-desktop-windows-metadata-edit' }}
-    needs: changes
+    needs: [changes, oss-check]
     if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.desktop == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     env:
       RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
       CARGO_INCREMENTAL: "0"
     steps:
       - name: Exclude Cargo and workspace paths from Windows Defender
@@ -362,20 +431,63 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+      - name: Enable lld-link if available
+        shell: pwsh
+        run: |
+          $lldCmd = Get-Command "lld-link" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $lldPath = if ($lldCmd) { $lldCmd.Source } else { "" }
+          if (-not $lldPath) {
+            $llvmDir = "C:\Program Files\LLVM\bin"
+            $llvmCandidate = Join-Path $llvmDir "lld-link.exe"
+            if (Test-Path -LiteralPath $llvmCandidate -PathType Leaf) {
+              $llvmDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $lldPath = $llvmCandidate
+            }
+          }
+          if ($lldPath) {
+            Write-Host "Using lld-link: $lldPath"
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            Write-Host "lld-link not found; falling back to default MSVC link.exe."
+          }
+      - name: Configure sccache backend
+        id: sccache-config
+        shell: bash
+        env:
+          R2_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+        run: |
+          if [ -n "$R2_ENDPOINT" ] && [ -n "$R2_BUCKET" ] && [ -n "$R2_ACCESS_KEY_ID" ] && [ -n "$R2_SECRET_ACCESS_KEY" ]; then
+            {
+              printf 'SCCACHE_BUCKET=%s\n' "$R2_BUCKET"
+              printf 'SCCACHE_ENDPOINT=%s\n' "$R2_ENDPOINT"
+              printf 'SCCACHE_REGION=auto\n'
+              printf 'SCCACHE_S3_KEY_PREFIX=toothpaste-desktop/\n'
+              printf 'AWS_ACCESS_KEY_ID=%s\n' "$R2_ACCESS_KEY_ID"
+              printf 'AWS_SECRET_ACCESS_KEY=%s\n' "$R2_SECRET_ACCESS_KEY"
+              printf 'SCCACHE_GHA_ENABLED=false\n'
+            } >> "$GITHUB_ENV"
+            echo "r2_enabled=true" >> "$GITHUB_OUTPUT"
+            echo "sccache backend: Cloudflare R2 (prefix=toothpaste-desktop/)"
+          else
+            echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+            echo "r2_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "sccache backend: GitHub Actions cache fallback (R2 secrets not configured)"
+          fi
       - name: Set up sccache
         id: sccache
         uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "desktop -> target"
-          shared-key: "desktop-windows"
+          shared-key: "desktop-windows-${{ steps.sccache-config.outputs.r2_enabled == 'true' && 'r2' || 'gha' }}"
+          cache-targets: ${{ steps.sccache-config.outputs.r2_enabled != 'true' }}
           cache-on-failure: true
       - name: Run desktop workspace tests on Windows
         working-directory: desktop
-        run: cargo test --workspace
-      - name: Check desktop workspace on Windows
-        working-directory: desktop
-        run: cargo check --workspace --target x86_64-pc-windows-msvc
+        run: cargo test --workspace --target x86_64-pc-windows-msvc
       - name: Package and verify Windows .msi and .zip
         shell: pwsh
         run: |

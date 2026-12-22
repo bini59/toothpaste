@@ -50,11 +50,31 @@ def _start(meta):
     return start if type(start) in (float, int) and 0 < start <= _now_time() else None
 
 
+def _model_meta(meta: dict) -> tuple[str | None, str | None, int | None]:
+    """Extract (model, effort, ultracode) from runner .log.json metadata."""
+    model = meta.get("model")
+    effort = meta.get("effort")
+    ultracode = meta.get("ultracode")
+    model_val = model if isinstance(model, str) and model else None
+    effort_val = effort if isinstance(effort, str) and effort else None
+    if isinstance(ultracode, bool):
+        ultra_val: int | None = int(ultracode)
+    elif type(ultracode) is int and ultracode in (0, 1):
+        ultra_val = ultracode
+    else:
+        ultra_val = None
+    return model_val, effort_val, ultra_val
+
+
 def register(con, handle, kind, ticket_gid=None, *, track_ws_set=False):
     if log := runner.log_path(handle):
-        con.execute("""INSERT OR IGNORE INTO metric_agent_runs(log,handle,kind,ticket_gid,started_at,has_ws_set)
-                       VALUES(?,?,?,?,?,?)""",
-                    (str(log), handle, kind, ticket_gid, _start(_meta(log)), 0 if track_ws_set else None))
+        meta = _meta(log)
+        model, effort, ultracode = _model_meta(meta)
+        con.execute("""INSERT OR IGNORE INTO metric_agent_runs(
+                         log,handle,kind,ticket_gid,started_at,has_ws_set,model,effort,ultracode)
+                       VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (str(log), handle, kind, ticket_gid, _start(meta), 0 if track_ws_set else None,
+                     model, effort, ultracode))
 
 
 def workspace_signal(con, handle, *, exit_event=False):
@@ -110,16 +130,20 @@ def _discover_history(con):
         tag = match[1]
         meta = _meta(log)
         if tag == "auto-review":
-            entries.append((str(log), "review", None, _start(meta)))
+            entries.append((str(log), "review", None, _start(meta), *_model_meta(meta)))
         elif worktrees:
             cwd = meta.get("cwd")
             gids = worktrees.get((os.path.realpath(cwd), tag)) if isinstance(cwd, str) and "\0" not in cwd else None
             if gids and len(gids) == 1:
-                entries.append((str(log), "work", next(iter(gids)), _start(meta)))
+                entries.append((str(log), "work", next(iter(gids)), _start(meta), *_model_meta(meta)))
     with con:
         for handle, kind, gid in handles:
             register(con, handle, kind, gid)
-        con.executemany("INSERT OR IGNORE INTO metric_agent_runs(log,kind,ticket_gid,started_at) VALUES(?,?,?,?)", entries)
+        con.executemany(
+            """INSERT OR IGNORE INTO metric_agent_runs(log,kind,ticket_gid,started_at,model,effort,ultracode)
+               VALUES(?,?,?,?,?,?,?)""",
+            entries,
+        )
         meta_set(con, "metrics_history_discovered", True)
 
 
@@ -358,6 +382,7 @@ def collect(con, batch=40, budget=8):
     _backfill_codex(con)
     _backfill_agy(con)
     _backfill_subagents(con)
+    _backfill_model_meta(con)
     deadline = _now_monotonic() + budget
     # Runs whose zstd decoder failed (unmeasured runs and split backfills alike) go last, the one tried longest ago
     # first. A decoder that keeps failing on one rollout, or a slow one that uses up the budget, must not keep readable
@@ -428,6 +453,7 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
         log = Path(row["log"])
         meta = _meta(log)
         start = _start(meta)
+        model, effort, ultracode = _model_meta(meta)
         if row["log"] in retry:
             start, end = row["started_at"], row["finished_at"]
             boundaries, owners = (
@@ -454,11 +480,17 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
                 if tokens is not None or calls is not None:
                     con.execute("""UPDATE metric_agent_runs SET tool=COALESCE(?,tool),tokens=?,tool_calls=?,
                                    help_calls=?,dev_calls=?,wait_calls=?,input_tokens=?,cache_read_tokens=?,
-                                   cache_write_tokens=?,output_tokens=?,subagent_calls=?,subagent_tokens=?
+                                   cache_write_tokens=?,output_tokens=?,subagent_calls=?,subagent_tokens=?,
+                                   model=COALESCE(model,?),effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
                                    WHERE log=?""",
                                 (tool, _total(tokens), calls, *patterns, *_split(tokens),
-                                 sub_calls, sub_tokens, str(log)))
+                                 sub_calls, sub_tokens, model, effort, ultracode, str(log)))
                     _save_shares(con, log, boundaries, owners, shares)
+                elif model is not None or effort is not None or ultracode is not None:
+                    con.execute("""UPDATE metric_agent_runs
+                                   SET model=COALESCE(model,?),effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
+                                   WHERE log=?""",
+                                (model, effort, ultracode, str(log)))
                 _set_retry(con, retry)
                 if in_subagent:
                     _set_subagent_retry(con, subagent_retry)
@@ -518,8 +550,11 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
                 retry.add(row["log"])
                 tool = runner.log_session(log, meta)[0]
                 with con:
-                    con.execute("UPDATE metric_agent_runs SET started_at=?,finished_at=?,tool=? WHERE log=?",
-                                (start, end, tool if isinstance(tool, str) else None, str(log)))
+                    con.execute("""UPDATE metric_agent_runs
+                                   SET started_at=?,finished_at=?,tool=?,
+                                       model=COALESCE(model,?),effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
+                                   WHERE log=?""",
+                                (start, end, tool if isinstance(tool, str) else None, model, effort, ultracode, str(log)))
                     _set_retry(con, retry)
                 # Without a decoder the split backfill skips compressed rollouts this tick; a kill on this rollout does
                 # not stop the others.
@@ -534,9 +569,11 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
             with con:
                 con.execute("""UPDATE metric_agent_runs SET started_at=?,finished_at=?,tool=?,tokens=?,tool_calls=?,
                                help_calls=?,dev_calls=?,wait_calls=?,input_tokens=?,cache_read_tokens=?,
-                               cache_write_tokens=?,output_tokens=?,subagent_calls=?,subagent_tokens=? WHERE log=?""",
+                               cache_write_tokens=?,output_tokens=?,subagent_calls=?,subagent_tokens=?,
+                               model=COALESCE(model,?),effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
+                               WHERE log=?""",
                             (start, end, tool, _total(tokens), calls, *patterns, *_split(tokens),
-                             sub_calls, sub_tokens, str(log)))
+                             sub_calls, sub_tokens, model, effort, ultracode, str(log)))
                 _save_shares(con, log, boundaries, owners, shares)
         else:
             continue
@@ -595,3 +632,37 @@ def _backfill_subagents(con):
     with con:
         _set_subagent_retry(con, logs | set(meta_get(con, SUBAGENT_RETRY) or []))
         meta_set(con, SUBAGENT_BACKFILL, _now_time())
+
+
+MODEL_META_BACKFILL = "model_meta_backfill"
+
+
+def _backfill_model_meta(con):
+    """TOOTHPASTE-571, once per DB: backfill model, effort, and ultracode on completed metric_agent_runs
+    rows where model IS NULL from their remaining .log.json files. Unreadable logs stay NULL."""
+    if meta_get(con, MODEL_META_BACKFILL):
+        return
+    rows = con.execute(
+        "SELECT log, model, effort, ultracode FROM metric_agent_runs WHERE finished_at > 0 AND model IS NULL"
+    ).fetchall()
+    updates = []
+    for row in rows:
+        meta = _meta(Path(row["log"]))
+        if not meta:
+            continue
+        model, effort, ultracode = _model_meta(meta)
+        if (
+            model is not None
+            or (row["effort"] is None and effort is not None)
+            or (row["ultracode"] is None and ultracode is not None)
+        ):
+            updates.append((model, effort, ultracode, row["log"]))
+    with con:
+        if updates:
+            con.executemany(
+                """UPDATE metric_agent_runs
+                   SET model=COALESCE(model,?), effort=COALESCE(effort,?), ultracode=COALESCE(ultracode,?)
+                   WHERE log=?""",
+                updates,
+            )
+        meta_set(con, MODEL_META_BACKFILL, _now_time())

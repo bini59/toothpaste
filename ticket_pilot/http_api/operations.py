@@ -12,6 +12,7 @@ from .. import devserver as DS
 from .. import docker_update as DU
 from .. import metrics as MET
 from .. import mode as MO
+from .. import model_eval_live as MEL
 from .. import sysjobs as SJ
 from .. import update as UP
 from ..config_runtime import repo_rules
@@ -143,6 +144,19 @@ def get_metrics(req):
         with closing(db()) as con:
             con.execute("BEGIN")
             data = MET.report(con, mark_id=mark_id, days=days, granularity=granularity, rules=rules)
+    except ValueError as e:
+        return req._send(400, {"error": str(e)})
+    return req._send(200, data)
+
+
+def get_model_eval_live(req):
+    query = req.query(keep_blank_values=True)
+    try:
+        role = query.get("role", ["work"])[0]
+        raw_days = query["days"][0] if "days" in query else MEL.DEFAULT_DAYS
+        with closing(db()) as con:
+            con.execute("BEGIN")
+            data = MEL.live_scorecard(con, role=role, days=raw_days)
     except ValueError as e:
         return req._send(400, {"error": str(e)})
     return req._send(200, data)

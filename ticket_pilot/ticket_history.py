@@ -19,7 +19,7 @@ from .staging import configuration_error
 # The general events log also has process errors, command lines and other operational detail.
 SYSTEM_EVENTS = {
     "abandoned", "adopt", "agent_exit", "agent_limit", "agent_timeout", "approve", "assign", "check_fail", "check_override",
-    "conflict", "conflict_rework", "deploy", "dispatch", "merge", "milestone", "release", "retarget", "review_override",
+    "check_rerun", "conflict", "conflict_rework", "deploy", "dispatch", "merge", "milestone", "release", "retarget", "review_override",
     "rework", "rework_cap", "skip", "stage", "unblock", "violation", "ws_set_blocked",
 }
 BLOCK_CAUSES = {"agent_exit", "agent_limit", "agent_timeout", "check_fail", "rework_cap", "violation", "ws_set_blocked"}

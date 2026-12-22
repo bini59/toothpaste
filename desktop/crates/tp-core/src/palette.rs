@@ -62,6 +62,7 @@ pub struct PaletteInput<'a> {
 
 const DEFAULT_SCREENS: &[(&str, &str, &str)] = &[
     ("inbox", "수신함", "알림 · 안 읽은 대화"),
+    ("chat", "전체 대화", "모든 프로젝트 질의 · 초안 생성"),
     ("board", "보드", "칸반 보드 · 리뷰 · 승인"),
     ("tickets", "전체 티켓", "검색 · 필터 · 테이블"),
     ("blocked", "막힘 티켓", "막힘 이력 타임라인 · 답장"),
@@ -72,6 +73,7 @@ const DEFAULT_SCREENS: &[(&str, &str, &str)] = &[
     ("gardener", "정원사", "반복 실수 분석 · 제안 승인 · 리뷰 지적"),
     ("monitoring", "모니터링", "지표 · 리뷰 · 로그 · 시스템 자동화 · 설정 이력"),
     ("metrics", "지표", "도달률 · 토큰 · 작업/리뷰 시간 · CI/CD · 채팅 압축"),
+    ("model-eval", "모델 평가", "실운영 모델 비교 · 골든셋 벤치마크"),
     ("reviews", "리뷰어", "PR AI 리뷰 목록 · 판정 · 본문"),
     ("log", "전체 로그", "이벤트 · tp tick 자동화 스냅샷"),
     ("system-jobs", "시스템 자동화", "launchd · cron · Codex 앱 로그"),
@@ -440,5 +442,8 @@ mod tests {
 
         let by_screen = filter_palette_items(&items, "막힘", 20);
         assert!(by_screen.iter().any(|i| i.id == "screen:blocked"));
+
+        let by_eval = filter_palette_items(&items, "모델 평가", 20);
+        assert!(by_eval.iter().any(|i| i.id == "screen:model-eval"));
     }
 }

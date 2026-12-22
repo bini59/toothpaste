@@ -555,7 +555,7 @@ FAKE_CODEX_SCRIPT = textwrap.dedent(
         branch = run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd).stdout.strip()
         key_match = re.search(r"#\\s*(?:Rework\\s+)?([A-Za-z0-9_.-]+):", prompt)
         key = key_match.group(1) if key_match else branch.rsplit("/", 1)[-1]
-        base_match = re.search(r"--base\\s+([^\\s`]+)", prompt)
+        base_match = re.search(r"gh pr create\\b[^\\n`]*--base\\s+([^\\s`]+)", prompt)
         base_branch = base_match.group(1) if base_match else "staging"
 
         work_file = cwd / "work.txt"

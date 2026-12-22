@@ -25,11 +25,15 @@ use crate::gardener_view::{
     FindingFilter, GardenerTab, GardenerViewState, RepoErrorState, create_gardener_dismiss_input,
     render_gardener_view,
 };
+use crate::global_chat_view::{GlobalChatViewState, render_global_chat_view};
 use crate::help_view::{HelpViewState, render_help_view};
 use crate::inbox_view::{InboxViewState, render_inbox_view};
 use crate::milestones_view::{
     MilestonesViewState, OtherSubtasksConflictModal, render_milestones_view,
     render_other_subtasks_modal,
+};
+use crate::model_eval_view::{
+    MAX_BENCHMARK_CANDIDATES, ModelEvalMode, ModelEvalViewState, build_benchmark_catalog_options,
 };
 use crate::monitoring_view::{MetricsSubTab, MonitoringViewState, render_monitoring_view};
 use crate::office_view::{OfficeViewState, render_office_view};
@@ -92,7 +96,9 @@ use tp_core::{
     GardenerRunsResponse,
     HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind, InboxDestination, InboxPriorityFilter, InboxScope,
     InboxTarget, LanMeOutcome, MetricMarker,
-    MetricsReport, MultiInboxHub,
+    MetricsReport, ModelEvalDays, ModelEvalLiveResponse, ModelEvalRole, ModelEvalRunDetail,
+    ModelEvalRunsResponse, ModelEvalStartRequest, ModelEvalStartResponse, ModelEvalStopResponse,
+    ModelEvalSuitesResponse, MultiInboxHub,
     MultiInboxProfileInput, MultiInboxSnapshot, NativeNotificationTracker, PaletteTarget,
     ProfileConnectionStatus,
     ProfileStore, Project, ProjectMemory, ProjectMemorySaveResponse, ReplyRequest, Review,
@@ -184,6 +190,7 @@ pub enum ProjectTab {
 pub enum MonitoringSection {
     Hub,
     Metrics,
+    ModelEval,
     Reviews,
     Log,
     SystemJobs,
@@ -193,6 +200,9 @@ pub enum MonitoringSection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavRoute {
     Inbox,
+    GlobalChat {
+        conversation_id: Option<String>,
+    },
     Board {
         ticket_key: Option<String>,
         ticket_gid: Option<String>,
@@ -230,6 +240,12 @@ impl NavRoute {
     pub fn hash(&self) -> String {
         match self {
             Self::Inbox => "#inbox".to_string(),
+            Self::GlobalChat { conversation_id } => match conversation_id {
+                Some(id) if !id.trim().is_empty() => {
+                    format!("#chat/{}", encode_hash_segment(id.trim()))
+                }
+                _ => "#chat".to_string(),
+            },
             Self::Board { ticket_key, .. } => match ticket_key {
                 Some(key) if !key.trim().is_empty() => {
                     format!("#board/{}", encode_hash_segment(key.trim()))
@@ -266,6 +282,7 @@ impl NavRoute {
             Self::Monitoring(sec) => match sec {
                 MonitoringSection::Hub => "#monitoring".to_string(),
                 MonitoringSection::Metrics => "#metrics".to_string(),
+                MonitoringSection::ModelEval => "#model-eval".to_string(),
                 MonitoringSection::Reviews => "#reviews".to_string(),
                 MonitoringSection::Log => "#log".to_string(),
                 MonitoringSection::SystemJobs => "#jobs".to_string(),
@@ -305,6 +322,7 @@ impl NavRoute {
     pub fn titlebar_label(&self, projects: &[Project]) -> String {
         match self {
             Self::Inbox => "수신함".to_string(),
+            Self::GlobalChat { .. } => "전체 대화".to_string(),
             Self::Board { ticket_key, .. } => match ticket_key {
                 Some(key) if !key.trim().is_empty() => format!("보드 · {}", key.trim()),
                 _ => "보드".to_string(),
@@ -322,6 +340,7 @@ impl NavRoute {
             Self::Monitoring(sec) => match sec {
                 MonitoringSection::Hub => "모니터링".to_string(),
                 MonitoringSection::Metrics => "모니터링 · 지표".to_string(),
+                MonitoringSection::ModelEval => "모니터링 · 모델 평가".to_string(),
                 MonitoringSection::Reviews => "모니터링 · 리뷰어".to_string(),
                 MonitoringSection::Log => "모니터링 · 전체 로그".to_string(),
                 MonitoringSection::SystemJobs => "모니터링 · 시스템 자동화".to_string(),
@@ -367,6 +386,7 @@ impl NavRoute {
             Self::Start => Some("시작하기"),
             Self::Update => Some("업데이트"),
             Self::Inbox
+            | Self::GlobalChat { .. }
             | Self::Board { .. }
             | Self::Tickets
             | Self::Blocked { .. }
@@ -934,6 +954,46 @@ pub(crate) enum ShellAsyncEvent {
         profile_id: String,
         result: Result<Vec<ConfigHistoryRow>, String>,
     },
+    ModelEvalLiveLoaded {
+        profile_id: String,
+        token: RequestToken,
+        result: Result<ModelEvalLiveResponse, String>,
+    },
+    ModelEvalSuitesLoaded {
+        profile_id: String,
+        token: RequestToken,
+        result: Result<ModelEvalSuitesResponse, String>,
+    },
+    ModelEvalRunsLoaded {
+        profile_id: String,
+        token: RequestToken,
+        result: Result<ModelEvalRunsResponse, String>,
+    },
+    ModelEvalRunDetailLoaded {
+        profile_id: String,
+        token: RequestToken,
+        run_id: i64,
+        result: Result<ModelEvalRunDetail, String>,
+    },
+    ModelEvalStarted {
+        profile_id: String,
+        token: RequestToken,
+        result: Result<ModelEvalStartResponse, String>,
+    },
+    ModelEvalStopped {
+        profile_id: String,
+        token: RequestToken,
+        run_id: i64,
+        result: Result<ModelEvalStopResponse, String>,
+    },
+    ModelEvalPolled {
+        profile_id: String,
+        token: RequestToken,
+        target_run_id: Option<i64>,
+        runs_result: Result<ModelEvalRunsResponse, String>,
+        detail_result: Option<Result<ModelEvalRunDetail, String>>,
+        finished: bool,
+    },
     HelpGuideLoaded {
         profile_id: String,
         result: Result<String, String>,
@@ -975,11 +1035,13 @@ pub struct DesktopShell {
     pub(crate) palette_state: CommandPaletteState,
     pub(crate) usage_state: UsageCardState,
     pub(crate) chat_state: ChatViewState,
+    pub(crate) global_chat_state: GlobalChatViewState,
     pub(crate) milestones_state: MilestonesViewState,
     pub(crate) release_state: ReleaseViewState,
     pub(crate) automations_state: AutomationsViewState,
     pub(crate) gardener_state: GardenerViewState,
     pub(crate) monitoring_state: MonitoringViewState,
+    pub(crate) model_eval_state: ModelEvalViewState,
     pub(crate) office_state: OfficeViewState,
     pub(crate) help_state: HelpViewState,
     pub(crate) copied_code_block: CopiedCodeBlockState,
@@ -991,7 +1053,7 @@ pub struct DesktopShell {
     active_stream_connected: bool,
     pub(crate) active_status_error: Option<(ProfileConnectionStatus, String)>,
 
-    route: NavRoute,
+    pub(crate) route: NavRoute,
     route_history: RouteHistory,
     pub(crate) theme_preference: ThemePreference,
     pub(crate) ui_scale_percent: u16,
@@ -1021,6 +1083,8 @@ pub struct DesktopShell {
     pub(crate) board_override_input: Entity<TextareaState>,
     chat_composer_input: Entity<TextareaState>,
     pub(crate) chat_rename_input: Entity<InputState>,
+    pub(crate) global_chat_composer_input: Entity<TextareaState>,
+    pub(crate) global_chat_rename_input: Entity<InputState>,
     pub(crate) chat_search_input: Entity<InputState>,
     pub(crate) chat_memory_input: Entity<TextareaState>,
     pub(crate) chat_fts_search_input: Entity<InputState>,
@@ -1040,6 +1104,7 @@ pub struct DesktopShell {
 
 impl Drop for DesktopShell {
     fn drop(&mut self) {
+        self.model_eval_state.abort_poll();
         if let Some(handle) = self.dev_poll_abort.take() {
             handle.abort();
         }
@@ -1250,6 +1315,16 @@ impl DesktopShell {
         });
         let chat_rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("대화 제목을 입력하세요"));
+        let global_chat_composer_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(format!(
+                    "모든 프로젝트에 대해 질문하거나 새 프로젝트 초안을 요청하세요… (Enter / {} 전송)",
+                    crate::ui::send_shortcut_label()
+                ))
+                .submit_on_enter(true)
+        });
+        let global_chat_rename_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("대화 제목"));
         let chat_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("아카이브 제목 · 내용 필터"));
         let chat_memory_input = cx.new(|cx| {
@@ -1372,8 +1447,7 @@ impl DesktopShell {
             |this, entity, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change)
                     && this.chat_state.memory_modal.loaded
-                    && !this.chat_state.memory_modal.syncing_input
-                    && !this.chat_state.memory_modal.pending_input_sync
+                    && !this.chat_state.memory_modal.input_sync.should_ignore_change()
                 {
                     this.chat_state.memory_modal.content = entity.read(cx).value().to_string();
                     this.chat_state.memory_modal.notice = None;
@@ -1412,6 +1486,26 @@ impl DesktopShell {
             |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.submit_chat_rename(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &global_chat_composer_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary, shift } = ev
+                    && (*secondary || !*shift)
+                {
+                    this.submit_global_chat_composer(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &global_chat_rename_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.commit_global_chat_rename(window, cx);
                 }
             },
         ));
@@ -1457,8 +1551,7 @@ impl DesktopShell {
                     this.submit_chat_composer(window, cx);
                 }
                 InputEvent::Change
-                    if !this.chat_state.syncing_composer_input
-                        && !this.chat_state.pending_composer_sync =>
+                    if !this.chat_state.composer_sync.should_ignore_change() =>
                 {
                     let value = entity.read(cx).value().to_string();
                     this.save_active_chat_draft_text(value);
@@ -1574,11 +1667,13 @@ impl DesktopShell {
             palette_state: CommandPaletteState::default(),
             usage_state: UsageCardState::default(),
             chat_state: ChatViewState::default(),
+            global_chat_state: GlobalChatViewState::default(),
             milestones_state: MilestonesViewState::default(),
             release_state: ReleaseViewState::default(),
             automations_state: AutomationsViewState::default(),
             gardener_state: GardenerViewState::default(),
             monitoring_state: MonitoringViewState::new(),
+            model_eval_state: ModelEvalViewState::new(),
             office_state: OfficeViewState::default(),
             help_state: HelpViewState::default(),
             copied_code_block: CopiedCodeBlockState::default(),
@@ -1617,6 +1712,8 @@ impl DesktopShell {
             board_override_input,
             chat_composer_input,
             chat_rename_input,
+            global_chat_composer_input,
+            global_chat_rename_input,
             chat_search_input,
             chat_memory_input,
             chat_fts_search_input,
@@ -1789,6 +1886,18 @@ impl DesktopShell {
                                 }
                             } else if let NavRoute::Monitoring(sec) = self.route {
                                 match sec {
+                                    MonitoringSection::ModelEval => {
+                                        if self.model_eval_state.mode == ModelEvalMode::Live {
+                                            self.fetch_model_eval_live(cx);
+                                        } else {
+                                            self.fetch_model_eval_runs(cx);
+                                            if let Some(run_id) =
+                                                self.model_eval_state.active_run_id()
+                                            {
+                                                self.fetch_model_eval_run_detail(run_id, cx);
+                                            }
+                                        }
+                                    }
                                     MonitoringSection::Reviews => {
                                         self.fetch_monitoring_reviews(cx);
                                     }
@@ -1820,6 +1929,11 @@ impl DesktopShell {
                             ) {
                                 self.refresh_chat_on_topic_update(cx);
                             }
+                        }
+                        if topics.iter().any(|t| t == "chat")
+                            && matches!(self.route, NavRoute::GlobalChat { .. })
+                        {
+                            self.refresh_global_chat_on_topic_update(cx);
                         }
                     }
                     ActiveProfileStreamEvent::Unauthorized { message, .. } => {
@@ -2479,7 +2593,7 @@ impl DesktopShell {
                         self.chat_state.memory_modal.max_length = mem.max_length;
                         self.chat_state.memory_modal.updated_at = mem.updated_at;
                         self.chat_state.memory_modal.updated_by = mem.updated_by;
-                        self.chat_state.memory_modal.pending_input_sync = true;
+                        self.chat_state.memory_modal.input_sync.mark_pending();
                         self.sync_pending_chat_memory_input(window, cx);
                     }
                     Err(err) => {
@@ -2510,7 +2624,7 @@ impl DesktopShell {
                         self.chat_state.memory_modal.updated_by = saved.updated_by;
                         self.chat_state.memory_modal.notice =
                             Some("프로젝트 메모리를 저장했어요.".to_string());
-                        self.chat_state.memory_modal.pending_input_sync = true;
+                        self.chat_state.memory_modal.input_sync.mark_pending();
                         self.sync_pending_chat_memory_input(window, cx);
                     }
                     Err(err) => {
@@ -2730,7 +2844,7 @@ impl DesktopShell {
                             self.chat_state.memory_modal.max_length = promoted.max_length;
                             self.chat_state.memory_modal.updated_at = promoted.updated_at;
                             self.chat_state.memory_modal.updated_by = promoted.updated_by;
-                            self.chat_state.memory_modal.pending_input_sync = true;
+                            self.chat_state.memory_modal.input_sync.mark_pending();
                             self.sync_pending_chat_memory_input(window, cx);
                         }
                     }
@@ -3122,7 +3236,7 @@ impl DesktopShell {
                             self.chat_state.active_draft_key = None;
                             self.chat_state.draft_attachments.clear();
                             self.chat_state.draft_images.clear();
-                            self.chat_state.pending_composer_sync = true;
+                            self.chat_state.composer_sync.mark_pending();
                         }
                     }
                     self.chat_state
@@ -4125,7 +4239,7 @@ impl DesktopShell {
                         }
                         self.monitoring_state.mark_modal_open = false;
                         self.monitoring_state.mark_error = None;
-                        self.monitoring_state.pending_clear_mark_input = true;
+                        self.monitoring_state.mark_input_sync.mark_pending();
                         self.monitoring_state.metrics_tab = MetricsSubTab::Comparison;
                         self.select_comparison_marker(marker_id, cx);
                         self.fetch_metrics_data(cx);
@@ -4267,6 +4381,215 @@ impl DesktopShell {
                         self.monitoring_state.history_error = Some(err);
                     }
                 }
+                cx.notify();
+            }
+            ShellAsyncEvent::ModelEvalLiveLoaded {
+                profile_id,
+                token,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.model_eval_state.live_req.finish(token).is_none()
+                {
+                    return;
+                }
+                self.model_eval_state.live_loading = false;
+                match result {
+                    Ok(resp) => {
+                        self.model_eval_state.live_response = Some(resp);
+                        self.model_eval_state.live_error = None;
+                    }
+                    Err(err) => {
+                        self.model_eval_state.live_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ModelEvalSuitesLoaded {
+                profile_id,
+                token,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.model_eval_state.suites_req.finish(token).is_none()
+                {
+                    return;
+                }
+                self.model_eval_state.suites_loading = false;
+                match result {
+                    Ok(resp) => {
+                        self.model_eval_state.suites_response = Some(resp);
+                        self.model_eval_state.suites_error = None;
+                        self.model_eval_state.initialize_suites_if_needed();
+                        self.model_eval_state.initialize_candidates_if_needed();
+                    }
+                    Err(err) => {
+                        self.model_eval_state.suites_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ModelEvalRunsLoaded {
+                profile_id,
+                token,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.model_eval_state.runs_req.finish(token).is_none()
+                {
+                    return;
+                }
+                self.model_eval_state.runs_loading = false;
+                match result {
+                    Ok(resp) => {
+                        self.model_eval_state.runs = resp.runs;
+                        self.model_eval_state.runs_loaded = true;
+                        self.model_eval_state.runs_error = None;
+                        let active_id = self.model_eval_state.active_run_id();
+                        self.model_eval_state.initialize_candidates_if_needed();
+                        if let Some(id) = active_id {
+                            let need_detail = self
+                                .model_eval_state
+                                .active_run_detail
+                                .as_ref()
+                                .is_none_or(|d| d.run.id != id);
+                            let loading_this_run =
+                                self.model_eval_state.run_detail_req.in_flight() == Some(&id);
+                            if need_detail && !loading_this_run {
+                                self.fetch_model_eval_run_detail(id, cx);
+                            }
+                        } else {
+                            self.model_eval_state.active_run_detail = None;
+                        }
+                    }
+                    Err(err) => {
+                        self.model_eval_state.runs_error = Some(err);
+                    }
+                }
+                self.sync_model_eval_poll();
+                cx.notify();
+            }
+            ShellAsyncEvent::ModelEvalRunDetailLoaded {
+                profile_id,
+                token,
+                run_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.model_eval_state.run_detail_req.finish(token).is_none()
+                {
+                    return;
+                }
+                self.model_eval_state.run_detail_loading = false;
+                if self.model_eval_state.active_run_id() != Some(run_id) {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(detail) => {
+                        self.model_eval_state.active_run_detail = Some(detail);
+                        self.model_eval_state.run_detail_error = None;
+                    }
+                    Err(err) => {
+                        self.model_eval_state.run_detail_error = Some(err);
+                    }
+                }
+                self.sync_model_eval_poll();
+                cx.notify();
+            }
+            ShellAsyncEvent::ModelEvalStarted {
+                profile_id,
+                token,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.model_eval_state.start_req.finish(token).is_none()
+                {
+                    return;
+                }
+                self.model_eval_state.starting = false;
+                match result {
+                    Ok(resp) => {
+                        let new_id = resp.run.id;
+                        self.model_eval_state.runs.retain(|r| r.id != new_id);
+                        self.model_eval_state.runs.insert(0, resp.run);
+                        self.model_eval_state.selected_run_id = Some(new_id);
+                        self.model_eval_state.active_run_detail = None;
+                        self.model_eval_state.expanded_case_id = None;
+                        self.model_eval_state.action_error = None;
+                        self.fetch_model_eval_runs(cx);
+                        self.fetch_model_eval_run_detail(new_id, cx);
+                    }
+                    Err(err) => {
+                        self.model_eval_state.action_error = Some(err);
+                    }
+                }
+                self.sync_model_eval_poll();
+                cx.notify();
+            }
+            ShellAsyncEvent::ModelEvalStopped {
+                profile_id,
+                token,
+                run_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.model_eval_state.stop_req.finish(token).is_none()
+                {
+                    return;
+                }
+                self.model_eval_state.stopping = false;
+                match result {
+                    Ok(resp) => {
+                        if let Some(existing) =
+                            self.model_eval_state.runs.iter_mut().find(|r| r.id == run_id)
+                        {
+                            *existing = resp.run.clone();
+                        }
+                        if let Some(detail) = self.model_eval_state.active_run_detail.as_mut()
+                            && detail.run.id == run_id
+                        {
+                            detail.run = resp.run;
+                        }
+                        self.model_eval_state.action_error = None;
+                        self.fetch_model_eval_runs(cx);
+                        self.fetch_model_eval_run_detail(run_id, cx);
+                    }
+                    Err(err) => {
+                        self.model_eval_state.action_error = Some(err);
+                    }
+                }
+                self.sync_model_eval_poll();
+                cx.notify();
+            }
+            ShellAsyncEvent::ModelEvalPolled {
+                profile_id,
+                token,
+                target_run_id,
+                runs_result,
+                detail_result,
+                finished,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || !self.model_eval_state.poll_slot.is_current(token)
+                {
+                    return;
+                }
+                if let Ok(resp) = runs_result {
+                    self.model_eval_state.runs = resp.runs;
+                    self.model_eval_state.runs_loaded = true;
+                    self.model_eval_state.runs_error = None;
+                }
+                if let (Some(target_id), Some(Ok(detail))) = (target_run_id, detail_result)
+                    && self.model_eval_state.active_run_id() == Some(target_id)
+                {
+                    self.model_eval_state.active_run_detail = Some(detail);
+                    self.model_eval_state.run_detail_error = None;
+                }
+                if finished {
+                    self.model_eval_state.abort_poll();
+                }
+                self.sync_model_eval_poll();
                 cx.notify();
             }
             ShellAsyncEvent::HelpGuideLoaded { profile_id, result } => {
@@ -4412,6 +4735,11 @@ impl DesktopShell {
         self.sync_pending_chat_composer(window, cx);
         self.chat_memory_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.global_chat_state.reset_for_profile_switch();
+        self.global_chat_composer_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.global_chat_rename_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.chat_fts_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.chat_btw_input
@@ -4421,6 +4749,7 @@ impl DesktopShell {
         self.automations_state.reset_for_profile_switch();
         self.gardener_state.reset_for_profile_switch();
         self.monitoring_state.reset_for_profile_switch();
+        self.model_eval_state.reset_for_profile_switch();
         self.office_state.reset_for_profile_switch();
         self.help_state.reset_for_profile_switch();
         self.copied_code_block.reset();
@@ -4441,6 +4770,8 @@ impl DesktopShell {
         self.gardener_dismiss_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.tickets_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.dev_port_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.blocked_reply_input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -4611,6 +4942,10 @@ impl DesktopShell {
     fn reload_active_route_data(&mut self, cx: &mut Context<Self>) {
         match active_route_reload_plan(&self.route) {
             ActiveRouteReload::None => {}
+            ActiveRouteReload::GlobalChat => {
+                let cid = self.global_chat_state.selected_id.clone();
+                self.ensure_global_chat_loaded(cid, cx);
+            }
             ActiveRouteReload::Automations => self.fetch_routines_list(cx),
             ActiveRouteReload::Gardener => self.refresh_gardener_all(cx),
             ActiveRouteReload::Monitoring(sec) => self.load_monitoring_section(sec, cx),
@@ -4808,12 +5143,27 @@ impl DesktopShell {
                 ..
             }
         );
-        if let NavRoute::Project {
+        let was_on_model_eval = matches!(
+            self.route,
+            NavRoute::Monitoring(MonitoringSection::ModelEval)
+        );
+        if let NavRoute::GlobalChat { conversation_id } = route.clone() {
+            self.cleanup_btw_thread_on_server();
+            self.chat_state.btw.reset();
+            self.chat_state.abort_stream();
+            self.chat_state.live_turn = None;
+            self.chat_state.clear_pending_navigation();
+            self.chat_state.clear_transient_ui();
+            self.webview_preview.cancel_pending_open();
+            self.route = route;
+            self.ensure_global_chat_loaded(conversation_id, cx);
+        } else if let NavRoute::Project {
             project_id,
             tab: ProjectTab::Chat,
             conversation_id,
         } = route.clone()
         {
+            self.global_chat_state.leave_view();
             self.route = route;
             if !was_on_chat {
                 let has_loaded_thread = self.chat_state.thread.is_some()
@@ -4829,6 +5179,7 @@ impl DesktopShell {
             }
             self.ensure_chat_loaded(Some(project_id), conversation_id, cx);
         } else {
+            self.global_chat_state.leave_view();
             self.cleanup_btw_thread_on_server();
             self.chat_state.btw.reset();
             self.chat_state.abort_stream();
@@ -4837,6 +5188,11 @@ impl DesktopShell {
             self.chat_state.clear_transient_ui();
             self.webview_preview.cancel_pending_open();
             self.route = route;
+        }
+        if was_on_model_eval
+            && !matches!(self.route, NavRoute::Monitoring(MonitoringSection::ModelEval))
+        {
+            self.model_eval_state.leave_view();
         }
         self.sync_dev_server_poll();
         if matches!(self.route, NavRoute::Automations) && !self.automations_state.routines_loaded {
@@ -6186,15 +6542,14 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.chat_state.pending_composer_sync {
+        if !self.chat_state.composer_sync.take_pending() {
             return;
         }
-        self.chat_state.pending_composer_sync = false;
         let target_text = self.chat_state.active_draft_text();
-        self.chat_state.syncing_composer_input = true;
+        self.chat_state.composer_sync.begin_sync();
         self.chat_composer_input
             .update(cx, |input, cx| input.set_value(target_text, window, cx));
-        self.chat_state.syncing_composer_input = false;
+        self.chat_state.composer_sync.end_sync();
     }
 
     pub(crate) fn select_chat_project(
@@ -6228,7 +6583,7 @@ impl DesktopShell {
             self.chat_state.main_conversation_id = None;
             if !self.chat_state.conversation_search_query.is_empty() {
                 self.chat_state.conversation_search_query.clear();
-                self.chat_state.pending_clear_search_input = true;
+                self.chat_state.search_input_sync.mark_pending();
             }
             self.chat_state.new_draft_mode = false;
             self.chat_state.thread = None;
@@ -6350,15 +6705,14 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.chat_state.memory_modal.pending_input_sync {
+        if !self.chat_state.memory_modal.input_sync.take_pending() {
             return;
         }
-        self.chat_state.memory_modal.pending_input_sync = false;
         let content = self.chat_state.memory_modal.content.clone();
-        self.chat_state.memory_modal.syncing_input = true;
+        self.chat_state.memory_modal.input_sync.begin_sync();
         self.chat_memory_input
             .update(cx, |input, cx| input.set_value(content, window, cx));
-        self.chat_state.memory_modal.syncing_input = false;
+        self.chat_state.memory_modal.input_sync.end_sync();
     }
 
     pub(crate) fn open_chat_memory_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6379,11 +6733,11 @@ impl DesktopShell {
         self.chat_state.memory_modal.updated_by = None;
         self.chat_state.memory_modal.error = None;
         self.chat_state.memory_modal.notice = None;
-        self.chat_state.memory_modal.pending_input_sync = false;
-        self.chat_state.memory_modal.syncing_input = true;
+        self.chat_state.memory_modal.input_sync.clear_pending();
+        self.chat_state.memory_modal.input_sync.begin_sync();
         self.chat_memory_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.chat_state.memory_modal.syncing_input = false;
+        self.chat_state.memory_modal.input_sync.end_sync();
         let tx = self.event_tx.clone();
         let pid = project_id.clone();
         self.runtime.spawn(async move {
@@ -7090,10 +7444,10 @@ impl DesktopShell {
                         self.chat_state.drafts.clear(&key);
                     }
                     self.chat_state.send_error = None;
-                    self.chat_state.syncing_composer_input = true;
+                    self.chat_state.composer_sync.begin_sync();
                     self.chat_composer_input
                         .update(cx, |input, cx| input.set_value("", window, cx));
-                    self.chat_state.syncing_composer_input = false;
+                    self.chat_state.composer_sync.end_sync();
                     self.open_btw_panel(window, cx);
                 }
                 MainComposerBtwAction::OpenAndSend(question) => {
@@ -7104,10 +7458,10 @@ impl DesktopShell {
                         self.chat_state.drafts.clear(&key);
                     }
                     self.chat_state.send_error = None;
-                    self.chat_state.syncing_composer_input = true;
+                    self.chat_state.composer_sync.begin_sync();
                     self.chat_composer_input
                         .update(cx, |input, cx| input.set_value("", window, cx));
-                    self.chat_state.syncing_composer_input = false;
+                    self.chat_state.composer_sync.end_sync();
                     self.open_btw_panel(window, cx);
                     self.send_btw_question(question, cx);
                 }
@@ -7184,12 +7538,12 @@ impl DesktopShell {
                         res.is_ok(),
                     );
                     if should_clear_active {
-                        shell.chat_state.pending_composer_sync = false;
-                        shell.chat_state.syncing_composer_input = true;
+                        shell.chat_state.composer_sync.clear_pending();
+                        shell.chat_state.composer_sync.begin_sync();
                         shell
                             .chat_composer_input
                             .update(cx, |input, cx| input.set_value("", window, cx));
-                        shell.chat_state.syncing_composer_input = false;
+                        shell.chat_state.composer_sync.end_sync();
                         shell.chat_state.draft_attachments.clear();
                         shell.chat_state.draft_images.clear();
                     }
@@ -7248,12 +7602,12 @@ impl DesktopShell {
                             succeeded,
                         );
                         if should_clear_active {
-                            shell.chat_state.pending_composer_sync = false;
-                            shell.chat_state.syncing_composer_input = true;
+                            shell.chat_state.composer_sync.clear_pending();
+                            shell.chat_state.composer_sync.begin_sync();
                             shell
                                 .chat_composer_input
                                 .update(cx, |input, cx| input.set_value("", window, cx));
-                            shell.chat_state.syncing_composer_input = false;
+                            shell.chat_state.composer_sync.end_sync();
                             shell.chat_state.draft_attachments.clear();
                             shell.chat_state.draft_images.clear();
                         } else if !succeeded {
@@ -7842,6 +8196,12 @@ impl DesktopShell {
         match target {
             PaletteTarget::Screen(key) => match key.as_str() {
                 "inbox" => self.set_route(NavRoute::Inbox, cx),
+                "chat" => self.set_route(
+                    NavRoute::GlobalChat {
+                        conversation_id: None,
+                    },
+                    cx,
+                ),
                 "board" => self.set_route(
                     NavRoute::Board {
                         ticket_key: None,
@@ -7864,6 +8224,7 @@ impl DesktopShell {
                 "gardener" => self.open_gardener(cx),
                 "monitoring" => self.open_monitoring(MonitoringSection::Hub, cx),
                 "metrics" => self.open_monitoring(MonitoringSection::Metrics, cx),
+                "model-eval" => self.open_monitoring(MonitoringSection::ModelEval, cx),
                 "reviews" => self.open_monitoring(MonitoringSection::Reviews, cx),
                 "log" => self.open_monitoring(MonitoringSection::Log, cx),
                 "system-jobs" => self.open_monitoring(MonitoringSection::SystemJobs, cx),
@@ -8214,7 +8575,7 @@ impl DesktopShell {
 
     pub(crate) fn clear_chat_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chat_state.conversation_search_query.clear();
-        self.chat_state.pending_clear_search_input = false;
+        self.chat_state.search_input_sync.clear_pending();
         self.chat_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
@@ -9955,6 +10316,15 @@ impl DesktopShell {
                     self.fetch_metrics_data(cx);
                 }
             }
+            MonitoringSection::ModelEval => {
+                if self.model_eval_state.mode == ModelEvalMode::Live {
+                    self.fetch_model_eval_live(cx);
+                } else {
+                    self.fetch_model_eval_suites(cx);
+                    self.fetch_model_eval_runs(cx);
+                }
+                self.sync_model_eval_poll();
+            }
             MonitoringSection::Reviews => {
                 self.fetch_monitoring_reviews(cx);
             }
@@ -10219,6 +10589,383 @@ impl DesktopShell {
         cx.notify();
     }
 
+    // ------------------------------------------------------------ Model Eval
+
+    pub(crate) fn set_model_eval_mode(
+        &mut self,
+        mode: ModelEvalMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model_eval_state.mode == mode {
+            return;
+        }
+        self.model_eval_state.mode = mode;
+        self.model_eval_state.hovered_model_key = None;
+        self.model_eval_state.run_picker_open = false;
+        match mode {
+            ModelEvalMode::Live => {
+                self.model_eval_state.abort_poll();
+                if self.model_eval_state.live_response.is_none()
+                    && !self.model_eval_state.live_loading
+                {
+                    self.fetch_model_eval_live(cx);
+                }
+            }
+            ModelEvalMode::Benchmark => {
+                if self.model_eval_state.suites_response.is_none()
+                    && !self.model_eval_state.suites_loading
+                {
+                    self.fetch_model_eval_suites(cx);
+                }
+                if !self.model_eval_state.runs_loaded && !self.model_eval_state.runs_loading {
+                    self.fetch_model_eval_runs(cx);
+                } else if let Some(run_id) = self.model_eval_state.active_run_id()
+                    && self
+                        .model_eval_state
+                        .active_run_detail
+                        .as_ref()
+                        .is_none_or(|d| d.run.id != run_id)
+                {
+                    self.fetch_model_eval_run_detail(run_id, cx);
+                }
+                self.sync_model_eval_poll();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_model_eval_role(
+        &mut self,
+        role: ModelEvalRole,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model_eval_state.role == role {
+            return;
+        }
+        self.model_eval_state.role = role;
+        self.model_eval_state.live_response = None;
+        self.model_eval_state.live_error = None;
+        self.model_eval_state.live_selected_override = None;
+        self.model_eval_state.hovered_model_key = None;
+        self.fetch_model_eval_live(cx);
+    }
+
+    pub(crate) fn set_model_eval_days(
+        &mut self,
+        days: ModelEvalDays,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model_eval_state.days == days {
+            return;
+        }
+        self.model_eval_state.days = days;
+        self.model_eval_state.live_response = None;
+        self.model_eval_state.live_error = None;
+        self.model_eval_state.live_selected_override = None;
+        self.model_eval_state.hovered_model_key = None;
+        self.fetch_model_eval_live(cx);
+    }
+
+    pub(crate) fn toggle_live_model_key(&mut self, key: &str) -> bool {
+        let mut selected = self.model_eval_state.effective_live_selected();
+        let now_selected = tp_core::toggle_selected_model_key(&mut selected, key);
+        self.model_eval_state.live_selected_override = Some(selected);
+        now_selected
+    }
+
+    pub(crate) fn select_all_benchmark_candidates(&mut self, cx: &mut Context<Self>) {
+        let catalog = self
+            .model_eval_state
+            .suites_response
+            .as_ref()
+            .map(|r| &r.candidates);
+        let run_cands = self
+            .model_eval_state
+            .active_run_summary()
+            .map(|r| r.candidates.as_slice())
+            .unwrap_or(&[]);
+        let opts = build_benchmark_catalog_options(catalog, run_cands);
+        self.model_eval_state.selected_candidates = opts.into_iter().map(|o| o.key).collect();
+        cx.notify();
+    }
+
+    pub(crate) fn select_all_benchmark_suites(&mut self, cx: &mut Context<Self>) {
+        if let Some(resp) = self.model_eval_state.suites_response.as_ref() {
+            self.model_eval_state.selected_suites =
+                resp.suites.iter().map(|s| s.id.clone()).collect();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_all_candidates_in_active_run(&mut self, cx: &mut Context<Self>) {
+        if let Some(detail) = self.model_eval_state.active_run_detail.as_ref() {
+            self.model_eval_state.selected_candidates = detail
+                .run
+                .candidates
+                .iter()
+                .map(|c| c.key.clone())
+                .collect();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_model_eval_run(&mut self, run_id: i64, cx: &mut Context<Self>) {
+        self.model_eval_state.selected_run_id = Some(run_id);
+        self.model_eval_state.expanded_case_id = None;
+        self.model_eval_state.hovered_model_key = None;
+        if let Some(run) = self.model_eval_state.runs.iter().find(|r| r.id == run_id)
+            && !run.candidates.is_empty()
+        {
+            self.model_eval_state.selected_candidates =
+                run.candidates.iter().map(|c| c.key.clone()).collect();
+        }
+        self.model_eval_state.abort_poll();
+        self.fetch_model_eval_run_detail(run_id, cx);
+        self.sync_model_eval_poll();
+    }
+
+    pub(crate) fn fetch_model_eval_live(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let role = self.model_eval_state.role;
+        let days = self.model_eval_state.days;
+        let token = self.model_eval_state.live_req.begin();
+        self.model_eval_state.live_loading = true;
+        self.model_eval_state.live_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .get_model_eval_live(role, days)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ModelEvalLiveLoaded {
+                profile_id,
+                token,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_model_eval_suites(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let token = self.model_eval_state.suites_req.begin();
+        self.model_eval_state.suites_loading = true;
+        self.model_eval_state.suites_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .get_model_eval_suites()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ModelEvalSuitesLoaded {
+                profile_id,
+                token,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_model_eval_runs(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let token = self.model_eval_state.runs_req.begin();
+        self.model_eval_state.runs_loading = true;
+        self.model_eval_state.runs_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .get_model_eval_runs()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ModelEvalRunsLoaded {
+                profile_id,
+                token,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_model_eval_run_detail(&mut self, run_id: i64, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let token = self.model_eval_state.run_detail_req.begin_with(run_id);
+        self.model_eval_state.run_detail_loading = true;
+        self.model_eval_state.run_detail_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .get_model_eval_run(run_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ModelEvalRunDetailLoaded {
+                profile_id,
+                token,
+                run_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn start_model_eval_benchmark(&mut self, cx: &mut Context<Self>) {
+        if self.model_eval_state.starting {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let catalog = self
+            .model_eval_state
+            .suites_response
+            .as_ref()
+            .map(|r| &r.candidates);
+        let run_cands = self
+            .model_eval_state
+            .active_run_summary()
+            .map(|r| r.candidates.as_slice())
+            .unwrap_or(&[]);
+        let options = build_benchmark_catalog_options(catalog, run_cands);
+        let candidates: Vec<_> = options
+            .iter()
+            .filter(|o| self.model_eval_state.selected_candidates.contains(&o.key))
+            .map(|o| o.to_candidate())
+            .collect();
+        let suites: Vec<String> = self
+            .model_eval_state
+            .selected_suites
+            .iter()
+            .cloned()
+            .collect();
+        if suites.is_empty() || candidates.is_empty() {
+            return;
+        }
+        if candidates.len() > MAX_BENCHMARK_CANDIDATES {
+            self.model_eval_state.action_error = Some(format!(
+                "후보 모델은 한 번에 최대 {MAX_BENCHMARK_CANDIDATES}개까지 실행할 수 있어요."
+            ));
+            cx.notify();
+            return;
+        }
+        let req = ModelEvalStartRequest { suites, candidates };
+        let token = self.model_eval_state.start_req.begin();
+        self.model_eval_state.starting = true;
+        self.model_eval_state.action_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .start_model_eval_run(&req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ModelEvalStarted {
+                profile_id,
+                token,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn stop_model_eval_benchmark(&mut self, cx: &mut Context<Self>) {
+        let Some(run_id) = self.model_eval_state.active_run_id() else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let token = self.model_eval_state.stop_req.begin_with(run_id);
+        self.model_eval_state.stopping = true;
+        self.model_eval_state.action_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .stop_model_eval_run(run_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ModelEvalStopped {
+                profile_id,
+                token,
+                run_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    fn sync_model_eval_poll(&mut self) {
+        let needs_poll = matches!(self.route, NavRoute::Monitoring(MonitoringSection::ModelEval))
+            && self.model_eval_state.mode == ModelEvalMode::Benchmark
+            && self.model_eval_state.has_running_benchmark();
+        if !needs_poll {
+            self.model_eval_state.abort_poll();
+            return;
+        }
+        let target_run_id = self.model_eval_state.active_run_id();
+        if self.model_eval_state.poll_abort.is_some()
+            && self.model_eval_state.poll_slot.in_flight() == Some(&target_run_id)
+        {
+            return;
+        }
+        self.model_eval_state.abort_poll();
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let token = self.model_eval_state.poll_slot.begin_with(target_run_id);
+        let tx = self.event_tx.clone();
+        let handle = self.runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                let runs_result = client
+                    .get_model_eval_runs()
+                    .await
+                    .map_err(|e| e.to_string());
+                let detail_result = if let Some(id) = target_run_id {
+                    Some(
+                        client
+                            .get_model_eval_run(id)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    )
+                } else {
+                    None
+                };
+                let any_ok = runs_result.is_ok()
+                    || detail_result.as_ref().is_some_and(|res| res.is_ok());
+                let still_running = !any_ok
+                    || runs_result
+                        .as_ref()
+                        .is_ok_and(|r| r.runs.iter().any(|run| run.status.is_running()))
+                    || detail_result
+                        .as_ref()
+                        .and_then(|res| res.as_ref().ok())
+                        .is_some_and(|d| d.run.status.is_running());
+                let finished = !still_running;
+                if tx
+                    .send(ShellAsyncEvent::ModelEvalPolled {
+                        profile_id: profile_id.clone(),
+                        token,
+                        target_run_id,
+                        runs_result,
+                        detail_result,
+                        finished,
+                    })
+                    .is_err()
+                    || finished
+                {
+                    break;
+                }
+            }
+        });
+        self.model_eval_state.poll_abort = Some(handle.abort_handle());
+    }
+
     pub(crate) fn fetch_help_guide_data(&mut self, cx: &mut Context<Self>) {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
@@ -10236,27 +10983,29 @@ impl DesktopShell {
         });
         cx.notify();
     }
-}
-
-impl Render for DesktopShell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sync_pending_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(draft) = self.automations_state.pending_hydrate_draft.take() {
             self.routine_inputs
                 .hydrate_from_draft(&draft, &mut self.automations_state.form, window, cx);
         }
-        if self.monitoring_state.pending_clear_mark_input {
-            self.monitoring_state.pending_clear_mark_input = false;
+        if self.monitoring_state.mark_input_sync.take_pending() {
             self.monitoring_mark_label_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
-        if self.chat_state.pending_clear_search_input {
-            self.chat_state.pending_clear_search_input = false;
+        if self.chat_state.search_input_sync.take_pending() {
             self.chat_search_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.sync_pending_settings_inputs(window, cx);
+        self.sync_pending_onboard_repo_inputs(window, cx);
         self.sync_pending_chat_composer(window, cx);
         self.sync_pending_chat_memory_input(window, cx);
+    }
+}
+
+impl Render for DesktopShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pending_inputs(window, cx);
         if matches!(
             self.route,
             NavRoute::Project {
@@ -10321,6 +11070,12 @@ impl Render for DesktopShell {
         } else {
             match &self.route {
                 NavRoute::Inbox => render_inbox_view(self, cx),
+                NavRoute::GlobalChat { .. } => render_global_chat_view(
+                    self,
+                    &self.global_chat_composer_input,
+                    &self.global_chat_rename_input,
+                    cx,
+                ),
                 NavRoute::Board {
                     ticket_key,
                     ticket_gid,
@@ -11167,6 +11922,22 @@ impl DesktopShell {
                         theme,
                         cx.listener(|this, _, _, cx| {
                             this.set_route(NavRoute::Inbox, cx);
+                        }),
+                    ))
+                    .child(sidebar_nav_item(
+                        "nav-global-chat",
+                        IconName::SquareTerminal,
+                        "전체 대화",
+                        matches!(self.route, NavRoute::GlobalChat { .. }),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_route(
+                                NavRoute::GlobalChat {
+                                    conversation_id: None,
+                                },
+                                cx,
+                            );
                         }),
                     ))
                     .child(sidebar_nav_item(
@@ -12270,6 +13041,14 @@ fn plan_inbox_route_transition(destination: InboxDestination) -> InboxNavigation
                         NavRoute::Monitoring(MonitoringSection::Metrics),
                         InboxRouteEffect::MonitoringMetrics(metrics_tab),
                     )
+                } else if tab == "model-eval"
+                    || hash == "#model-eval"
+                    || hash.starts_with("#model-eval/")
+                {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::ModelEval),
+                        InboxRouteEffect::Monitoring(MonitoringSection::ModelEval),
+                    )
                 } else if tab == "reviews" || hash == "#reviews" {
                     (
                         NavRoute::Monitoring(MonitoringSection::Reviews),
@@ -12325,6 +13104,9 @@ fn sanitize_route_for_profile_switch(route: &NavRoute, reset_scoped_params: bool
             ticket_gid: None,
         },
         NavRoute::Project { .. } => NavRoute::Inbox,
+        NavRoute::GlobalChat { .. } => NavRoute::GlobalChat {
+            conversation_id: None,
+        },
         NavRoute::Inbox
         | NavRoute::Tickets
         | NavRoute::Release
@@ -12343,6 +13125,7 @@ fn sanitize_route_for_profile_switch(route: &NavRoute, reset_scoped_params: bool
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveRouteReload {
     None,
+    GlobalChat,
     Automations,
     Gardener,
     Monitoring(MonitoringSection),
@@ -12355,6 +13138,7 @@ enum ActiveRouteReload {
 
 fn active_route_reload_plan(route: &NavRoute) -> ActiveRouteReload {
     match route {
+        NavRoute::GlobalChat { .. } => ActiveRouteReload::GlobalChat,
         NavRoute::Automations => ActiveRouteReload::Automations,
         NavRoute::Gardener => ActiveRouteReload::Gardener,
         NavRoute::Monitoring(sec) => ActiveRouteReload::Monitoring(*sec),
@@ -12379,7 +13163,7 @@ fn finalize_chat_drafts_for_session_switch(
     composer_text: &str,
     deleted_profile_id: Option<&str>,
 ) {
-    if !chat_state.pending_composer_sync
+    if !chat_state.composer_sync.is_pending()
         && let Some(prev_key) = chat_state.active_draft_key.clone()
         && deleted_profile_id != Some(prev_key.profile_id.as_str())
     {
@@ -13578,6 +14362,18 @@ mod tests {
             NavRoute::Monitoring(MonitoringSection::Metrics).more_menu_active_label(),
             Some("모니터링")
         );
+        assert_eq!(
+            NavRoute::Monitoring(MonitoringSection::ModelEval).more_menu_active_label(),
+            Some("모니터링")
+        );
+        assert_eq!(
+            NavRoute::Monitoring(MonitoringSection::ModelEval).hash(),
+            "#model-eval"
+        );
+        assert_eq!(
+            NavRoute::Monitoring(MonitoringSection::ModelEval).titlebar_label(&[]),
+            "모니터링 · 모델 평가"
+        );
         assert_eq!(NavRoute::Help.more_menu_active_label(), Some("도움말"));
         assert_eq!(NavRoute::Start.more_menu_active_label(), Some("시작하기"));
         assert_eq!(NavRoute::Update.more_menu_active_label(), Some("업데이트"));
@@ -13653,6 +14449,21 @@ mod tests {
             ActiveRouteReload::Monitoring(MonitoringSection::Metrics)
         );
         assert_eq!(
+            active_route_reload_plan(&NavRoute::Monitoring(MonitoringSection::ModelEval)),
+            ActiveRouteReload::Monitoring(MonitoringSection::ModelEval)
+        );
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "model-eval".to_string(),
+                sub: String::new(),
+                hash: "#model-eval".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Monitoring(MonitoringSection::ModelEval),
+                effect: InboxRouteEffect::Monitoring(MonitoringSection::ModelEval),
+            })
+        );
+        assert_eq!(
             active_route_reload_plan(&NavRoute::Office),
             ActiveRouteReload::Office
         );
@@ -13686,7 +14497,7 @@ mod tests {
         // Normal switch preserves p1's composer draft.
         let mut state = ChatViewState::default();
         state.active_draft_key = Some(p1_key.clone());
-        state.pending_composer_sync = false;
+        state.composer_sync.clear_pending();
         state
             .drafts
             .save_composer(p2_key.clone(), "keep p2".to_string(), Vec::new());
@@ -13704,7 +14515,7 @@ mod tests {
 
         // PR #444: Deleting active profile p1 must not re-save p1's composer text and must drop all p1 drafts.
         state.active_draft_key = Some(p1_key.clone());
-        state.pending_composer_sync = false;
+        state.composer_sync.clear_pending();
         finalize_chat_drafts_for_session_switch(&mut state, "deleted p1 draft", Some("p1"));
         assert!(state.drafts.get(&p1_key).is_none());
         assert_eq!(
@@ -13807,5 +14618,31 @@ mod tests {
             .expect("filename");
         assert!(filename.starts_with("tp-artifact-chart_v1__svg-"));
         assert!(filename.ends_with(".html"));
+    }
+
+    #[test]
+    fn global_chat_route_hash_titlebar_reload_and_sanitize() {
+        let projects = Vec::new();
+        let gc_root = NavRoute::GlobalChat {
+            conversation_id: None,
+        };
+        let gc_sub = NavRoute::GlobalChat {
+            conversation_id: Some("gc-123".to_string()),
+        };
+        assert_eq!(gc_root.hash(), "#chat");
+        assert_eq!(gc_sub.hash(), "#chat/gc-123");
+        assert_eq!(gc_root.titlebar_label(&projects), "전체 대화");
+        assert_eq!(gc_sub.titlebar_label(&projects), "전체 대화");
+        assert!(!gc_root.is_more_menu_route());
+        assert_eq!(
+            active_route_reload_plan(&gc_sub),
+            ActiveRouteReload::GlobalChat
+        );
+        assert_eq!(
+            sanitize_route_for_profile_switch(&gc_sub, true),
+            NavRoute::GlobalChat {
+                conversation_id: None
+            }
+        );
     }
 }

@@ -6,22 +6,25 @@ use tokio::net::TcpListener;
 use tp_core::{
     AGENT_ROLE_CHAT, ActiveProfileSession, ActiveProfileStreamEvent, AgentConf, AgentModel,
     AgentModelsState, ApiClientConfig, ApproveRequest, ChatDraftKey, ChatDraftStore,
-    ChatEffectiveAgent, ChatReadAllItem, ChatReadAllRequest, ChatSendFile, ChatStreamEvent,
-    CompatibilityStatus, CoreError, DEFAULT_UI_SCALE_PERCENT, DashboardStreamEvent, DeployRequest,
-    DeviceLoginPollResult, EvaluateCapabilitiesOptions, FileConfigBackend, FileTokenStore,
-    GlobalConf, InboxDestination, InboxFilter, InboxNotification, InboxPriorityFilter,
-    InboxResponse, InboxScope, InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT,
-    MIN_UI_SCALE_PERCENT, MemoryConfigBackend, MemoryTokenStore, MultiInboxHub,
-    MultiInboxProfileInput, NotificationPriority, ProfileColor, ProfileConnectionStatus,
-    ProfileInboxBadge, ProfileInboxState, ProfileStore, ReplyRequest, ServerMeta, ServerMetaProbe,
-    ServerProfile, SseParser, TokenStore, TpClient, UpsertProfileInput,
+    ChatEffectiveAgent, ChatLiveTurn, ChatReadAllItem, ChatReadAllRequest, ChatSendFile,
+    ChatStreamConnection, ChatStreamEvent, ChatToolStatus, CompatibilityStatus, CoreError,
+    DEFAULT_UI_SCALE_PERCENT, DashboardStreamEvent, DeployRequest, DeviceLoginPollResult,
+    EvaluateCapabilitiesOptions, FileConfigBackend, FileTokenStore, GlobalChatConversation,
+    GlobalChatMessagesResponse, GlobalChatStreamEvent, GlobalConf, InboxDestination, InboxFilter,
+    InboxNotification, InboxPriorityFilter, InboxResponse, InboxScope, InboxTarget, LanMeOutcome,
+    MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, MemoryConfigBackend, MemoryTokenStore,
+    MultiInboxHub, MultiInboxProfileInput, NotificationPriority, ProfileColor,
+    ProfileConnectionStatus, ProfileInboxBadge, ProfileInboxState, ProfileStore, ReplyRequest,
+    ServerMeta, ServerMetaProbe, ServerProfile, SseParser, TokenStore, TpClient,
+    UpsertProfileInput, apply_done_to_global_thread, apply_global_stream_event_to_live_turn,
     build_compatibility_dismiss_key, chat_agent_select_effort, chat_agent_select_model,
     chat_agent_select_tool, compare_versions, evaluate_server_capabilities, is_loopback_url,
     mark_inbox_target_read, mark_multi_profile_all_read, mark_multi_profile_info_read,
     merge_multi_profile_inbox, merge_scoped_inbox, normalize_profile_url,
-    normalize_ui_scale_percent, notification_kind_label, parse_semver, plan_open_inbox_item,
-    profile_web_url, resolve_inbox_destination, resolve_notification_priority, sanitize_inbox_href,
-    step_ui_scale_down, step_ui_scale_up, summarize_profile_inbox, summarize_profile_switcher,
+    normalize_ui_scale_percent, notification_kind_label, parse_global_chat_event, parse_semver,
+    plan_open_inbox_item, profile_web_url, resolve_inbox_destination,
+    resolve_notification_priority, sanitize_inbox_href, step_ui_scale_down, step_ui_scale_up,
+    summarize_profile_inbox, summarize_profile_switcher,
 };
 
 #[derive(Debug, Clone)]
@@ -5908,4 +5911,597 @@ async fn chat_agent_client_endpoints_and_conversation_fields() {
         .expect("POST /api/chat/send");
     assert_eq!(send_req["id"], "c-new-99");
     assert_eq!(send_req["agent"]["tool"], "agy");
+}
+
+#[test]
+fn global_chat_sse_parsing_and_live_turn_updates() {
+    let mut parser = SseParser::new();
+    let frames = parser.feed_str(concat!(
+        "event: ready\n",
+        "data: {\"conversation_id\":\"gc-1\",\"turn\":10,\"role\":\"assistant\",\"agent\":\"claude\",\"running\":true,\"since\":\"2026-12-20T00:00:00Z\",\"draft\":null,\"text\":\"초기 \",\"tools\":[],\"log\":\"\"}\n\n",
+        "event: delta\n",
+        "data: {\"turn\":10,\"text\":\"응답\"}\n\n",
+        "event: tool\n",
+        "data: {\"turn\":10,\"id\":\"t1\",\"name\":\"read\",\"status\":\"completed\",\"summary\":\"AGENTS.md\"}\n\n",
+        "event: done\n",
+        "data: {\"conversation_id\":\"gc-1\",\"turn\":10,\"status\":\"completed\",\"failed\":false,\"message\":{\"id\":10,\"conversation_id\":\"gc-1\",\"role\":\"assistant\",\"text\":\"초기 응답\",\"ts\":\"2026-12-20T00:00:00Z\",\"agent\":\"claude\",\"failed\":false,\"finished_at\":\"2026-12-20T00:00:05Z\"},\"draft\":{\"id\":\"demo\",\"name\":\"Demo\",\"source\":\"github\",\"repos\":[{\"github\":\"acme/demo\"}]}}\n\n",
+    ));
+    assert_eq!(frames.len(), 4);
+
+    let mut live = ChatLiveTurn::default();
+    let ev0 = parse_global_chat_event(&frames[0]).expect("ready");
+    assert!(apply_global_stream_event_to_live_turn(&mut live, &ev0));
+    assert_eq!(live.connection, ChatStreamConnection::Live);
+    assert_eq!(live.text, "초기 ");
+
+    let ev1 = parse_global_chat_event(&frames[1]).expect("delta");
+    assert!(apply_global_stream_event_to_live_turn(&mut live, &ev1));
+    assert_eq!(live.text, "초기 응답");
+
+    let ev2 = parse_global_chat_event(&frames[2]).expect("tool");
+    assert!(apply_global_stream_event_to_live_turn(&mut live, &ev2));
+    assert_eq!(live.tools.len(), 1);
+    assert_eq!(live.tools[0].status, ChatToolStatus::Completed);
+
+    let ev3 = parse_global_chat_event(&frames[3]).expect("done");
+    let GlobalChatStreamEvent::Done(done) = ev3 else {
+        panic!("expected Done event");
+    };
+    assert!(done.has_draft);
+    assert_eq!(
+        done.draft.as_ref().and_then(|d| d.name.as_deref()),
+        Some("Demo")
+    );
+
+    let mut thread = GlobalChatMessagesResponse {
+        chat: GlobalChatConversation {
+            id: "gc-1".to_string(),
+            running: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(apply_done_to_global_thread(&mut thread, &done));
+    assert!(!thread.chat.running);
+    assert_eq!(thread.messages.len(), 1);
+    assert_eq!(
+        thread.draft.as_ref().and_then(|d| d.id.as_deref()),
+        Some("demo")
+    );
+}
+
+#[test]
+fn model_eval_enums_and_serde_roundtrip() {
+    use std::collections::BTreeMap;
+    use tp_core::{
+        ModelEvalCandidate, ModelEvalDays, ModelEvalLiveResponse, ModelEvalRole,
+        ModelEvalRunDetail, ModelEvalRunStatus, ModelEvalStartRequest, ModelEvalStopRequest,
+        ModelEvalSuitesResponse, candidate_key,
+    };
+
+    assert_eq!(ModelEvalRole::Work.as_str(), "work");
+    assert_eq!(ModelEvalRole::Review.as_str(), "review");
+    assert_eq!(ModelEvalRole::parse("REVIEW"), Some(ModelEvalRole::Review));
+    assert_eq!(ModelEvalRole::parse("invalid"), None);
+
+    let days_num: ModelEvalDays = serde_json::from_str("30").expect("parse days 30");
+    assert_eq!(days_num, ModelEvalDays::Days(30));
+    assert_eq!(serde_json::to_string(&days_num).expect("ser 30"), "30");
+    let days_all: ModelEvalDays = serde_json::from_str("\"all\"").expect("parse days all");
+    assert_eq!(days_all, ModelEvalDays::All);
+    assert_eq!(serde_json::to_string(&days_all).expect("ser all"), "\"all\"");
+    assert!(serde_json::from_str::<ModelEvalDays>("0").is_err());
+    assert!(serde_json::from_str::<ModelEvalDays>("\"bad\"").is_err());
+
+    assert_eq!(
+        serde_json::from_str::<ModelEvalRunStatus>("\"running\"").expect("running"),
+        ModelEvalRunStatus::Running
+    );
+    assert_eq!(
+        serde_json::from_str::<ModelEvalRunStatus>("\"done\"").expect("done"),
+        ModelEvalRunStatus::Done
+    );
+    assert_eq!(
+        serde_json::from_str::<ModelEvalRunStatus>("\"stopped\"").expect("stopped"),
+        ModelEvalRunStatus::Stopped
+    );
+    assert_eq!(
+        serde_json::from_str::<ModelEvalRunStatus>("\"failed\"").expect("failed"),
+        ModelEvalRunStatus::Failed
+    );
+    assert_eq!(
+        serde_json::from_str::<ModelEvalRunStatus>("\"future_status\"").expect("unknown"),
+        ModelEvalRunStatus::Unknown
+    );
+    assert!(ModelEvalRunStatus::Running.is_running());
+    assert!(!ModelEvalRunStatus::Running.is_terminal());
+    assert!(ModelEvalRunStatus::Done.is_terminal());
+    assert!(ModelEvalRunStatus::Stopped.is_terminal());
+    assert!(ModelEvalRunStatus::Failed.is_terminal());
+    assert!(!ModelEvalRunStatus::Unknown.is_terminal());
+
+    assert_eq!(
+        candidate_key("claude", "opus", "high", true),
+        "claude:opus:high:ultracode"
+    );
+    assert_eq!(
+        candidate_key("codex", "gpt-5.4", "", true),
+        "codex:gpt-5.4:default"
+    );
+
+    let live_json = serde_json::json!({
+        "role": "work",
+        "days": 30,
+        "window": { "start": "2026-11-22T00:00:00+00:00", "end": "2026-12-22T00:00:00+00:00" },
+        "low_sample_threshold": 15,
+        "formula": "weighted",
+        "axes": [
+            { "key": "quality", "label": "1회 통과", "weight": 0.3, "direction": "higher", "metric": "first_pass_rate", "method": "rate" }
+        ],
+        "models": [
+            {
+                "key": "claude/opus/high/0",
+                "label": "claude opus/high",
+                "tool": "claude",
+                "model": "opus",
+                "effort": "high",
+                "ultracode": false,
+                "n": 20,
+                "low_sample": false,
+                "score": 88.5,
+                "radar": { "quality": 85.0, "speed": null },
+                "first_pass_rate": 0.85,
+                "avg_rework": 0.2,
+                "intervention_rate": 0.05,
+                "ci_pass_rate": 0.95,
+                "findings_per_pr": 0.4,
+                "new_tokens_mean": 12450.5,
+                "duration_s_mean": 92.3,
+                "counts": { "reviewed_tickets": 20, "ci_heads": 20 }
+            }
+        ]
+    });
+    let live: ModelEvalLiveResponse = serde_json::from_value(live_json).expect("live parse");
+    assert_eq!(live.role, ModelEvalRole::Work);
+    assert_eq!(live.models.len(), 1);
+    assert_eq!(live.models[0].radar.get("quality"), Some(&Some(85.0)));
+    assert_eq!(live.models[0].radar.get("speed"), Some(&None));
+    assert_eq!(live.models[0].counts.reviewed_tickets, Some(20));
+    assert_eq!(live.models[0].first_pass_rate, Some(0.85));
+
+    let suites_json = serde_json::json!({
+        "suites": [
+            {
+                "id": "review",
+                "label": "리뷰",
+                "description": "PR 리뷰 골든셋",
+                "case_count": 8,
+                "verdict_counts": { "approve": 4, "changes": 4 },
+                "cases": [
+                    { "id": "rev-1", "prompt": "prompts/review.md", "description": "desc", "expected_verdict": "changes" }
+                ]
+            }
+        ],
+        "total_cases": 8,
+        "candidates": {
+            "tools": ["codex", "claude", "agy"],
+            "available": { "codex": true, "claude": true, "agy": false },
+            "models": {
+                "claude": [{ "id": "opus", "name": "Opus", "efforts": ["high"] }]
+            },
+            "efforts": { "claude": ["high"] },
+            "agy_neon_reason": null
+        }
+    });
+    let suites: ModelEvalSuitesResponse = serde_json::from_value(suites_json).expect("suites parse");
+    assert_eq!(suites.total_cases, 8);
+    assert_eq!(suites.suites[0].verdict_counts.get("changes"), Some(&4));
+    assert_eq!(suites.candidates.models["claude"][0].id, "opus");
+
+    let detail_json = serde_json::json!({
+        "run": {
+            "id": 7,
+            "status": "done",
+            "suites": ["review"],
+            "candidates": [{ "key": "claude:opus:high", "tool": "claude", "model": "opus", "effort": "high", "ultracode": false }],
+            "total_tasks": 1,
+            "completed_tasks": 1,
+            "started_at": "2026-12-22T00:00:00Z",
+            "finished_at": "2026-12-22T00:01:00Z"
+        },
+        "summary": [{
+            "key": "claude:opus:high",
+            "tool": "claude",
+            "model": "opus",
+            "effort": "high",
+            "ultracode": false,
+            "completed_cases": 1,
+            "passed_cases": 1,
+            "error_cases": 0,
+            "score": 95.0,
+            "accuracy": 1.0,
+            "recall": 1.0,
+            "fp_rate": 0.0,
+            "format_ok_rate": 1.0,
+            "avg_tokens": 1200.0,
+            "total_tokens": 1200,
+            "avg_duration_s": 12.5,
+            "radar": { "accuracy": 100.0, "recall": 100.0, "specificity": 100.0, "format": 100.0, "efficiency": 100.0 }
+        }],
+        "cases": [{
+            "case_id": "rev-1",
+            "suite": "review",
+            "description": "missing guard",
+            "expected_verdict": "changes",
+            "results": {
+                "claude:opus:high": {
+                    "passed": true,
+                    "verdict": "changes",
+                    "failures": [],
+                    "findings_count": 1,
+                    "output_text": "ok",
+                    "format_ok": true,
+                    "new_tokens": 1200,
+                    "duration_s": 12.5,
+                    "created_at": "2026-12-22T00:00:30Z"
+                }
+            }
+        }],
+        "results": []
+    });
+    let detail: ModelEvalRunDetail = serde_json::from_value(detail_json).expect("detail parse");
+    assert_eq!(detail.run.status, ModelEvalRunStatus::Done);
+    assert_eq!(detail.run.progress_ratio(), 1.0);
+    assert_eq!(detail.summary[0].score, Some(95.0));
+    assert_eq!(
+        detail.cases[0].results["claude:opus:high"].verdict.as_deref(),
+        Some("changes")
+    );
+    let _empty_radar: BTreeMap<String, f64> = detail.summary[0].radar.clone();
+
+    let start_req = ModelEvalStartRequest {
+        suites: vec!["review".to_string()],
+        candidates: vec![ModelEvalCandidate::new("claude", "opus", "high", true)],
+    };
+    let start_val = serde_json::to_value(&start_req).expect("ser start req");
+    assert_eq!(start_val["suites"][0], "review");
+    assert_eq!(start_val["candidates"][0]["key"], "claude:opus:high:ultracode");
+
+    let stop_req = ModelEvalStopRequest { id: 7 };
+    assert_eq!(
+        serde_json::to_value(stop_req).expect("ser stop req"),
+        serde_json::json!({ "id": 7 })
+    );
+}
+
+#[test]
+fn model_eval_filtering_sorting_and_chart_normalization() {
+    use std::collections::{BTreeMap, HashSet};
+    use tp_core::{
+        BarInput, MODEL_EVAL_BENCH_RADAR_AXES, ModelEvalAxis, ModelEvalBenchModelScore,
+        ModelEvalBenchSortKey, ModelEvalLiveEntry, ModelEvalLiveSortKey, ModelEvalSortDir,
+        ScatterInput, bench_score_radar_polygon, best_metric_index, filter_and_sort_bench_scores,
+        filter_and_sort_live_entries, format_eval_duration, format_eval_percent, format_eval_score,
+        format_eval_tokens, live_entry_radar_polygon, normalize_bars, normalize_scatter_points,
+        radar_axis_endpoints, toggle_selected_model_key,
+    };
+
+    let entries = vec![
+        ModelEvalLiveEntry {
+            key: "a".to_string(),
+            label: "Model A".to_string(),
+            n: 10,
+            low_sample: true,
+            score: Some(70.0),
+            duration_s_mean: Some(50.0),
+            radar: BTreeMap::from([
+                ("quality".to_string(), Some(100.0)),
+                ("speed".to_string(), None),
+            ]),
+            ..Default::default()
+        },
+        ModelEvalLiveEntry {
+            key: "b".to_string(),
+            label: "Model B".to_string(),
+            n: 20,
+            score: Some(90.0),
+            duration_s_mean: Some(30.0),
+            radar: BTreeMap::from([
+                ("quality".to_string(), Some(50.0)),
+                ("speed".to_string(), Some(100.0)),
+            ]),
+            ..Default::default()
+        },
+        ModelEvalLiveEntry {
+            key: "c".to_string(),
+            label: "Model C".to_string(),
+            n: 5,
+            score: None,
+            duration_s_mean: None,
+            ..Default::default()
+        },
+    ];
+
+    let empty = HashSet::new();
+    let by_score = filter_and_sort_live_entries(
+        &entries,
+        &empty,
+        ModelEvalLiveSortKey::Score,
+        ModelEvalSortDir::Desc,
+    );
+    assert_eq!(
+        by_score.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+        vec!["b", "a", "c"]
+    );
+
+    let by_dur = filter_and_sort_live_entries(
+        &entries,
+        &empty,
+        ModelEvalLiveSortKey::DurationSMean,
+        ModelEvalSortDir::Asc,
+    );
+    assert_eq!(
+        by_dur.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+        vec!["b", "a", "c"]
+    );
+
+    let mut selected = HashSet::new();
+    assert!(toggle_selected_model_key(&mut selected, "a"));
+    assert!(toggle_selected_model_key(&mut selected, "c"));
+    let filtered = filter_and_sort_live_entries(
+        &entries,
+        &selected,
+        ModelEvalLiveSortKey::Score,
+        ModelEvalSortDir::Desc,
+    );
+    assert_eq!(
+        filtered.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+        vec!["a", "c"]
+    );
+    assert!(!toggle_selected_model_key(&mut selected, "c"));
+    assert!(!selected.contains("c"));
+
+    let bench = vec![
+        ModelEvalBenchModelScore {
+            key: "x".to_string(),
+            completed_cases: 8,
+            score: Some(80.0),
+            fp_rate: Some(0.25),
+            radar: MODEL_EVAL_BENCH_RADAR_AXES
+                .iter()
+                .map(|(k, _)| ((*k).to_string(), 80.0))
+                .collect(),
+            ..Default::default()
+        },
+        ModelEvalBenchModelScore {
+            key: "y".to_string(),
+            completed_cases: 8,
+            score: Some(92.0),
+            fp_rate: Some(0.0),
+            ..Default::default()
+        },
+    ];
+    let sorted_bench = filter_and_sort_bench_scores(
+        &bench,
+        &empty,
+        ModelEvalBenchSortKey::FpRate,
+        ModelEvalBenchSortKey::FpRate.default_dir(),
+    );
+    assert_eq!(sorted_bench[0].key, "y");
+
+    assert_eq!(best_metric_index(&[None, Some(10.0), Some(20.0)], true), Some(2));
+    assert_eq!(best_metric_index(&[None, Some(10.0), Some(20.0)], false), Some(1));
+    assert_eq!(best_metric_index(&[None, Some(f64::NAN)], true), None);
+
+    // Radar coordinates
+    let endpoints = radar_axis_endpoints(4);
+    assert_eq!(endpoints.len(), 4);
+    assert!(endpoints[0].x.abs() < 1e-9 && (endpoints[0].y + 1.0).abs() < 1e-9);
+    let axes = vec![
+        ModelEvalAxis {
+            key: "quality".to_string(),
+            ..Default::default()
+        },
+        ModelEvalAxis {
+            key: "speed".to_string(),
+            ..Default::default()
+        },
+    ];
+    let poly = live_entry_radar_polygon(&entries[0], &axes);
+    assert!(poly.points[0].is_some());
+    assert!(poly.points[1].is_none());
+    let bench_poly = bench_score_radar_polygon(&bench[0]);
+    assert_eq!(bench_poly.points.len(), 5);
+    assert!(bench_poly.points.iter().all(Option::is_some));
+
+    // Scatter coordinates (including zero-span and NaN skipping)
+    let scatter = normalize_scatter_points(&[
+        ScatterInput {
+            key: "a".to_string(),
+            label: "A".to_string(),
+            x: Some(10.0),
+            y: Some(50.0),
+            n: Some(10),
+            low_sample: true,
+        },
+        ScatterInput {
+            key: "b".to_string(),
+            label: "B".to_string(),
+            x: Some(30.0),
+            y: Some(90.0),
+            n: Some(20),
+            low_sample: false,
+        },
+        ScatterInput {
+            key: "skip".to_string(),
+            label: "Skip".to_string(),
+            x: Some(f64::NAN),
+            y: Some(10.0),
+            n: None,
+            low_sample: false,
+        },
+    ]);
+    assert_eq!(scatter.points.len(), 2);
+    assert!((scatter.points[0].norm_x - 0.0).abs() < 1e-9);
+    assert!((scatter.points[1].norm_x - 1.0).abs() < 1e-9);
+    assert!((scatter.points[1].norm_y - 1.0).abs() < 1e-9);
+
+    let single = normalize_scatter_points(&[ScatterInput {
+        key: "only".to_string(),
+        label: "Only".to_string(),
+        x: Some(42.0),
+        y: Some(77.0),
+        n: Some(1),
+        low_sample: true,
+    }]);
+    assert!((single.points[0].norm_x - 0.5).abs() < 1e-9);
+    assert!((single.points[0].norm_y - 0.5).abs() < 1e-9);
+
+    // Bar normalization
+    let bars = normalize_bars(
+        &[
+            BarInput {
+                key: "a".to_string(),
+                label: "A".to_string(),
+                value: Some(50.0),
+                low_sample: false,
+            },
+            BarInput {
+                key: "b".to_string(),
+                label: "B".to_string(),
+                value: Some(100.0),
+                low_sample: false,
+            },
+            BarInput {
+                key: "c".to_string(),
+                label: "C".to_string(),
+                value: None,
+                low_sample: true,
+            },
+        ],
+        Some(100.0),
+        true,
+    );
+    assert!((bars[0].ratio - 0.5).abs() < 1e-9);
+    assert!((bars[1].ratio - 1.0).abs() < 1e-9);
+    assert!(bars[1].is_best);
+    assert!(!bars[0].is_best);
+    assert_eq!(bars[2].ratio, 0.0);
+
+    // Formatting helpers
+    assert_eq!(format_eval_percent(Some(0.856)), "85.6%");
+    assert_eq!(format_eval_percent(Some(-0.0)), "0.0%");
+    assert_eq!(format_eval_percent(None), "—");
+    assert_eq!(format_eval_score(Some(88.54)), "88.5");
+    assert_eq!(format_eval_score(Some(-0.0)), "0.0");
+    assert_eq!(format_eval_tokens(Some(1_500_000.0)), "1.5M");
+    assert_eq!(format_eval_tokens(Some(999_950.0)), "1.0M");
+    assert_eq!(format_eval_tokens(Some(12_340.0)), "12.3k");
+    assert_eq!(format_eval_tokens(Some(999.6)), "1.0k");
+    assert_eq!(format_eval_tokens(Some(420.0)), "420");
+    assert_eq!(format_eval_duration(Some(125.0)), "2m 05s");
+    assert_eq!(format_eval_duration(Some(59.96)), "1m 00s");
+    assert_eq!(format_eval_duration(Some(12.34)), "12.3s");
+    assert_eq!(ModelEvalLiveSortKey::FindingsPerPr.default_dir(), ModelEvalSortDir::Asc);
+    assert_eq!(ModelEvalLiveSortKey::FindingsPerReview.default_dir(), ModelEvalSortDir::Desc);
+}
+
+#[tokio::test]
+async fn tp_client_model_eval_endpoints_send_expected_requests() {
+    use tp_core::{
+        ModelEvalCandidate, ModelEvalDays, ModelEvalRole, ModelEvalRunStatus,
+        ModelEvalStartRequest,
+    };
+
+    let (base_url, recorded, handle) = spawn_mock_server(|req| {
+        if req.method == "GET" && req.path.starts_with("/api/model-eval/live") {
+            MockReply::json(
+                200,
+                serde_json::json!({
+                    "role": "review",
+                    "days": "all",
+                    "window": { "start": null, "end": "2026-12-22T00:00:00Z" },
+                    "low_sample_threshold": 15,
+                    "formula": "f",
+                    "axes": [],
+                    "models": []
+                }),
+            )
+        } else if req.method == "GET" && req.path == "/api/model-eval/suites" {
+            MockReply::json(
+                200,
+                serde_json::json!({ "suites": [], "total_cases": 0, "candidates": {} }),
+            )
+        } else if req.method == "GET" && req.path == "/api/model-eval/runs" {
+            MockReply::json(200, serde_json::json!({ "runs": [] }))
+        } else if req.method == "GET" && req.path == "/api/model-eval/run?id=42" {
+            MockReply::json(
+                200,
+                serde_json::json!({
+                    "run": { "id": 42, "status": "done" },
+                    "summary": [],
+                    "cases": [],
+                    "results": []
+                }),
+            )
+        } else if req.method == "POST" && req.path == "/api/model-eval/run" {
+            MockReply::json(
+                200,
+                serde_json::json!({ "ok": true, "run": { "id": 42, "status": "running" } }),
+            )
+        } else if req.method == "POST" && req.path == "/api/model-eval/stop" {
+            MockReply::json(
+                200,
+                serde_json::json!({ "ok": true, "run": { "id": 42, "status": "stopped" } }),
+            )
+        } else {
+            MockReply::json(404, serde_json::json!({ "error": "unexpected" }))
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, None)).expect("client");
+
+    let live = client
+        .get_model_eval_live(ModelEvalRole::Review, ModelEvalDays::All)
+        .await
+        .expect("live");
+    assert_eq!(live.role, ModelEvalRole::Review);
+    assert_eq!(live.days, ModelEvalDays::All);
+
+    let suites = client.get_model_eval_suites().await.expect("suites");
+    assert_eq!(suites.total_cases, 0);
+
+    let runs = client.get_model_eval_runs().await.expect("runs");
+    assert!(runs.runs.is_empty());
+
+    let detail = client.get_model_eval_run(42).await.expect("run");
+    assert_eq!(detail.run.status, ModelEvalRunStatus::Done);
+
+    let started = client
+        .start_model_eval_run(&ModelEvalStartRequest {
+            suites: vec!["review".to_string()],
+            candidates: vec![ModelEvalCandidate::new("claude", "opus", "high", false)],
+        })
+        .await
+        .expect("start");
+    assert!(started.ok);
+    assert_eq!(started.run.status, ModelEvalRunStatus::Running);
+
+    let stopped = client.stop_model_eval_run(42).await.expect("stop");
+    assert!(stopped.ok);
+    assert_eq!(stopped.run.status, ModelEvalRunStatus::Stopped);
+
+    let reqs = recorded.lock().expect("lock");
+    assert_eq!(reqs.len(), 6);
+    assert_eq!(reqs[0].path, "/api/model-eval/live?role=review&days=all");
+    assert_eq!(reqs[1].path, "/api/model-eval/suites");
+    assert_eq!(reqs[2].path, "/api/model-eval/runs");
+    assert_eq!(reqs[3].path, "/api/model-eval/run?id=42");
+    let start_body: Value = serde_json::from_str(&reqs[4].body).expect("start body");
+    assert_eq!(start_body["suites"][0], "review");
+    let stop_body: Value = serde_json::from_str(&reqs[5].body).expect("stop body");
+    assert_eq!(stop_body["id"], 42);
+
+    handle.abort();
 }

@@ -1216,6 +1216,290 @@ _RAW_DESKTOP_SEQ_FIELD_RE = re.compile(
 _MANUAL_DESKTOP_SEQ_BUMP_RE = re.compile(
     r"\b([a-zA-Z0-9_]*_seq|seq)\s*=\s*[^;]*?\.wrapping_add\s*\("
 )
+_RAW_PENDING_INPUT_SYNC_FIELD_RE = re.compile(
+    r"\b(?:pending_[a-zA-Z0-9_]*sync|pending_clear_[a-zA-Z0-9_]*input|pending_[a-zA-Z0-9_]*input_sync|syncing_[a-zA-Z0-9_]*input[a-zA-Z0-9_]*|syncing_composer[a-zA-Z0-9_]*)\s*:\s*bool\b"
+)
+_DESKTOP_SHELL_INPUT_FIELD_RE = re.compile(
+    r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?([a-zA-Z0-9_]+)\s*:\s*(Entity<(?:InputState|TextareaState)>|RoutineInputs)\s*,"
+)
+# Profile modal inputs belong to `modal: Option<ProfileModalState>`, not the active server session.
+_PROFILE_MODAL_ONLY_INPUTS = frozenset({"url_input", "name_input"})
+
+
+def _extract_rust_struct_body(source: str, struct_name: str) -> str | None:
+    m = re.search(rf"\bstruct\s+{re.escape(struct_name)}\b[^{{]*\{{", source)
+    if not m:
+        return None
+    return _extract_rust_braced_body(source, m.end() - 1)
+
+
+def _extract_rust_match_arm_body(source: str, pattern: str) -> str | None:
+    m = re.search(pattern, source)
+    if not m:
+        return None
+    arrow_idx = source.find("=>", m.end() - 1)
+    if arrow_idx == -1:
+        return None
+    idx = arrow_idx + 2
+    while idx < len(source) and source[idx].isspace():
+        idx += 1
+    if idx >= len(source):
+        return None
+    if source[idx] == "{":
+        return _extract_rust_braced_body(source, idx)
+    # Non-braced single-expression arm: capture up to the next top-level `,` or `}`.
+    depth = 0
+    start = idx
+    while idx < len(source):
+        ch = source[idx]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0 and ch == "}":
+                return source[start:idx]
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            return source[start:idx]
+        idx += 1
+    return source[start:]
+
+
+def _check_branch_clears_after_complete_send(branch_code: str) -> bool:
+    """Return True if any `self|shell.chat_composer_input.update(` occurs before `complete_send(`."""
+    complete_idx = branch_code.find("complete_send(")
+    for clear_match in re.finditer(
+        r"\b(?:self|shell)\s*\.\s*chat_composer_input\s*\.update\s*\(",
+        branch_code,
+    ):
+        if complete_idx == -1 or clear_match.start() < complete_idx:
+            return True
+    return False
+
+
+def check_desktop_input_sync_invariants(desktop_src_files: dict[str, str]) -> list[str]:
+    """Enforce GPUI InputState/TextareaState sync and input-preservation invariants in tp-desktop."""
+    errors: list[str] = []
+
+    for rel_path, content in sorted(desktop_src_files.items()):
+        code = _strip_rust_comments_keep_strings(content)
+        for m in _RAW_PENDING_INPUT_SYNC_FIELD_RE.finditer(code):
+            line_no = code.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"{rel_path}:{line_no}: raw input-sync flag `{m.group(0)}` must use crate::ui::PendingInputSync"
+            )
+
+    shell_rs = desktop_src_files.get("desktop/crates/tp-desktop/src/shell.rs")
+    if shell_rs is not None:
+        shell_code = _strip_rust_comments_keep_strings(shell_rs)
+
+        # 1. Every session-scoped DesktopShell InputState/TextareaState/RoutineInputs field
+        # must be cleared or synced inside switch_active_session_to (#71).
+        shell_struct = _extract_rust_struct_body(shell_code, "DesktopShell")
+        switch_body = _extract_rust_fn_body(shell_code, "switch_active_session_to")
+        if shell_struct is None:
+            errors.append("desktop/crates/tp-desktop/src/shell.rs: missing struct DesktopShell")
+        elif switch_body is None:
+            errors.append("desktop/crates/tp-desktop/src/shell.rs: missing fn switch_active_session_to")
+        else:
+            for m in _DESKTOP_SHELL_INPUT_FIELD_RE.finditer(shell_struct):
+                field_name, field_type = m.group(1), m.group(2)
+                if field_name in _PROFILE_MODAL_ONLY_INPUTS:
+                    continue
+                if field_name == "chat_composer_input":
+                    if "finalize_chat_drafts_for_session_switch(" not in switch_body:
+                        errors.append(
+                            "shell.rs switch_active_session_to: missing finalize_chat_drafts_for_session_switch() for chat_composer_input"
+                        )
+                    if "sync_pending_chat_composer(" not in switch_body:
+                        errors.append(
+                            "shell.rs switch_active_session_to: missing sync_pending_chat_composer() for chat_composer_input"
+                        )
+                elif field_type == "RoutineInputs":
+                    if not re.search(rf"\bself\.{re.escape(field_name)}\s*\.reset_empty\s*\(", switch_body):
+                        errors.append(
+                            f"shell.rs switch_active_session_to: `{field_name}` ({field_type}) is not reset via reset_empty()"
+                        )
+                elif not re.search(rf"\bself\.{re.escape(field_name)}\s*\.update\s*\(", switch_body):
+                    errors.append(
+                        f"shell.rs switch_active_session_to: `{field_name}` ({field_type}) is not cleared/synced on profile switch"
+                    )
+
+        # 2. Render sync entrypoint must flush all pending async input updates.
+        sync_fn_body = _extract_rust_fn_body(shell_code, "sync_pending_inputs")
+        render_body = _extract_rust_fn_body(shell_code, "render")
+        if sync_fn_body is not None:
+            if render_body is not None and "self.sync_pending_inputs(" not in render_body:
+                errors.append("shell.rs render: must call self.sync_pending_inputs()")
+            target_sync_body = sync_fn_body
+            required_calls = (
+                "pending_hydrate_draft.take()",
+                "mark_input_sync.take_pending()",
+                "search_input_sync.take_pending()",
+                "sync_pending_settings_inputs(",
+                "sync_pending_onboard_repo_inputs(",
+                "sync_pending_chat_composer(",
+                "sync_pending_chat_memory_input(",
+            )
+        else:
+            target_sync_body = render_body
+            required_calls = (
+                "pending_hydrate_draft.take()",
+                "sync_pending_settings_inputs(",
+                "sync_pending_onboard_repo_inputs(",
+                "sync_pending_chat_composer(",
+                "sync_pending_chat_memory_input(",
+            )
+        if target_sync_body is not None:
+            for required_call in required_calls:
+                if required_call not in target_sync_body:
+                    errors.append(
+                        f"shell.rs sync_pending_inputs/render: missing `{required_call}` flush"
+                    )
+
+        # 3. RoutineBuilderCreateDone must record baseline draft without hydrating over edits (#73).
+        create_arm = _extract_rust_match_arm_body(
+            shell_code,
+            r"ShellAsyncEvent::RoutineBuilderCreateDone\s*\{",
+        )
+        if create_arm is not None:
+            if "pending_hydrate_draft" in create_arm:
+                errors.append(
+                    "shell.rs RoutineBuilderCreateDone: must not set pending_hydrate_draft (overwrites unsaved edits in Edit mode)"
+                )
+            if "last_applied_draft" not in create_arm:
+                errors.append(
+                    "shell.rs RoutineBuilderCreateDone: must record baseline in last_applied_draft"
+                )
+
+        # 4. submit_chat_composer must guard /btw busy and await send success before clearing (#62, #96).
+        submit_body = _extract_rust_fn_body(shell_code, "submit_chat_composer")
+        if submit_body is not None:
+            btw_idx = submit_body.find("plan_main_composer_btw(")
+            if btw_idx == -1:
+                errors.append(
+                    "shell.rs submit_chat_composer: must guard /btw commands with plan_main_composer_btw()"
+                )
+            elif re.search(r"\bchat_composer_input\s*\.update\s*\(", submit_body[:btw_idx]):
+                errors.append(
+                    "shell.rs submit_chat_composer: clears chat_composer_input before checking /btw preconditions"
+                )
+            reject_arm = _extract_rust_match_arm_body(
+                submit_body,
+                r"MainComposerBtwAction::RejectBusy\b",
+            )
+            if reject_arm is not None and (
+                "chat_composer_input" in reject_arm or ".drafts.clear(" in reject_arm
+            ):
+                errors.append(
+                    "shell.rs submit_chat_composer: RejectBusy arm must preserve composer text and draft"
+                )
+            send_split = submit_body.find("let send_key =")
+            if send_split == -1:
+                send_split = submit_body.find("if let Some(cid)")
+            if send_split == -1:
+                send_split = submit_body.find("create_conversation")
+            if send_split != -1:
+                send_tail = submit_body[send_split:]
+                if_cid_pos = send_tail.find("if let Some(cid)")
+                if if_cid_pos != -1:
+                    if_brace = send_tail.find("{", if_cid_pos)
+                    existing_branch = (
+                        _extract_rust_braced_body(send_tail, if_brace)
+                        if if_brace != -1
+                        else None
+                    )
+                    if existing_branch is not None:
+                        after_existing = send_tail[if_brace + len(existing_branch) + 2 :]
+                        else_match = re.match(r"\s*else\s*\{", after_existing)
+                        new_draft_branch = (
+                            _extract_rust_braced_body(after_existing, else_match.end() - 1)
+                            if else_match
+                            else None
+                        )
+                        if _check_branch_clears_after_complete_send(existing_branch) or (
+                            new_draft_branch is not None
+                            and _check_branch_clears_after_complete_send(new_draft_branch)
+                        ):
+                            errors.append(
+                                "shell.rs submit_chat_composer: clears chat_composer_input before send completes (loses draft on failure)"
+                            )
+                    elif _check_branch_clears_after_complete_send(send_tail):
+                        errors.append(
+                            "shell.rs submit_chat_composer: clears chat_composer_input before send completes (loses draft on failure)"
+                        )
+                elif _check_branch_clears_after_complete_send(send_tail):
+                    errors.append(
+                        "shell.rs submit_chat_composer: clears chat_composer_input before send completes (loses draft on failure)"
+                    )
+
+        # 5. save_chat_memory must verify memory_modal.can_save() before saving (#95).
+        save_mem_body = _extract_rust_fn_body(shell_code, "save_chat_memory")
+        if save_mem_body is not None:
+            can_save_idx = save_mem_body.find("memory_modal.can_save()")
+            api_call_idx = save_mem_body.find("save_project_memory(")
+            if can_save_idx == -1 or (api_call_idx != -1 and can_save_idx > api_call_idx):
+                errors.append(
+                    "shell.rs save_chat_memory: must check memory_modal.can_save() before save_project_memory()"
+                )
+
+    onboard_rs = desktop_src_files.get("desktop/crates/tp-desktop/src/onboard_modal.rs")
+    if onboard_rs is not None:
+        onboard_code = _strip_rust_comments_keep_strings(onboard_rs)
+        create_repo_body = _extract_rust_fn_body(onboard_code, "onboard_create_repo")
+        apply_created_body = _extract_rust_fn_body(onboard_code, "apply_created_repo_to_modal")
+        if create_repo_body is not None:
+            if "apply_created_repo_to_modal(" in create_repo_body:
+                if apply_created_body is None or "repo_inputs_sync.mark_pending()" not in apply_created_body:
+                    errors.append(
+                        "onboard_modal.rs apply_created_repo_to_modal: must call repo_inputs_sync.mark_pending() after transitioning to Existing mode"
+                    )
+            elif "RepoPickerMode::Existing" in create_repo_body and "repo_inputs_sync.mark_pending()" not in create_repo_body:
+                errors.append(
+                    "onboard_modal.rs onboard_create_repo: must delegate to apply_created_repo_to_modal() or call repo_inputs_sync.mark_pending() when switching to Existing mode"
+                )
+
+    ps_rs = desktop_src_files.get("desktop/crates/tp-desktop/src/project_settings_view.rs")
+    if ps_rs is not None:
+        ps_code = _strip_rust_comments_keep_strings(ps_rs)
+        sync_repo_body = _extract_rust_fn_body(ps_code, "sync_from_repo")
+        if sync_repo_body is not None:
+            if "RepoGardenConf::default()" in sync_repo_body or "garden_input_values(" not in sync_repo_body:
+                errors.append(
+                    "project_settings_view.rs sync_from_repo: must use garden_input_values() instead of RepoGardenConf::default()"
+                )
+        agent_sec_body = _extract_rust_fn_body(ps_code, "render_repo_agent_section")
+        if agent_sec_body is not None:
+            if "apply_repo_agent_tool_change(" not in agent_sec_body:
+                if re.search(r"\bentry\.tool\s*=", agent_sec_body) and not re.search(
+                    r"\bentry\.effort\s*=\s*None\b", agent_sec_body
+                ):
+                    errors.append(
+                        "project_settings_view.rs render_repo_agent_section: changing agent tool must clear both model and effort (via apply_repo_agent_tool_change)"
+                    )
+                else:
+                    errors.append(
+                        "project_settings_view.rs render_repo_agent_section: must delegate agent tool changes to apply_repo_agent_tool_change()"
+                    )
+            else:
+                helper_body = _extract_rust_fn_body(ps_code, "apply_repo_agent_tool_change")
+                if (
+                    helper_body is None
+                    or not re.search(r"\bmodel\s*=\s*None\b", helper_body)
+                    or not re.search(r"\beffort\s*=\s*None\b", helper_body)
+                ):
+                    errors.append(
+                        "project_settings_view.rs apply_repo_agent_tool_change: must clear both model = None and effort = None"
+                    )
+
+    for rel_path, content in sorted(desktop_src_files.items()):
+        code = _strip_rust_comments_keep_strings(content)
+        for m in re.finditer(r"\bproject_draft\.notion\s*=", code):
+            line_no = code.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"{rel_path}:{line_no}: direct `project_draft.notion =` bypasses set_notion_draft() (leaves notion_contains_text stale)"
+            )
+
+    return errors
 
 
 def check_desktop_request_seq_invariants(src_files: dict[str, str]) -> list[str]:
@@ -2794,6 +3078,147 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertTrue(any("fetchSeq" in e for e in web_errs))
         self.assertTrue(any("worker.inFlight" in e for e in web_errs))
 
+    def test_desktop_input_sync_invariants(self):
+        tp_desktop_src = ROOT / "desktop" / "crates" / "tp-desktop" / "src"
+        src_files = {
+            f"desktop/crates/tp-desktop/src/{p.name}": p.read_text(encoding="utf-8")
+            for p in sorted(tp_desktop_src.glob("*.rs"))
+        }
+        self.assertEqual(check_desktop_input_sync_invariants(src_files), [])
+
+        bad_files = {
+            "desktop/crates/tp-desktop/src/chat_view.rs": (
+                "pub struct MemoryModalState { pub pending_input_sync: bool, pub syncing_input: bool }\n"
+                "pub struct ChatViewState { pub pending_clear_search_input: bool }\n"
+            ),
+            "desktop/crates/tp-desktop/src/shell.rs": """
+                struct DesktopShell {
+                    url_input: Entity<InputState>,
+                    name_input: Entity<InputState>,
+                    tickets_search_input: Entity<InputState>,
+                    dev_port_input: Entity<InputState>,
+                    chat_composer_input: Entity<TextareaState>,
+                    routine_inputs: RoutineInputs,
+                }
+                impl DesktopShell {
+                    fn switch_active_session_to(&mut self) {
+                        self.tickets_search_input.update(cx, |i, cx| i.set_value("", window, cx));
+                    }
+                    fn sync_pending_inputs(&mut self) {
+                        self.sync_pending_chat_composer(window, cx);
+                    }
+                    fn handle_async_event(&mut self, ev: ShellAsyncEvent) {
+                        match ev {
+                            ShellAsyncEvent::RoutineBuilderCreateDone { result } => {
+                                self.automations_state.pending_hydrate_draft = Some(draft);
+                            }
+                        }
+                    }
+                    fn submit_chat_composer(&mut self) {
+                        self.chat_composer_input.update(cx, |i, cx| i.set_value("", window, cx));
+                        let send_key = 1;
+                        let _ = send_key;
+                        self.chat_composer_input.update(cx, |i, cx| i.set_value("", window, cx));
+                    }
+                    fn save_chat_memory(&mut self) {
+                        client.save_project_memory(&pid, &content);
+                    }
+                }
+            """,
+            "desktop/crates/tp-desktop/src/onboard_modal.rs": """
+                impl DesktopShell {
+                    fn onboard_create_repo(&mut self) {
+                        m.repo_picker_mode = RepoPickerMode::Existing;
+                    }
+                }
+            """,
+            "desktop/crates/tp-desktop/src/project_settings_view.rs": """
+                impl ProjectSettingsInputs {
+                    pub fn sync_from_repo(&self, r: &RepoConf) {
+                        let g = r.garden.clone().unwrap_or_else(RepoGardenConf::default);
+                        let _ = g;
+                    }
+                }
+                fn render_repo_agent_section() {
+                    entry.tool = Some(tool_val.clone());
+                    entry.model = None;
+                }
+                fn reset_src() {
+                    this.project_settings_state.project_draft.notion = None;
+                }
+            """,
+        }
+        errs = check_desktop_input_sync_invariants(bad_files)
+        self.assertTrue(any("pending_input_sync: bool" in e for e in errs), errs)
+        self.assertTrue(any("syncing_input: bool" in e for e in errs), errs)
+        self.assertTrue(any("pending_clear_search_input: bool" in e for e in errs), errs)
+        self.assertTrue(any("dev_port_input" in e for e in errs), errs)
+        self.assertTrue(any("chat_composer_input" in e for e in errs), errs)
+        self.assertTrue(any("routine_inputs" in e for e in errs), errs)
+        self.assertTrue(any("sync_pending_onboard_repo_inputs(" in e for e in errs), errs)
+        self.assertTrue(any("RoutineBuilderCreateDone" in e and "pending_hydrate_draft" in e for e in errs), errs)
+        self.assertTrue(any("plan_main_composer_btw()" in e for e in errs), errs)
+        self.assertTrue(any("before send completes" in e for e in errs), errs)
+        self.assertTrue(any("memory_modal.can_save()" in e for e in errs), errs)
+        self.assertTrue(any("onboard_create_repo" in e for e in errs), errs)
+        self.assertTrue(any("garden_input_values()" in e for e in errs), errs)
+        self.assertTrue(any("apply_repo_agent_tool_change" in e for e in errs), errs)
+        self.assertTrue(any("project_draft.notion =" in e for e in errs), errs)
+
+        # Ensure non-braced RejectBusy arm does not swallow the next arm, and premature clear
+        # in the new-draft `else` branch is still caught even when the `if` branch uses complete_send.
+        edge_files = {
+            "desktop/crates/tp-desktop/src/shell.rs": """
+                struct DesktopShell {
+                    chat_composer_input: Entity<TextareaState>,
+                }
+                impl DesktopShell {
+                    fn switch_active_session_to(&mut self) {
+                        finalize_chat_drafts_for_session_switch();
+                        self.sync_pending_chat_composer(window, cx);
+                    }
+                    fn render(&mut self) {
+                        self.sync_pending_inputs(window, cx);
+                    }
+                    fn sync_pending_inputs(&mut self) {
+                        self.automations_state.pending_hydrate_draft.take();
+                        self.monitoring_state.mark_input_sync.take_pending();
+                        self.chat_state.search_input_sync.take_pending();
+                        self.sync_pending_settings_inputs(window, cx);
+                        self.sync_pending_onboard_repo_inputs(window, cx);
+                        self.sync_pending_chat_composer(window, cx);
+                        self.sync_pending_chat_memory_input(window, cx);
+                    }
+                    fn submit_chat_composer(&mut self) {
+                        let _ = self.chat_composer_input.read(cx);
+                        other.update(cx, |s, cx| s.set_value("", window, cx));
+                        match self.chat_state.plan_main_composer_btw(&q) {
+                            MainComposerBtwAction::RejectBusy => cx.notify(),
+                            MainComposerBtwAction::OpenOnly => {
+                                self.chat_composer_input.update(cx, |i, cx| i.set_value("", window, cx));
+                            }
+                        }
+                        if let Some(cid) = target_cid {
+                            let ok = shell.chat_state.drafts.complete_send(&k, None, true);
+                            if ok {
+                                shell.chat_composer_input.update(cx, |i, cx| i.set_value("", window, cx));
+                            }
+                        } else {
+                            self.chat_composer_input.update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                    }
+                }
+            """,
+            "desktop/crates/tp-desktop/src/settings_actions.rs": (
+                "fn bad() { this.project_settings_state.project_draft.notion = None; }\n"
+            ),
+        }
+        edge_errs = check_desktop_input_sync_invariants(edge_files)
+        self.assertFalse(any("RejectBusy" in e for e in edge_errs), edge_errs)
+        self.assertFalse(any("before checking /btw" in e for e in edge_errs), edge_errs)
+        self.assertTrue(any("before send completes" in e for e in edge_errs), edge_errs)
+        self.assertTrue(any("settings_actions.rs" in e and "project_draft.notion =" in e for e in edge_errs), edge_errs)
+
     def test_desktop_api_and_enum_invariants(self):
         tp_desktop_src = ROOT / "desktop" / "crates" / "tp-desktop" / "src"
         desktop_files = {
@@ -2845,6 +3270,7 @@ class RepoInvariantsTest(unittest.TestCase):
         nav_ts = (ROOT / "web" / "src" / "app" / "navigation.ts").read_text(encoding="utf-8")
         extra_cli = {
             "cli_config": (TICKET_PILOT_DIR / "cli_config.py").read_text(encoding="utf-8"),
+            "cli_eval": (TICKET_PILOT_DIR / "cli_eval.py").read_text(encoding="utf-8"),
             "cli_gardener": (TICKET_PILOT_DIR / "cli_gardener.py").read_text(encoding="utf-8"),
             "cli_ops": (TICKET_PILOT_DIR / "cli_ops.py").read_text(encoding="utf-8"),
             "cli_pipeline": (TICKET_PILOT_DIR / "cli_pipeline.py").read_text(encoding="utf-8"),
@@ -2882,6 +3308,7 @@ class RepoInvariantsTest(unittest.TestCase):
         config_io_src = (TICKET_PILOT_DIR / "storage" / "config_io.py").read_text(encoding="utf-8")
         extra_cli = {
             "cli_config": (TICKET_PILOT_DIR / "cli_config.py").read_text(encoding="utf-8"),
+            "cli_eval": (TICKET_PILOT_DIR / "cli_eval.py").read_text(encoding="utf-8"),
             "cli_gardener": (TICKET_PILOT_DIR / "cli_gardener.py").read_text(encoding="utf-8"),
             "cli_ops": (TICKET_PILOT_DIR / "cli_ops.py").read_text(encoding="utf-8"),
             "cli_pipeline": (TICKET_PILOT_DIR / "cli_pipeline.py").read_text(encoding="utf-8"),

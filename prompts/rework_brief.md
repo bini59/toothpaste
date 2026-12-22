@@ -23,6 +23,9 @@ to settle the review in this round.
    If you disagree with a finding, do not change code for it; explain why in step 5.
    Use the Edit tool or check the target before a scripted replacement (`assert old in s` or assert the expected match count).
 3. Run the repo's typecheck / lint / tests and rerun the check that proves the ticket works (as in the original brief).
+   Before pushing or marking `in-review`, run the fast local preflight and make sure it passes:
+   - If the repo provides `scripts/preflight.sh`, run `scripts/preflight.sh` (pass `--base <base-ref>` when diffing against a milestone branch).
+   - Otherwise run the matching checks where applicable for what you changed: secret/OSS check (e.g. `scripts/oss-check.sh`), Python (`ruff check .` and `pyright`), `web/` (`cd web && npm run check`), `desktop/` (`cd desktop && cargo clippy --workspace --all-targets -- -D warnings`).
    Fix what you broke. Reread your new diff (`git diff {{HEAD_SHA}}..HEAD`) once before committing.
    Wait for a completion notification or use Monitor for background tasks. Avoid polling their output files with `cat`.
    If UI verification needs a local server, use `{{TP}} dev start --worktree "$PWD"` (and `{{TP}} dev stop --worktree "$PWD"` when done) first;

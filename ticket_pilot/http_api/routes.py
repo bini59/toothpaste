@@ -5,7 +5,7 @@ from enum import Enum, auto
 from functools import partial
 from urllib.parse import urlsplit
 
-from . import agent_mcp, chat, connections, gardener, global_chat, operations, push, routines, settings, skills, stream, tickets
+from . import agent_mcp, chat, connections, gardener, global_chat, model_eval, operations, push, routines, settings, skills, stream, tickets
 
 
 class Query(Enum):
@@ -82,6 +82,7 @@ ROUTES = {
         "/api/check-log": Route(tickets.get_check_log, Query.REQUIRED),
         "/api/events": Route(operations.get_events),
         "/api/metrics": Route(operations.get_metrics, Query.OPTIONAL),
+        "/api/model-eval/live": Route(operations.get_model_eval_live, Query.OPTIONAL),
         "/api/mode": Route(operations.get_mode, Query.OPTIONAL,
                            admin_error="실행 방식은 이 컴퓨터(127.0.0.1)나 TP_ADMINS만 볼 수 있어요"),
         "/api/update": Route(operations.get_update, Query.OPTIONAL),
@@ -95,6 +96,9 @@ ROUTES = {
         "/api/gardener/run-log": Route(gardener.get_run_log, Query.REQUIRED),
         "/api/gardener/findings": Route(gardener.get_findings, Query.OPTIONAL),
         "/api/gardener/recurrence": Route(gardener.get_recurrence, Query.OPTIONAL),
+        "/api/model-eval/suites": Route(model_eval.get_suites, Query.OPTIONAL),
+        "/api/model-eval/runs": Route(model_eval.get_runs, Query.OPTIONAL),
+        "/api/model-eval/run": Route(model_eval.get_run, Query.REQUIRED),
         "/api/routines": Route(routines.get_routines, Query.OPTIONAL),
         "/api/routines/detail": Route(routines.get_routine_detail, Query.REQUIRED),
         "/api/routines/runs": Route(routines.get_routine_runs, Query.OPTIONAL),
@@ -186,6 +190,8 @@ ROUTES = {
         "/api/gardener/proposals/dismiss": Route(gardener.post_proposal_dismiss),
         "/api/gardener/findings/update": Route(gardener.post_findings_update),
         "/api/gardener/prose-audit": Route(gardener.post_prose_audit),
+        "/api/model-eval/run": Route(model_eval.post_run),
+        "/api/model-eval/stop": Route(model_eval.post_stop),
         "/api/routines": Route(routines.post_create),
         "/api/routines/update": Route(routines.post_update),
         "/api/routines/toggle": Route(routines.post_toggle),

@@ -14,6 +14,15 @@ use crate::gardener::{
     GardenerProposalApproveResponse, GardenerProposalDismissResponse, GardenerProseAuditResponse,
     GardenerRunLogResponse, GardenerRunTriggerResponse, GardenerRunsResponse, ReviewFindingStatus,
 };
+use crate::global_chat::{
+    GlobalChatChatResponse, GlobalChatConversationsResponse, GlobalChatDeleteResponse,
+    GlobalChatMessagesResponse, GlobalChatNewResponse, GlobalChatSendResponse,
+};
+use crate::model_eval::{
+    ModelEvalDays, ModelEvalLiveResponse, ModelEvalRole, ModelEvalRunDetail,
+    ModelEvalRunsResponse, ModelEvalStartRequest, ModelEvalStartResponse, ModelEvalStopRequest,
+    ModelEvalStopResponse, ModelEvalSuitesResponse,
+};
 use crate::monitoring::{
     ChatCompactionsResponse, ConfigHistoryResponse, EventsResponse, GuideResponse,
     MetricMarkRequest, MetricMarker, MetricsReport, SystemJobLog, SystemJobsResponse,
@@ -21,7 +30,8 @@ use crate::monitoring::{
 };
 use crate::onboard::{
     ConfigUpdateItem, OnboardAsanaProjectsResponse, OnboardCheckPathRequest, OnboardCloneJob,
-    OnboardCloneRequest, OnboardGithubReposResponse, OnboardPathCheck,
+    OnboardCloneRequest, OnboardCreateRepoRequest, OnboardCreateRepoResponse,
+    OnboardGithubReposResponse, OnboardPathCheck,
 };
 use crate::profile::{ApiClientConfig, is_loopback_url, normalize_profile_url};
 use crate::settings::{
@@ -34,7 +44,7 @@ use crate::settings::{
     SkillActionRequest, SkillDetail, SkillsInventory, TunnelStatus,
     extract_config_validation_errors,
 };
-use crate::sse::{ChatBtwStream, ChatStream, DashboardStream, SseStream};
+use crate::sse::{ChatBtwStream, ChatStream, DashboardStream, GlobalChatStream, SseStream};
 use crate::types::{
     ApproveRequest, AssignRequest, ChatBtwDeleteResponse, ChatBtwPromoteRequest,
     ChatBtwPromoteResponse, ChatBtwSendResponse, ChatBtwStopResponse, ChatMainResponse,
@@ -927,6 +937,98 @@ impl TpClient {
         self.get_json(&path).await
     }
 
+    pub async fn create_onboard_repo(
+        &self,
+        req: &OnboardCreateRepoRequest,
+    ) -> Result<OnboardCreateRepoResponse, CoreError> {
+        let http_req = self
+            .build_request(Method::POST, "/api/onboard/create-repo")?
+            .json(req);
+        let resp = http_req.timeout(Duration::from_secs(120)).send().await?;
+        parse_json_response(resp).await
+    }
+
+    // ------------------------------------------------------------ Global Chat (/api/global-chat/*)
+
+    pub async fn fetch_global_chat_conversations(
+        &self,
+    ) -> Result<GlobalChatConversationsResponse, CoreError> {
+        self.get_json("/api/global-chat/conversations").await
+    }
+
+    pub async fn fetch_global_chat_messages(
+        &self,
+        conversation_id: &str,
+    ) -> Result<GlobalChatMessagesResponse, CoreError> {
+        let path = format_query_path("/api/global-chat/messages", &[("id", conversation_id)])?;
+        self.get_json(&path).await
+    }
+
+    pub async fn create_global_chat(
+        &self,
+        title: Option<&str>,
+    ) -> Result<GlobalChatNewResponse, CoreError> {
+        let body = match title.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => json!({ "title": t }),
+            None => json!({}),
+        };
+        self.post_json("/api/global-chat/new", &body).await
+    }
+
+    pub async fn send_global_chat_message(
+        &self,
+        conversation_id: &str,
+        text: &str,
+    ) -> Result<GlobalChatSendResponse, CoreError> {
+        self.post_json(
+            "/api/global-chat/send",
+            &json!({ "id": conversation_id, "text": text }),
+        )
+        .await
+    }
+
+    pub async fn stop_global_chat(
+        &self,
+        conversation_id: &str,
+    ) -> Result<GlobalChatChatResponse, CoreError> {
+        self.post_json("/api/global-chat/stop", &json!({ "id": conversation_id }))
+            .await
+    }
+
+    pub async fn rename_global_chat(
+        &self,
+        conversation_id: &str,
+        title: &str,
+    ) -> Result<GlobalChatChatResponse, CoreError> {
+        self.post_json(
+            "/api/global-chat/rename",
+            &json!({ "id": conversation_id, "title": title }),
+        )
+        .await
+    }
+
+    pub async fn delete_global_chat(
+        &self,
+        conversation_id: &str,
+    ) -> Result<GlobalChatDeleteResponse, CoreError> {
+        self.post_json("/api/global-chat/delete", &json!({ "id": conversation_id }))
+            .await
+    }
+
+    pub async fn connect_global_chat_stream(
+        &self,
+        conversation_id: &str,
+        turn: Option<i64>,
+    ) -> Result<GlobalChatStream, CoreError> {
+        let mut params: Vec<(&str, String)> = vec![("id", conversation_id.to_string())];
+        if let Some(turn) = turn.filter(|t| *t > 0) {
+            params.push(("turn", turn.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/global-chat/stream", &pairs)?;
+        Ok(GlobalChatStream::new(self.open_sse(&path).await?))
+    }
+
     pub async fn export_config(&self) -> Result<Value, CoreError> {
         self.get_json("/api/config/export").await
     }
@@ -1705,6 +1807,47 @@ impl TpClient {
     ) -> Result<ChatCompactionsResponse, CoreError> {
         let path = format_query_path("/api/chat/compactions", &[("days", days)])?;
         self.get_json(&path).await
+    }
+
+    // ------------------------------------------------------------ Model Eval (/api/model-eval/*)
+
+    pub async fn get_model_eval_live(
+        &self,
+        role: ModelEvalRole,
+        days: ModelEvalDays,
+    ) -> Result<ModelEvalLiveResponse, CoreError> {
+        let days_str = days.as_query_param();
+        let path = format_query_path(
+            "/api/model-eval/live",
+            &[("role", role.as_str()), ("days", &days_str)],
+        )?;
+        self.get_json(&path).await
+    }
+
+    pub async fn get_model_eval_suites(&self) -> Result<ModelEvalSuitesResponse, CoreError> {
+        self.get_json("/api/model-eval/suites").await
+    }
+
+    pub async fn get_model_eval_runs(&self) -> Result<ModelEvalRunsResponse, CoreError> {
+        self.get_json("/api/model-eval/runs").await
+    }
+
+    pub async fn get_model_eval_run(&self, id: i64) -> Result<ModelEvalRunDetail, CoreError> {
+        let id_str = id.to_string();
+        let path = format_query_path("/api/model-eval/run", &[("id", &id_str)])?;
+        self.get_json(&path).await
+    }
+
+    pub async fn start_model_eval_run(
+        &self,
+        req: &ModelEvalStartRequest,
+    ) -> Result<ModelEvalStartResponse, CoreError> {
+        self.post_json("/api/model-eval/run", req).await
+    }
+
+    pub async fn stop_model_eval_run(&self, id: i64) -> Result<ModelEvalStopResponse, CoreError> {
+        let req = ModelEvalStopRequest { id };
+        self.post_json("/api/model-eval/stop", &req).await
     }
 
     pub async fn fetch_events(&self) -> Result<EventsResponse, CoreError> {

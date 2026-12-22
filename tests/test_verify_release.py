@@ -5,6 +5,7 @@ import re
 import subprocess
 from subprocess import CompletedProcess, TimeoutExpired
 import tempfile
+import textwrap
 import tomllib
 import unittest
 from unittest.mock import Mock, patch
@@ -610,16 +611,31 @@ class ReleaseWorkflowTest(unittest.TestCase):
             sha4 = git(repo, "rev-parse", "HEAD")
             self.assertEqual(run_step(repo, sha4), "build_desktop=true")
 
-    def test_desktop_jobs_use_sccache_shared_rust_cache_and_windows_defender_exclusion(self):
+    def test_desktop_jobs_use_sccache_r2_with_gha_fallback_and_windows_defender_exclusion(self):
         self.assertEqual(self.workflow.count("uses: mozilla-actions/sccache-action@v0.0.11"), 2)
         self.assertEqual(self.workflow.count("RUSTC_WRAPPER: sccache"), 2)
-        self.assertEqual(self.workflow.count('SCCACHE_GHA_ENABLED: "true"'), 2)
         self.assertEqual(self.workflow.count('CARGO_INCREMENTAL: "0"'), 2)
         self.assertEqual(self.workflow.count("cache-on-failure: true"), 2)
         self.assertEqual(self.workflow.count("run: sccache --show-stats"), 2)
+        self.assertEqual(self.workflow.count("id: sccache-config"), 2)
+        self.assertEqual(self.workflow.count("SCCACHE_S3_KEY_PREFIX=toothpaste-desktop/"), 2)
+        self.assertEqual(self.workflow.count("SCCACHE_REGION=auto"), 2)
+        self.assertEqual(self.workflow.count("SCCACHE_GHA_ENABLED=false"), 2)
+        self.assertEqual(self.workflow.count('echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"'), 2)
+        self.assertEqual(
+            self.workflow.count("cache-targets: ${{ steps.sccache-config.outputs.r2_enabled != 'true' }}"),
+            2,
+        )
+        self.assertNotIn('SCCACHE_GHA_ENABLED: "true"', self.workflow)
         for required in (
-            'shared-key: "desktop-macos"',
-            'shared-key: "desktop-windows"',
+            "SCCACHE_R2_ENDPOINT",
+            "SCCACHE_R2_BUCKET",
+            "SCCACHE_R2_ACCESS_KEY_ID",
+            "SCCACHE_R2_SECRET_ACCESS_KEY",
+            'shared-key: "desktop-macos-${{ steps.sccache-config.outputs.r2_enabled == \'true\' && \'r2\' || \'gha\' }}"',
+            'shared-key: "desktop-windows-${{ steps.sccache-config.outputs.r2_enabled == \'true\' && \'r2\' || \'gha\' }}"',
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link",
+            "14 days",
             "Add-MpPreference -ExclusionPath",
             "$env:CARGO_HOME",
             "$env:GITHUB_WORKSPACE",
@@ -631,18 +647,38 @@ class ReleaseWorkflowTest(unittest.TestCase):
 
 
 class DesktopBuildConfigTest(unittest.TestCase):
-    def test_staging_desktop_jobs_use_sccache_shared_cache_and_defender_exclusion(self):
+    def test_staging_desktop_jobs_use_sccache_r2_linker_opts_and_no_dup_builds(self):
         staging = (ROOT / ".github" / "workflows" / "staging-ci.yml").read_text(encoding="utf-8")
         self.assertEqual(staging.count("uses: mozilla-actions/sccache-action@v0.0.11"), 3)
         self.assertEqual(staging.count("RUSTC_WRAPPER: sccache"), 3)
-        self.assertEqual(staging.count('SCCACHE_GHA_ENABLED: "true"'), 3)
         self.assertEqual(staging.count('CARGO_INCREMENTAL: "0"'), 3)
         self.assertEqual(staging.count("cache-on-failure: true"), 3)
         self.assertEqual(staging.count("run: sccache --show-stats"), 3)
+        self.assertEqual(staging.count("id: sccache-config"), 3)
+        self.assertEqual(staging.count("SCCACHE_S3_KEY_PREFIX=toothpaste-desktop/"), 3)
+        self.assertEqual(staging.count("SCCACHE_REGION=auto"), 3)
+        self.assertEqual(staging.count("SCCACHE_GHA_ENABLED=false"), 3)
+        self.assertEqual(staging.count('echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"'), 3)
+        self.assertEqual(
+            staging.count("cache-targets: ${{ steps.sccache-config.outputs.r2_enabled != 'true' }}"),
+            3,
+        )
+        self.assertNotIn('SCCACHE_GHA_ENABLED: "true"', staging)
+        self.assertNotIn("cargo check --workspace --target aarch64-apple-darwin", staging)
+        self.assertNotIn("cargo check --workspace --target x86_64-pc-windows-msvc", staging)
         for required in (
-            'shared-key: "desktop-ubuntu"',
-            'shared-key: "desktop-macos"',
-            'shared-key: "desktop-windows"',
+            "SCCACHE_R2_ENDPOINT",
+            "SCCACHE_R2_BUCKET",
+            "SCCACHE_R2_ACCESS_KEY_ID",
+            "SCCACHE_R2_SECRET_ACCESS_KEY",
+            'shared-key: "desktop-ubuntu-${{ steps.sccache-config.outputs.r2_enabled == \'true\' && \'r2\' || \'gha\' }}"',
+            'shared-key: "desktop-macos-${{ steps.sccache-config.outputs.r2_enabled == \'true\' && \'r2\' || \'gha\' }}"',
+            'shared-key: "desktop-windows-${{ steps.sccache-config.outputs.r2_enabled == \'true\' && \'r2\' || \'gha\' }}"',
+            "lld pkg-config libssl-dev",
+            'RUSTFLAGS: "-C link-arg=-fuse-ld=lld"',
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link",
+            "cargo test --workspace --target x86_64-pc-windows-msvc",
+            "14 days",
             "Add-MpPreference -ExclusionPath",
             "$env:CARGO_HOME",
             "$env:GITHUB_WORKSPACE",
@@ -651,6 +687,73 @@ class DesktopBuildConfigTest(unittest.TestCase):
             "} catch {",
         ):
             self.assertIn(required, staging)
+
+    def test_configure_sccache_backend_script_r2_and_fallback(self):
+        expected_counts = {"staging-ci.yml": 3, "release.yml": 2}
+        for wf_name, expected in expected_counts.items():
+            text = (ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
+            matches = re.findall(
+                r"      - name: Configure sccache backend\n"
+                r"(?:        [^\n]*\n|          [^\n]*\n)*?"
+                r"        run: \|\n"
+                r"((?:          [^\n]*\n)+)",
+                text,
+            )
+            self.assertEqual(len(matches), expected, f"unexpected Configure sccache backend count in {wf_name}")
+            for body in matches:
+                script = textwrap.dedent(body)
+                with tempfile.TemporaryDirectory() as tmp:
+                    gh_env = Path(tmp) / "github_env"
+                    gh_out = Path(tmp) / "github_out"
+                    gh_env.write_text("", encoding="utf-8")
+                    gh_out.write_text("", encoding="utf-8")
+                    base_env = {"PATH": os.environ.get("PATH", ""), "GITHUB_ENV": str(gh_env), "GITHUB_OUTPUT": str(gh_out)}
+
+                    # All 4 R2 secrets set -> R2 backend enabled, GHA disabled
+                    res_r2 = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", script],
+                        env={
+                            **base_env,
+                            "R2_ENDPOINT": "https://example.r2.cloudflarestorage.com",
+                            "R2_BUCKET": "my-cache",
+                            "R2_ACCESS_KEY_ID": "ak-test",
+                            "R2_SECRET_ACCESS_KEY": "sk-test",
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    self.assertIn("Cloudflare R2", res_r2.stdout)
+                    self.assertNotIn("sk-test", res_r2.stdout)
+                    env_lines = gh_env.read_text(encoding="utf-8").splitlines()
+                    self.assertIn("SCCACHE_BUCKET=my-cache", env_lines)
+                    self.assertIn("SCCACHE_ENDPOINT=https://example.r2.cloudflarestorage.com", env_lines)
+                    self.assertIn("SCCACHE_REGION=auto", env_lines)
+                    self.assertIn("SCCACHE_S3_KEY_PREFIX=toothpaste-desktop/", env_lines)
+                    self.assertIn("AWS_ACCESS_KEY_ID=ak-test", env_lines)
+                    self.assertIn("AWS_SECRET_ACCESS_KEY=sk-test", env_lines)
+                    self.assertIn("SCCACHE_GHA_ENABLED=false", env_lines)
+                    self.assertEqual(gh_out.read_text(encoding="utf-8").strip(), "r2_enabled=true")
+
+                    # Partial secrets -> safe GHA fallback
+                    gh_env.write_text("", encoding="utf-8")
+                    gh_out.write_text("", encoding="utf-8")
+                    res_fb = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", script],
+                        env={
+                            **base_env,
+                            "R2_ENDPOINT": "https://example.r2.cloudflarestorage.com",
+                            "R2_BUCKET": "my-cache",
+                            "R2_ACCESS_KEY_ID": "",
+                            "R2_SECRET_ACCESS_KEY": "",
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    self.assertIn("fallback", res_fb.stdout)
+                    self.assertEqual(gh_env.read_text(encoding="utf-8").strip(), "SCCACHE_GHA_ENABLED=true")
+                    self.assertEqual(gh_out.read_text(encoding="utf-8").strip(), "r2_enabled=false")
 
     def test_desktop_cargo_release_profile_has_thin_lto_and_strip(self):
         cargo_toml = tomllib.loads((ROOT / "desktop" / "Cargo.toml").read_text(encoding="utf-8"))
