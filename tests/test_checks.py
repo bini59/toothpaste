@@ -1,5 +1,6 @@
 """tp check (TP-47): tp's own checks gate the review queue and the dashboard approval; a failed head goes back to the
 agent through the rework flow; repos without checks keep the old flow. Run: python3 -m unittest discover tests"""
+import json
 import shutil
 import sqlite3
 import subprocess
@@ -11,6 +12,7 @@ from unittest import mock
 
 from ticket_pilot import dispatch as D
 from ticket_pilot import checks as K, pipeline as P, release as R, release_ops, review, wake
+from ticket_pilot.gardener import signals as gardener_signals
 from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import records
 from ticket_pilot.storage import schema
@@ -399,6 +401,255 @@ class CheckGateTest(unittest.TestCase):
         gh.assert_not_called()  # GitHub CI is not read for milestone bases
         self.assertEqual(K.check_state(self.con, self.pr())["state"], "none")
         self.assertIsNone(K.gate_error(self.con, self.pr()))
+
+    # ------------------------------------------------------------ GitHub CI flaky rerun & log tail
+    def test_detect_ci_flaky_reason(self):
+        self.assertEqual(K.detect_ci_flaky_reason(True), "cancelled")
+        for sample in (
+            "The hosted runner lost communication with the server.",
+            "Error: The operation was canceled.",
+            "Error: connect ETIMEDOUT 1.2.3.4:443",
+            "read ECONNRESET",
+            "getaddrinfo EAI_AGAIN registry.npmjs.org",
+            "HTTP 502 Bad Gateway",
+            "status code: 503",
+            "504 Gateway Timeout",
+            "API rate limit exceeded",
+            "failed to restore cache from server",
+            "failed to download artifact",
+        ):
+            self.assertIsNotNone(K.detect_ci_flaky_reason(False, sample), f"expected flaky for: {sample}")
+        for non_flaky in (
+            "",
+            "AssertionError: 1 != 2",
+            "FAIL tests/test_foo.py line 502",
+            "error: expected 503 tests to pass, got 502",
+        ):
+            self.assertIsNone(K.detect_ci_flaky_reason(False, non_flaky), f"expected non-flaky for: {non_flaky}")
+
+    def test_ci_flaky_cancel_solo_reruns_once_and_marks_flaky(self):
+        self.con.execute("UPDATE runs SET repo='m' WHERE ticket_gid='A'")
+        self.con.execute("UPDATE prs SET repo='m', github='o/m' WHERE url='uA'")
+        run_url = "https://github.com/o/m/actions/runs/9001"
+        cancelled = json.dumps([
+            {"name": "staging-ubuntu", "state": "SUCCESS", "bucket": "pass", "link": f"{run_url}/job/1", "workflow": "staging-ci"},
+            {"name": "staging-macos", "state": "CANCELLED", "bucket": "cancel", "link": f"{run_url}/job/2", "workflow": "staging-ci"},
+            {"name": "staging-ci-passed", "state": "FAILURE", "bucket": "fail", "link": f"{run_url}/job/3", "workflow": "staging-ci"},
+        ])
+        pending = json.dumps([
+            {"name": "staging-ubuntu", "state": "SUCCESS", "bucket": "pass", "link": f"{run_url}/job/1", "workflow": "staging-ci"},
+            {"name": "staging-macos", "state": "IN_PROGRESS", "bucket": "pending", "link": f"{run_url}/job/2", "workflow": "staging-ci"},
+            {"name": "staging-ci-passed", "state": "IN_PROGRESS", "bucket": "pending", "link": f"{run_url}/job/3", "workflow": "staging-ci"},
+        ])
+        passed = json.dumps([
+            {"name": "staging-ubuntu", "state": "SUCCESS", "bucket": "pass", "link": f"{run_url}/job/1", "workflow": "staging-ci"},
+            {"name": "staging-macos", "state": "SUCCESS", "bucket": "pass", "link": f"{run_url}/job/2", "workflow": "staging-ci"},
+            {"name": "staging-ci-passed", "state": "SUCCESS", "bucket": "pass", "link": f"{run_url}/job/3", "workflow": "staging-ci"},
+        ])
+        calls = []
+        responses = [cancelled, cancelled, pending, passed]
+
+        def fake_gh(cmd, **_kw):
+            calls.append(list(cmd))
+            if cmd[:3] == ["gh", "pr", "checks"]:
+                return mock.Mock(stdout=responses.pop(0), stderr="", returncode=0)
+            if cmd[:3] == ["gh", "run", "rerun"]:
+                return mock.Mock(stdout="", stderr="", returncode=0)
+            raise AssertionError(f"unexpected gh cmd: {cmd}")
+
+        with mock.patch.object(K, "run", side_effect=fake_gh):
+            # 1st tick: solo cancel triggers rerun once and keeps jobs ci_pending (no rework)
+            K.tick(log=lambda *_: None, spawn=mock.Mock())
+            self.assertEqual([c for c in calls if c[:3] == ["gh", "run", "rerun"]],
+                             [["gh", "run", "rerun", "9001", "--repo", "o/m", "--failed"]])
+            statuses = {r["name"]: r["status"] for r in K.head_rows(self.con, "uA", "s0")}
+            self.assertEqual(statuses, {"staging-ubuntu": "pass", "staging-macos": "ci_pending", "staging-ci-passed": "ci_pending"})
+            self.assertEqual(self.con.execute("SELECT count(*) c FROM reviews WHERE source='check'").fetchone()["c"], 0)
+            ev = self.con.execute("SELECT kind, message, data_json FROM events WHERE kind='check_rerun'").fetchone()
+            self.assertIsNotNone(ev)
+            self.assertIn("9001", ev["message"])
+            self.assertEqual(json.loads(ev["data_json"])["jobs"], ["staging-macos"])
+
+            # 2nd tick: stale cancel inside grace period stays ci_pending and does NOT rerun again
+            K.tick(log=lambda *_: None, spawn=mock.Mock())
+            self.assertEqual(len([c for c in calls if c[:3] == ["gh", "run", "rerun"]]), 1)
+            statuses = {r["name"]: r["status"] for r in K.head_rows(self.con, "uA", "s0")}
+            self.assertEqual(statuses["staging-macos"], "ci_pending")
+
+            # 3rd tick: rerun reports pending (saw_pending=True)
+            K.tick(log=lambda *_: None, spawn=mock.Mock())
+            # 4th tick: rerun passes -> only staging-macos is marked flaky; gate & sibling are pass
+            K.tick(log=lambda *_: None, spawn=mock.Mock())
+            statuses = {r["name"]: r["status"] for r in K.head_rows(self.con, "uA", "s0")}
+            self.assertEqual(statuses, {"staging-ubuntu": "pass", "staging-macos": "flaky", "staging-ci-passed": "pass"})
+
+        self.assertEqual(len([c for c in calls if c[:3] == ["gh", "run", "rerun"]]), 1)
+        history = {h["name"]: h for h in gardener_signals._checks_history(self.con, "m")}
+        self.assertEqual(history["staging-macos"]["flaky_count"], 1)
+        self.assertEqual(history["staging-ci-passed"]["flaky_count"], 0)
+        q_checks = {c["name"]: c["status"] for c in self.queue()["A"]["checks"]}
+        self.assertEqual(q_checks["staging-macos"], "flaky")
+
+    def test_ci_flaky_fail_rerun_still_fails_goes_to_rework_once(self):
+        self.con.execute("UPDATE runs SET repo='m' WHERE ticket_gid='A'")
+        self.con.execute("UPDATE prs SET repo='m', github='o/m' WHERE url='uA'")
+        run_url = "https://github.com/o/m/actions/runs/9002"
+        failed = json.dumps([
+            {"name": "staging-ubuntu", "state": "FAILURE", "bucket": "fail", "link": f"{run_url}/job/1", "workflow": "staging-ci"},
+        ])
+        pending = json.dumps([
+            {"name": "staging-ubuntu", "state": "IN_PROGRESS", "bucket": "pending", "link": f"{run_url}/job/1", "workflow": "staging-ci"},
+        ])
+        calls = []
+        checks_seq = [failed, pending, failed]
+        logs_seq = [
+            "staging-ubuntu\tInstall\t2026-12-22T00:00:00Z Error: read ECONNRESET",
+            "staging-ubuntu\tTest\t2026-12-22T00:05:00Z AssertionError: expected 1 == 2",
+        ]
+
+        def fake_gh(cmd, **_kw):
+            calls.append(list(cmd))
+            if cmd[:3] == ["gh", "pr", "checks"]:
+                return mock.Mock(stdout=checks_seq.pop(0), stderr="", returncode=0)
+            if cmd[:3] == ["gh", "run", "view"]:
+                return mock.Mock(stdout=logs_seq.pop(0), stderr="", returncode=0)
+            if cmd[:3] == ["gh", "run", "rerun"]:
+                return mock.Mock(stdout="", stderr="", returncode=0)
+            raise AssertionError(f"unexpected gh cmd: {cmd}")
+
+        with mock.patch.object(K, "run", side_effect=fake_gh):
+            K.tick(log=lambda *_: None, spawn=mock.Mock())
+            self.assertEqual(self.con.execute("SELECT count(*) c FROM reviews WHERE source='check'").fetchone()["c"], 0)
+            K.tick(log=lambda *_: None, spawn=mock.Mock())  # pending
+            K.tick(log=lambda *_: None, spawn=mock.Mock())  # fails again -> rework, NO 2nd rerun
+
+        self.assertEqual(len([c for c in calls if c[:3] == ["gh", "run", "rerun"]]), 1)
+        self.assertEqual(self.stage(), "rework")
+        rv = self.con.execute("SELECT body FROM reviews WHERE source='check'").fetchone()
+        self.assertIn("AssertionError: expected 1 == 2", rv["body"])
+        self.assertNotIn("(no log)", rv["body"])
+
+    def test_ci_non_flaky_fail_waits_for_pending_then_reworks_without_rerun(self):
+        self.con.execute("UPDATE runs SET repo='m' WHERE ticket_gid='A'")
+        self.con.execute("UPDATE prs SET repo='m', github='o/m' WHERE url='uA'")
+        run_url = "https://github.com/o/m/actions/runs/9003"
+        partial = json.dumps([
+            {"name": "staging-ubuntu", "state": "FAILURE", "bucket": "fail", "link": f"{run_url}/job/1", "workflow": "staging-ci"},
+            {"name": "staging-macos", "state": "IN_PROGRESS", "bucket": "pending", "link": f"{run_url}/job/2", "workflow": "staging-ci"},
+        ])
+        done = json.dumps([
+            {"name": "staging-ubuntu", "state": "FAILURE", "bucket": "fail", "link": f"{run_url}/job/1", "workflow": "staging-ci"},
+            {"name": "staging-macos", "state": "CANCELLED", "bucket": "cancel", "link": f"{run_url}/job/2", "workflow": "staging-ci"},
+        ])
+        calls = []
+        checks_seq = [partial, done]
+
+        def fake_gh(cmd, **_kw):
+            calls.append(list(cmd))
+            if cmd[:3] == ["gh", "pr", "checks"]:
+                return mock.Mock(stdout=checks_seq.pop(0), stderr="", returncode=0)
+            if cmd[:3] == ["gh", "run", "view"]:
+                return mock.Mock(
+                    stdout=(
+                        "staging-ubuntu\tTest\t2026-12-22T00:00:00Z AssertionError: bad value\n"
+                        "staging-macos\tTest\t2026-12-22T00:00:01Z Error: The operation was canceled."
+                    ),
+                    stderr="", returncode=0,
+                )
+            raise AssertionError(f"unexpected gh cmd: {cmd}")
+
+        with mock.patch.object(K, "run", side_effect=fake_gh):
+            K.tick(log=lambda *_: None, spawn=mock.Mock())
+            # While staging-macos is still pending, do not fetch logs or rework early
+            self.assertEqual([c for c in calls if c[:3] == ["gh", "run", "view"]], [])
+            self.assertEqual(self.con.execute("SELECT count(*) c FROM reviews WHERE source='check'").fetchone()["c"], 0)
+            K.tick(log=lambda *_: None, spawn=mock.Mock())
+
+        self.assertEqual([c for c in calls if c[:3] == ["gh", "run", "rerun"]], [])
+        self.assertEqual(self.stage(), "rework")
+        rv = self.con.execute("SELECT body FROM reviews WHERE source='check'").fetchone()
+        self.assertIn("AssertionError: bad value", rv["body"])
+
+    def test_ci_rerun_transient_error_does_not_consume_retry_slot(self):
+        self.con.execute("UPDATE runs SET repo='m' WHERE ticket_gid='A'")
+        self.con.execute("UPDATE prs SET repo='m', github='o/m' WHERE url='uA'")
+        run_url = "https://github.com/o/m/actions/runs/9004"
+        cancelled = json.dumps([
+            {"name": "staging-macos", "state": "CANCELLED", "bucket": "cancel", "link": f"{run_url}/job/2", "workflow": "staging-ci"},
+        ])
+        rerun_results = [
+            mock.Mock(stdout="", stderr="workflow run cannot be rerun until it completes", returncode=1),
+            mock.Mock(stdout="", stderr="", returncode=0),
+        ]
+
+        def fake_gh(cmd, **_kw):
+            if cmd[:3] == ["gh", "pr", "checks"]:
+                return mock.Mock(stdout=cancelled, stderr="", returncode=0)
+            if cmd[:3] == ["gh", "run", "rerun"]:
+                return rerun_results.pop(0)
+            raise AssertionError(f"unexpected gh cmd: {cmd}")
+
+        with mock.patch.object(K, "run", side_effect=fake_gh):
+            K.sync_ci(self.con, self.pr())
+            self.assertEqual(K.head_rows(self.con, "uA", "s0")[0]["status"], "error")
+            K.sync_ci(self.con, self.pr(), force=True)
+            self.assertEqual(K.head_rows(self.con, "uA", "s0")[0]["status"], "ci_pending")
+
+    def test_failure_body_attaches_ci_log_tail_and_fallback(self):
+        run_url = "https://github.com/o/m/actions/runs/9005"
+        ubuntu_lines = [f"staging-ubuntu\tTest\tline-{i}" for i in range(120)]
+        macos_lines = [f"staging-macos\tTest\tmac-fail-{i}" for i in range(5)]
+        rows = [
+            {"name": "staging-ubuntu", "status": "fail", "exit_code": None, "cmd": "GitHub CI: staging-ci / staging-ubuntu", "log_path": f"{run_url}/job/1"},
+            {"name": "staging-macos", "status": "fail", "exit_code": None, "cmd": "GitHub CI: staging-ci / staging-macos", "log_path": f"{run_url}/job/2"},
+        ]
+        with mock.patch.object(K, "run", return_value=mock.Mock(stdout="\n".join(ubuntu_lines + macos_lines), stderr="", returncode=0)) as gh:
+            summary, body = K._failure_body(rows)
+        self.assertEqual(gh.call_count, 1)  # fetched once per run_id
+        self.assertEqual(summary, "tp 검사 실패: staging-ubuntu, staging-macos")
+        self.assertIn("line-119", body)
+        self.assertNotIn("line-10\n", body)  # only last TAIL_LINES lines
+        self.assertIn("mac-fail-4", body)
+        self.assertIn(f"{run_url}/job/1", body)
+
+        # Fallback when gh run view fails
+        with mock.patch.object(K, "run", return_value=mock.Mock(stdout="", stderr="boom", returncode=1)):
+            _, fallback_body = K._failure_body(rows[:1])
+        self.assertIn(f"- log: {run_url}/job/1", fallback_body)
+        self.assertIn("(no log)", fallback_body)
+
+        # Gate-only fail alongside cancelled sibling error includes sibling's log tail
+        gate_rows = [
+            {"name": "staging-ci-passed", "status": "fail", "exit_code": None, "cmd": "GitHub CI: staging-ci / staging-ci-passed", "log_path": f"{run_url}/job/3"},
+            {"name": "staging-macos", "status": "error", "exit_code": None, "cmd": "GitHub CI: staging-ci / staging-macos", "log_path": f"{run_url}/job/2"},
+        ]
+        gate_log = (
+            "staging-ci-passed\tCheck\tStaging CI did not pass (macOS: cancelled)\n"
+            "staging-macos\tTest\tThe operation was canceled."
+        )
+        with mock.patch.object(K, "run", return_value=mock.Mock(stdout=gate_log, stderr="", returncode=0)):
+            _, gate_body = K._failure_body(gate_rows)
+        self.assertIn("Staging CI did not pass", gate_body)
+        self.assertIn("The operation was canceled.", gate_body)
+
+    def test_ci_log_fetch_failure_does_not_persist_skip(self):
+        self.con.execute("UPDATE runs SET repo='m' WHERE ticket_gid='A'")
+        self.con.execute("UPDATE prs SET repo='m', github='o/m' WHERE url='uA'")
+        run_url = "https://github.com/o/m/actions/runs/9006"
+        failed = json.dumps([
+            {"name": "staging-ubuntu", "state": "FAILURE", "bucket": "fail", "link": f"{run_url}/job/1", "workflow": "staging-ci"},
+        ])
+
+        def fake_gh(cmd, **_kw):
+            if cmd[:3] == ["gh", "pr", "checks"]:
+                return mock.Mock(stdout=failed, stderr="", returncode=0)
+            if cmd[:3] == ["gh", "run", "view"]:
+                return mock.Mock(stdout="", stderr="502 Bad Gateway", returncode=1)
+            raise AssertionError(f"unexpected gh cmd: {cmd}")
+
+        with mock.patch.object(K, "run", side_effect=fake_gh):
+            K.sync_ci(self.con, self.pr())
+        self.assertEqual(K._load_ci_reruns(self.con), {})
 
     def test_round_cap_question_names_the_checks(self):
         self.checks(lint="pass", test="fail")
