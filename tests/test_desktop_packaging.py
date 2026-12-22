@@ -285,11 +285,12 @@ class TestDesktopWindowsPackaging(unittest.TestCase):
 
     def test_staging_ci_tests_and_packages_windows_desktop(self):
         staging_yml = (ROOT / ".github" / "workflows" / "staging-ci.yml").read_text(encoding="utf-8")
+        self.assertNotIn("cargo check --workspace --target x86_64-pc-windows-msvc", staging_yml)
+        self.assertNotIn("cargo check --workspace --target aarch64-apple-darwin", staging_yml)
         for needle in (
             "staging-desktop-windows:",
             "runs-on: windows-latest",
-            "cargo test --workspace",
-            "cargo check --workspace --target x86_64-pc-windows-msvc",
+            "cargo test --workspace --target x86_64-pc-windows-msvc",
             "desktop/windows/package-windows.ps1",
             "desktop/windows/verify-package.ps1",
             "staging-desktop-windows-packages",
