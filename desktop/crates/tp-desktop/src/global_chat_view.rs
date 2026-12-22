@@ -6,7 +6,8 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+    Disableable as _, Icon, IconName, InteractiveElementExt as _, Sizable as _, StyledExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -1038,6 +1039,8 @@ pub fn render_global_chat_view(
     let active_tool = active_thread.and_then(|t| t.chat.tool.as_deref());
 
     let mut header = h_flex()
+        .w_full()
+        .min_w_0()
         .flex_shrink_0()
         .justify_between()
         .items_center()
@@ -1049,7 +1052,9 @@ pub fn render_global_chat_view(
         .bg(palette.surface)
         .child(
             h_flex()
+                .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .gap_2()
                 .items_center()
                 .child(
@@ -1103,8 +1108,10 @@ pub fn render_global_chat_view(
     // Banners
     let mut main_col = v_flex()
         .flex_1()
+        .h_full()
         .min_w_0()
         .min_h_0()
+        .overflow_hidden()
         .bg(palette.background)
         .child(header);
 
@@ -1120,6 +1127,8 @@ pub fn render_global_chat_view(
             .unwrap_or(saved_name);
         main_col = main_col.child(
             h_flex()
+                .w_full()
+                .min_w_0()
                 .flex_shrink_0()
                 .justify_between()
                 .items_center()
@@ -1131,15 +1140,23 @@ pub fn render_global_chat_view(
                 .border_color(palette.success.s200)
                 .child(
                     h_flex()
+                        .flex_1()
+                        .min_w_0()
                         .gap_2()
                         .items_center()
                         .text_sm()
                         .text_color(palette.success.s800)
-                        .child(Icon::new(IconName::CircleCheck).size(rems(1.0)))
-                        .child(format!("'{display_name}' 프로젝트를 생성했어요.")),
+                        .child(Icon::new(IconName::CircleCheck).flex_shrink_0().size(rems(1.0)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("'{display_name}' 프로젝트를 생성했어요.")),
+                        ),
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .gap_2()
                         .items_center()
                         .child(
@@ -1177,6 +1194,8 @@ pub fn render_global_chat_view(
     if let Some(err) = state.action_error.as_deref().or(state.thread_error.as_deref()) {
         main_col = main_col.child(
             h_flex()
+                .w_full()
+                .min_w_0()
                 .flex_shrink_0()
                 .px_5()
                 .py_2()
@@ -1185,7 +1204,7 @@ pub fn render_global_chat_view(
                 .border_color(palette.danger.s200)
                 .text_size(text_secondary_size())
                 .text_color(palette.danger.s700)
-                .child(err.to_string()),
+                .child(div().flex_1().min_w_0().child(err.to_string())),
         );
     }
 
@@ -1199,7 +1218,17 @@ pub fn render_global_chat_view(
         && state.pending_user_text.is_none()
         && !is_busy;
 
-    let mut timeline_inner = v_flex().w_full().max_w(px(900.)).mx_auto().gap_3().p_5();
+    let mut timeline_inner = v_flex()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .h_auto()
+        .min_h_full()
+        .max_w(px(900.))
+        .mx_auto()
+        .gap_3()
+        .p_5()
+        .when(show_empty || is_loading_thread, |col| col.justify_center());
 
     if is_loading_thread {
         timeline_inner = timeline_inner.child(
@@ -1254,18 +1283,36 @@ pub fn render_global_chat_view(
         }
     }
 
-    let timeline = div()
+    let timeline_scroll_area = div()
         .id("global-chat-timeline")
-        .flex_1()
-        .min_h_0()
+        .size_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .items_center()
         .overflow_y_scroll()
         .track_scroll(&state.timeline_scroll)
+        .lock_scroll_axis()
         .child(timeline_inner);
+
+    let timeline = div()
+        .relative()
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(timeline_scroll_area)
+        .vertical_scrollbar(&state.timeline_scroll);
 
     main_col = main_col.child(timeline);
 
     // Composer bar
     let composer_bar = h_flex()
+        .w_full()
+        .min_w_0()
         .flex_shrink_0()
         .gap_2()
         .items_end()
@@ -1275,14 +1322,17 @@ pub fn render_global_chat_view(
         .border_color(palette.border)
         .bg(palette.surface)
         .child(
-            div().flex_1().min_w_0().child(
+            div().flex_1().min_w_0().overflow_hidden().child(
                 Textarea::new(composer_input)
+                    .w_full()
+                    .min_w_0()
                     .max_h(px(140.))
                     .disabled(state.sending || is_busy),
             ),
         )
         .child(if is_busy {
             Button::new("global-chat-stop")
+                .flex_shrink_0()
                 .danger()
                 .loading(state.stopping)
                 .disabled(state.stopping)
@@ -1294,6 +1344,7 @@ pub fn render_global_chat_view(
                 .into_any_element()
         } else {
             Button::new("global-chat-send")
+                .flex_shrink_0()
                 .primary()
                 .loading(state.sending)
                 .disabled(state.sending)
@@ -1308,6 +1359,8 @@ pub fn render_global_chat_view(
     main_col = main_col.child(composer_bar);
 
     h_flex()
+        .items_stretch()
+        .flex_1()
         .size_full()
         .min_h_0()
         .min_w_0()
@@ -1327,7 +1380,14 @@ fn render_conversation_sidebar(
     let palette = theme.palette;
     let selected_id = state.selected_id.as_deref().unwrap_or("");
 
-    let mut list = v_flex().flex_1().min_h_0().overflow_y_scrollbar().gap_1().p_2();
+    let mut list = v_flex()
+        .w_full()
+        .min_w_0()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scrollbar()
+        .gap_1()
+        .p_2();
 
     if let Some(err) = state.list_error.as_deref() {
         list = list.child(
@@ -1372,6 +1432,8 @@ fn render_conversation_sidebar(
             if is_renaming {
                 list = list.child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .gap_1()
                         .items_center()
                         .rounded_lg()
@@ -1432,6 +1494,8 @@ fn render_conversation_sidebar(
                 }))
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .gap_1p5()
                         .items_center()
                         .child(
@@ -1469,6 +1533,8 @@ fn render_conversation_sidebar(
                 )
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .justify_between()
                         .items_center()
                         .child(
@@ -1479,6 +1545,7 @@ fn render_conversation_sidebar(
                         )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .gap_0p5()
                                 .items_center()
                                 .child(
@@ -1514,6 +1581,8 @@ fn render_conversation_sidebar(
             if is_confirming_del {
                 item = item.child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .gap_1p5()
                         .items_center()
                         .justify_between()
@@ -1528,6 +1597,7 @@ fn render_conversation_sidebar(
                         )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .gap_1()
                                 .child(
                                     Button::new(("gchat-del-confirm", idx))
@@ -1566,11 +1636,14 @@ fn render_conversation_sidebar(
         .flex_shrink_0()
         .h_full()
         .min_h_0()
+        .overflow_hidden()
         .bg(palette.surface)
         .border_r_1()
         .border_color(palette.border)
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
                 .flex_shrink_0()
                 .justify_between()
                 .items_center()
@@ -1581,6 +1654,8 @@ fn render_conversation_sidebar(
                 .border_color(palette.border)
                 .child(
                     h_flex()
+                        .flex_1()
+                        .min_w_0()
                         .gap_1p5()
                         .items_center()
                         .child(
@@ -1615,6 +1690,8 @@ fn render_conversation_sidebar(
 fn render_empty_state(theme: &TpTheme, cx: &mut Context<DesktopShell>) -> AnyElement {
     let palette = theme.palette;
     v_flex()
+        .w_full()
+        .min_w_0()
         .gap_4()
         .items_center()
         .py_10()
@@ -1632,7 +1709,10 @@ fn render_empty_state(theme: &TpTheme, cx: &mut Context<DesktopShell>) -> AnyEle
         )
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .max_w(px(520.))
+                .text_center()
                 .text_sm()
                 .text_color(palette.text_muted)
                 .child(
@@ -1642,12 +1722,15 @@ fn render_empty_state(theme: &TpTheme, cx: &mut Context<DesktopShell>) -> AnyEle
         .child(
             v_flex()
                 .w_full()
+                .min_w_0()
                 .max_w(px(560.))
                 .gap_2()
                 .children(GLOBAL_CHAT_EXAMPLES.into_iter().enumerate().map(|(i, ex)| {
                     let prompt = ex.to_string();
                     div()
                         .id(("global-chat-example", i))
+                        .w_full()
+                        .min_w_0()
                         .cursor_pointer()
                         .rounded_lg()
                         .border_1()
@@ -1670,6 +1753,9 @@ fn render_empty_state(theme: &TpTheme, cx: &mut Context<DesktopShell>) -> AnyEle
 fn render_user_bubble(text: &str, theme: &TpTheme) -> AnyElement {
     let palette = theme.palette;
     div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
         .flex()
         .flex_row()
         .justify_end()
@@ -1803,6 +1889,8 @@ fn render_assistant_bubble(
             .p_3()
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .justify_between()
                     .items_center()
                     .flex_wrap()
@@ -1852,6 +1940,8 @@ fn render_assistant_bubble(
                     .gap_0p5()
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .gap_1p5()
                             .items_center()
                             .text_size(text_secondary_size())
@@ -1873,6 +1963,8 @@ fn render_assistant_bubble(
                     )
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .gap_2()
                             .flex_wrap()
                             .text_size(text_badge_size())
@@ -1963,6 +2055,9 @@ fn render_assistant_bubble(
     );
 
     div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
         .flex()
         .flex_row()
         .justify_start()
@@ -1994,11 +2089,15 @@ fn render_global_live_bubble(
         .p_4()
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
                 .justify_between()
                 .items_center()
                 .gap_2()
                 .child(
                     h_flex()
+                        .flex_1()
+                        .min_w_0()
                         .flex_wrap()
                         .gap_1p5()
                         .items_center()
@@ -2050,6 +2149,8 @@ fn render_global_live_bubble(
             };
             tools_col = tools_col.child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .gap_1p5()
                     .items_center()
                     .text_size(text_secondary_size())
@@ -2100,6 +2201,9 @@ fn render_global_live_bubble(
     }
 
     div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
         .flex()
         .flex_row()
         .justify_start()
