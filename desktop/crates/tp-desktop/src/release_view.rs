@@ -7,16 +7,18 @@ use crate::ui::{
 };
 use chrono::{DateTime, Local};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarAxis};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, rems,
+    AnyElement, App, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
+    RenderOnce, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, rems,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use tp_core::{
     DashboardState, DeployRequest, DeployRule, DiffItem, PullRequest, Release, ServerProfile,
     StagingDiff, StagingDiffVerdict, Ticket, VersionBump, build_release_candidates, bump_tone,
@@ -25,6 +27,86 @@ use tp_core::{
     parse_release_prs, pending_diff_items, preview_next_version,
     release_at_from_state, release_bump, release_status_meta, stage_meta,
 };
+
+const DIFF_COL_REPO_REMS: f32 = 8.0;
+const DIFF_COL_STATUS_REMS: f32 = 10.5;
+const DIFF_COL_SUMMARY_MIN_REMS: f32 = 16.0;
+const DIFF_COL_DETAIL_REMS: f32 = 11.5;
+const DIFF_COL_DEPLOY_REMS: f32 = 11.0;
+const DIFF_ROW_GAP_REMS: f32 = 0.75; // gap_3()
+const DIFF_ROW_PX_REMS: f32 = 0.875; // px_3p5()
+const DIFF_TABLE_MIN_WIDTH_REMS: f32 = DIFF_COL_REPO_REMS
+    + DIFF_COL_STATUS_REMS
+    + DIFF_COL_SUMMARY_MIN_REMS
+    + DIFF_COL_DETAIL_REMS
+    + DIFF_COL_DEPLOY_REMS
+    + DIFF_ROW_GAP_REMS * 4.0
+    + DIFF_ROW_PX_REMS * 2.0;
+
+/// Horizontal-only scrolling wrapper for wide tables inside a vertical scroll
+/// view that does NOT intercept plain vertical mouse-wheel events.
+///
+/// `gpui-component`'s `overflow_x_scrollbar()` installs `ScrollableMask::vertical_wheel`
+/// in the capture phase, which hijacks vertical wheel events into horizontal scrolling
+/// and stops propagation before an ancestor vertical scroller can receive them.
+#[derive(IntoElement)]
+struct HorizontalScrollBox {
+    id: ElementId,
+    child: AnyElement,
+}
+
+impl HorizontalScrollBox {
+    fn new(id: impl Into<ElementId>, child: impl IntoElement) -> Self {
+        Self {
+            id: id.into(),
+            child: child.into_any_element(),
+        }
+    }
+}
+
+impl RenderOnce for HorizontalScrollBox {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let scroll_handle = window
+            .use_keyed_state((self.id.clone(), "scroll-handle"), cx, |_, _| {
+                ScrollHandle::default()
+            })
+            .read(cx)
+            .clone();
+
+        let area_id = (self.id.clone(), "area");
+        let scrollbar_id = (self.id.clone(), "scrollbar");
+
+        let scroll_area = Scrollbar::bind_scroll_parent(
+            div()
+                .id(area_id)
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&scroll_handle)
+                .child(self.child),
+            Rc::new(scroll_handle.clone()),
+            ScrollbarAxis::Horizontal,
+        );
+
+        div()
+            .id(self.id)
+            .relative()
+            .w_full()
+            .min_w_0()
+            .overflow_x_hidden()
+            .child(scroll_area)
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::horizontal(&scroll_handle)
+                        .id(scrollbar_id)
+                        .viewport_from_layout(),
+                ),
+            )
+    }
+}
 
 const MODE_HELP: &[(&str, &str)] = &[
     (
@@ -749,11 +831,11 @@ fn render_staging_diffs_section(
         .text_size(rems(0.74))
         .font_semibold()
         .text_color(palette.text_muted)
-        .child(div().w(rems(8.0)).flex_shrink_0().child("레포"))
-        .child(div().w(rems(10.5)).flex_shrink_0().child("상태"))
-        .child(div().flex_1().min_w(rems(16.0)).child("변경 요약"))
-        .child(div().w(rems(11.5)).flex_shrink_0().child("상세"))
-        .child(div().w(rems(11.0)).flex_shrink_0().child("배포"));
+        .child(div().w(rems(DIFF_COL_REPO_REMS)).flex_shrink_0().child("레포"))
+        .child(div().w(rems(DIFF_COL_STATUS_REMS)).flex_shrink_0().child("상태"))
+        .child(div().flex_1().min_w(rems(DIFF_COL_SUMMARY_MIN_REMS)).child("변경 요약"))
+        .child(div().w(rems(DIFF_COL_DETAIL_REMS)).flex_shrink_0().child("상세"))
+        .child(div().w(rems(DIFF_COL_DEPLOY_REMS)).flex_shrink_0().child("배포"));
 
     let mut table_body = v_flex().w_full().min_w_0();
     for (idx, d) in diffs.iter().enumerate() {
@@ -779,8 +861,10 @@ fn render_staging_diffs_section(
         );
 
         let mut badges = h_flex()
-            .w(rems(10.5))
+            .w(rems(DIFF_COL_STATUS_REMS))
             .flex_shrink_0()
+            .min_w_0()
+            .overflow_hidden()
             .flex_wrap()
             .items_center()
             .gap_1p5();
@@ -869,7 +953,12 @@ fn render_staging_diffs_section(
                 .into_any_element()
         };
 
-        let mut summary_col = v_flex().flex_1().min_w(rems(16.0)).gap_1().child(summary_el);
+        let mut summary_col = v_flex()
+            .flex_1()
+            .min_w(rems(DIFF_COL_SUMMARY_MIN_REMS))
+            .overflow_hidden()
+            .gap_1()
+            .child(summary_el);
 
         if let Some(hotfixes) = d.hotfixes
             && hotfixes > 0
@@ -915,8 +1004,10 @@ fn render_staging_diffs_section(
             .unwrap_or_default();
 
         let mut detail_col = h_flex()
-            .w(rems(11.5))
+            .w(rems(DIFF_COL_DETAIL_REMS))
             .flex_shrink_0()
+            .min_w_0()
+            .overflow_hidden()
             .flex_wrap()
             .items_center()
             .gap_1p5();
@@ -1053,9 +1144,10 @@ fn render_staging_diffs_section(
                 "자동 배포 없음".to_string()
             };
             v_flex()
-                .w(rems(11.0))
+                .w(rems(DIFF_COL_DEPLOY_REMS))
                 .flex_shrink_0()
                 .min_w_0()
+                .overflow_hidden()
                 .gap_1p5()
                 .child(
                     div()
@@ -1068,14 +1160,17 @@ fn render_staging_diffs_section(
                 .into_any_element()
         } else {
             div()
-                .w(rems(11.0))
+                .w(rems(DIFF_COL_DEPLOY_REMS))
                 .flex_shrink_0()
+                .min_w_0()
+                .overflow_hidden()
                 .text_size(text_badge_size())
                 .text_color(palette.text_muted)
                 .child("-")
                 .into_any_element()
         };
 
+        let repo_tooltip = d.repo.clone();
         let main_row = h_flex()
             .w_full()
             .min_w_0()
@@ -1085,12 +1180,16 @@ fn render_staging_diffs_section(
             .py_2p5()
             .child(
                 div()
-                    .w(rems(8.0))
+                    .id(("diff-repo-name", idx))
+                    .w(rems(DIFF_COL_REPO_REMS))
                     .flex_shrink_0()
                     .min_w_0()
+                    .overflow_hidden()
+                    .truncate()
                     .text_sm()
                     .font_bold()
                     .text_color(palette.text_main)
+                    .tooltip(move |window, cx| Tooltip::new(repo_tooltip.clone()).build(window, cx))
                     .child(d.repo.clone()),
             )
             .child(badges)
@@ -1191,7 +1290,8 @@ fn render_staging_diffs_section(
 
     let table_inner = v_flex()
         .w_full()
-        .min_w(rems(58.0))
+        .flex_shrink_0()
+        .min_w(rems(DIFF_TABLE_MIN_WIDTH_REMS))
         .child(table_header)
         .child(table_body);
 
@@ -1203,14 +1303,10 @@ fn render_staging_diffs_section(
         .border_color(palette.border)
         .bg(palette.surface)
         .overflow_hidden()
-        .child(
-            div()
-                .id("release-diffs-table-scroll")
-                .w_full()
-                .min_w_0()
-                .overflow_x_scrollbar()
-                .child(table_inner),
-        );
+        .child(HorizontalScrollBox::new(
+            "release-diffs-table-scroll",
+            table_inner,
+        ));
 
     v_flex()
         .w_full()
@@ -2670,6 +2766,18 @@ fn render_loading_or_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_table_min_width_covers_all_columns_gaps_and_padding() {
+        let columns = DIFF_COL_REPO_REMS
+            + DIFF_COL_STATUS_REMS
+            + DIFF_COL_SUMMARY_MIN_REMS
+            + DIFF_COL_DETAIL_REMS
+            + DIFF_COL_DEPLOY_REMS;
+        let expected = columns + DIFF_ROW_GAP_REMS * 4.0 + DIFF_ROW_PX_REMS * 2.0;
+        assert!((DIFF_TABLE_MIN_WIDTH_REMS - expected).abs() < f32::EPSILON);
+        assert!((DIFF_TABLE_MIN_WIDTH_REMS - 61.75).abs() < f32::EPSILON);
+    }
 
     #[test]
     fn diff_notes_and_items_start_collapsed_and_toggle_independently() {
