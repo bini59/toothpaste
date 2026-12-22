@@ -1,19 +1,21 @@
 """Cross-provider agent fallback on rate-limit / quota exhaustion (TOOTHPASTE-491)."""
 from __future__ import annotations
 
+import json
 import os
+import random
 import re
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
 
-from . import accounts
-from .config_runtime import agent_fallback_config
+from . import accounts, agent_env
+from .config_runtime import agent_fallback_config, settings
 from .config_schema import AGENTS
 from .effects import active_clock
 from .storage.records import event, meta_get, meta_set  # pyright: ignore[reportUnknownVariableType]
@@ -53,6 +55,34 @@ class FallbackDecision:
     reason: str | None
     exhausted: bool
     earliest_reset: str | None
+
+
+@dataclass(frozen=True)
+class AgentSelection:
+    agent: dict[str, Any] | None
+    tool: str | None
+    from_pool: bool
+    switched: bool
+    switched_from: str | None
+    reason: str | None
+    exhausted: bool
+    earliest_reset: str | None
+
+
+def parse_pinned_agent(raw: object) -> dict[str, Any] | None:
+    """Parse a persisted runs.agent_json string into canonical {tool, model, effort, ultracode}, or None."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed: Any = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    norm = agent_env.normalize_pool_item(cast(Mapping[str, Any], parsed))
+    if norm["tool"] not in AGENTS:
+        return None
+    return norm
 
 
 def _now_utc(now_dt: datetime | None = None) -> datetime:
@@ -340,6 +370,212 @@ def select_provider(
             _add_reset(cooldowns[prov]["until"])
     earliest = _fmt_iso(min(reset_candidates)) if reset_candidates else None
     return FallbackDecision(provider=None, switched=False, reason=switch_reason, exhausted=True, earliest_reset=earliest)
+
+
+def select_agent(
+    con: sqlite3.Connection,
+    *,
+    conf: Mapping[str, Any] | None = None,
+    role: str = "work",
+    pinned: Mapping[str, Any] | None = None,
+    primary_tool: str | None = None,
+    exclude: set[str] | None = None,
+    force_switch: bool = False,
+    reason: str | None = None,
+    availability_fn: Callable[[], set[str]] | None = None,
+    rng: random.Random | None = None,
+    now_dt: datetime | None = None,
+) -> AgentSelection:
+    """Select an execution agent respecting override > pinned/pool > role > global and agent_fallback.
+
+    When role is in pool mode with no explicit override (e.g. repo.<name>.agent):
+    - If pinned is supplied and healthy, keep it without re-drawing.
+    - Otherwise uniformly pick a healthy candidate (not in cooldown / utilization limit / exclude).
+    - Only when every pool candidate provider is unavailable do we fall back to select_provider().
+    """
+    has_override = bool(conf and any(conf.values()))
+    resolved_primary = (
+        primary_tool
+        if isinstance(primary_tool, str) and primary_tool in AGENTS
+        else str(agent_env.resolve_with_sources(conf, role, settings())[0]["tool"])
+    )
+    pinned_norm: dict[str, Any] | None = None
+    if not has_override and pinned is not None:
+        cand_pin = agent_env.normalize_pool_item(pinned)
+        if cand_pin["tool"] in AGENTS:
+            pinned_norm = cand_pin
+    candidates = [] if has_override else agent_env.pool_candidates(conf, role)
+
+    if not pinned_norm and not candidates:
+        fb = select_provider(
+            con,
+            resolved_primary,
+            exclude=exclude,
+            force_switch=force_switch,
+            reason=reason,
+            availability_fn=availability_fn,
+            now_dt=now_dt,
+        )
+        if fb.exhausted:
+            return AgentSelection(
+                agent=None, tool=None, from_pool=False, switched=False,
+                switched_from=resolved_primary, reason=fb.reason,
+                exhausted=True, earliest_reset=fb.earliest_reset,
+            )
+        if fb.switched and fb.provider:
+            return AgentSelection(
+                agent={"tool": fb.provider}, tool=fb.provider, from_pool=False,
+                switched=True, switched_from=resolved_primary, reason=fb.reason,
+                exhausted=False, earliest_reset=None,
+            )
+        return AgentSelection(
+            agent=dict(conf) if conf else None, tool=resolved_primary,
+            from_pool=False, switched=False, switched_from=None,
+            reason=None, exhausted=False, earliest_reset=None,
+        )
+
+    picker = random if rng is None else rng
+    cfg = agent_fallback_config()
+    if not cfg["enabled"]:
+        if pinned_norm is not None:
+            return AgentSelection(
+                agent=pinned_norm, tool=str(pinned_norm["tool"]), from_pool=True,
+                switched=False, switched_from=None, reason=None,
+                exhausted=False, earliest_reset=None,
+            )
+        picked = dict(picker.choice(candidates))
+        return AgentSelection(
+            agent=picked, tool=str(picked["tool"]), from_pool=True,
+            switched=False, switched_from=None, reason=None,
+            exhausted=False, earliest_reset=None,
+        )
+
+    current = _now_utc(now_dt)
+    cooldowns = get_cooldowns(con, now_dt=current, prune=True)
+    threshold = int(cfg["utilization_threshold"])
+    excluded = set(exclude or ())
+    reset_candidates: list[datetime] = []
+    avail_cache: set[str] | None = None
+    unavail_cache: dict[tuple[str, bool, bool], str | None] = {}
+
+    def _add_reset(iso_val: str | None) -> None:
+        dt = _parse_iso(iso_val)
+        if dt is not None and dt > current:
+            reset_candidates.append(dt)
+
+    def _available() -> set[str]:
+        nonlocal avail_cache
+        if avail_cache is None:
+            avail_fn = available_providers if availability_fn is None else availability_fn
+            avail_cache = avail_fn()
+        return avail_cache
+
+    def _unavailable(tool: str, *, block_primary: bool = False, check_avail: bool = False) -> str | None:
+        cache_key = (tool, block_primary, check_avail)
+        if cache_key in unavail_cache:
+            return unavail_cache[cache_key]
+        res: str | None = None
+        if tool in excluded or (force_switch and block_primary):
+            if tool in cooldowns:
+                _add_reset(cooldowns[tool]["until"])
+            res = reason or "rate_limit"
+        elif check_avail and tool not in _available():
+            res = "unavailable"
+        elif tool in cooldowns:
+            _add_reset(cooldowns[tool]["until"])
+            res = f"cooldown:{cooldowns[tool]['reason']}"
+        else:
+            exceeded, u_reason, u_reset = usage_exceeded(con, tool, threshold, now_dt=current)
+            if exceeded:
+                _add_reset(u_reset)
+                res = u_reason or "utilization_threshold"
+        unavail_cache[cache_key] = res
+        return res
+
+    def _global_fallback(switch_from: str, skip_tools: set[str], switch_reason: str) -> AgentSelection:
+        fb = select_provider(
+            con,
+            switch_from,
+            exclude=skip_tools,
+            force_switch=True,
+            reason=switch_reason,
+            availability_fn=availability_fn,
+            now_dt=current,
+        )
+        if fb.switched and fb.provider:
+            return AgentSelection(
+                agent={"tool": fb.provider}, tool=fb.provider, from_pool=False,
+                switched=True, switched_from=switch_from, reason=fb.reason or switch_reason,
+                exhausted=False, earliest_reset=None,
+            )
+        _add_reset(fb.earliest_reset)
+        earliest = _fmt_iso(min(reset_candidates)) if reset_candidates else None
+        return AgentSelection(
+            agent=None, tool=None, from_pool=False, switched=False,
+            switched_from=switch_from, reason=fb.reason or switch_reason,
+            exhausted=True, earliest_reset=earliest,
+        )
+
+    pool_tools = {str(c["tool"]) for c in candidates if c.get("tool") in AGENTS}
+
+    if pinned_norm is not None:
+        pinned_tool = str(pinned_norm["tool"])
+        switch_base = resolved_primary if force_switch else pinned_tool
+        p_unavail = _unavailable(pinned_tool, block_primary=(pinned_tool == switch_base))
+        if p_unavail is None:
+            switched_back = force_switch and pinned_tool != switch_base
+            return AgentSelection(
+                agent=pinned_norm, tool=pinned_tool, from_pool=True,
+                switched=switched_back, switched_from=switch_base if switched_back else None,
+                reason=reason if switched_back else None,
+                exhausted=False, earliest_reset=None,
+            )
+        healthy_pool = [
+            c for c in candidates
+            if str(c["tool"]) != pinned_tool
+            and _unavailable(str(c["tool"]), block_primary=(str(c["tool"]) == switch_base), check_avail=True) is None
+        ]
+        if healthy_pool:
+            picked = dict(picker.choice(healthy_pool))
+            return AgentSelection(
+                agent=picked, tool=str(picked["tool"]), from_pool=True,
+                switched=True, switched_from=switch_base, reason=p_unavail,
+                exhausted=False, earliest_reset=None,
+            )
+        return _global_fallback(switch_base, excluded | pool_tools | {pinned_tool}, p_unavail)
+
+    # Fresh pool draw (or reactive retry without a pinned run combo)
+    switch_base = resolved_primary
+    healthy: list[dict[str, Any]] = []
+    first_reason: str | None = None
+    for cand in candidates:
+        cand_tool = str(cand["tool"])
+        unavail = _unavailable(cand_tool, block_primary=(cand_tool == switch_base), check_avail=force_switch)
+        if unavail is None:
+            healthy.append(cand)
+        elif first_reason is None:
+            first_reason = unavail
+
+    if healthy:
+        picked = dict(picker.choice(healthy))
+        if force_switch:
+            return AgentSelection(
+                agent=picked, tool=str(picked["tool"]), from_pool=True,
+                switched=True, switched_from=switch_base, reason=reason or first_reason or "rate_limit",
+                exhausted=False, earliest_reset=None,
+            )
+        return AgentSelection(
+            agent=picked, tool=str(picked["tool"]), from_pool=True,
+            switched=False, switched_from=None, reason=None,
+            exhausted=False, earliest_reset=None,
+        )
+
+    fallback_from = (
+        switch_base
+        if force_switch or switch_base in pool_tools
+        else next((str(c["tool"]) for c in candidates if c.get("tool") in AGENTS), switch_base)
+    )
+    return _global_fallback(fallback_from, excluded | pool_tools, first_reason or reason or "rate_limit")
 
 
 def parse_reset_time(text: str, *, now_dt: datetime | None = None) -> datetime | None:
