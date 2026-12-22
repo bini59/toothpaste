@@ -12,6 +12,8 @@ import { Badge, Button, cn } from "../../ui";
 import type { Project } from "../../types";
 import { AnnotatedImageViewer } from "./AnnotatedImageViewer";
 import { createChatScrollTracker, shouldLoadOlder } from "./chatScroll";
+import { parseClarifyBlocks } from "./clarify";
+import { ClarifyCard } from "./ClarifyCard";
 import { isHtmlArtifactAttachment, type HtmlArtifactViewMode } from "./htmlArtifact";
 import { HtmlArtifactCard } from "./HtmlArtifactCard";
 import { HtmlArtifactViewer } from "./HtmlArtifactViewer";
@@ -154,7 +156,7 @@ export function AgentBubble({ text, attachments = [], onOpenImage, onOpenArtifac
   return (
     <div className={cn("max-w-[85%] rounded-lg border bg-surface px-3 py-2 text-text-main", failed ? "border-danger-200" : "border-border", hasArtifact && "w-full")}>
       <Attachments items={attachments} onOpenImage={onOpenImage} onOpenArtifact={onOpenArtifact} />
-      <MessageBody text={text} />
+      {text && <MessageBody text={text} />}
       {children}
     </div>
   );
@@ -233,6 +235,10 @@ export function StreamingMessage({
 
   const degraded = connection === "reconnecting" || connection === "fallback";
   const hasArtifact = m.attachments.some(isHtmlArtifactAttachment);
+  const parsedStream = streamText ? parseClarifyBlocks(streamText) : null;
+  const hasVisibleStream = Boolean(
+    parsedStream && (parsedStream.displayMarkdown || parsedStream.clarifyBlocks.length > 0),
+  );
 
   return (
     <div className={cn("max-w-[85%] rounded-lg border border-border bg-surface px-3 py-2 text-text-muted", hasArtifact && "w-full")}>
@@ -293,9 +299,17 @@ export function StreamingMessage({
           </ul>
         </details>
       )}
-      {streamText && (
+      {hasVisibleStream && parsedStream && (
         <div className="mt-2 border-t border-border pt-2 text-text-main">
-          <MessageBody text={streamText} />
+          {parsedStream.displayMarkdown && <MessageBody text={parsedStream.displayMarkdown} />}
+          {parsedStream.clarifyBlocks.map((block, idx) => (
+            <ClarifyCard
+              key={`${m.id}-stream-clarify-${idx}`}
+              block={block}
+              active={false}
+              inactiveReason="running"
+            />
+          ))}
           <p className="mt-1 flex items-center gap-1.5 text-[11px] text-text-muted">
             <span aria-hidden="true" className="inline-block h-2 w-2 animate-pulse rounded-full bg-primary-500" />
             {agent ?? "agent"} · 실시간 응답 수신 중
@@ -331,6 +345,9 @@ function Message({
   onOpenImage,
   onOpenArtifact,
   highlighted = false,
+  isLastMessage = false,
+  turnRunning = false,
+  onSendClarify,
 }: {
   message: ChatMessage;
   busy: ChatBusy | null;
@@ -339,29 +356,54 @@ function Message({
   onOpenImage: OpenImage;
   onOpenArtifact: OpenArtifact;
   highlighted?: boolean;
+  isLastMessage?: boolean;
+  turnRunning?: boolean;
+  onSendClarify?: (text: string) => Promise<boolean | undefined> | boolean | undefined;
 }) {
-  const content = m.role === "user" ? (
-    <UserBubble text={m.text ?? ""} attachments={m.attachments} onOpenImage={onOpenImage} onOpenArtifact={onOpenArtifact} />
-  ) : m.role === "compaction" || m.role === "reset" ? (
-    <div role="status" className="flex items-center gap-3 py-2 text-xs text-text-muted">
-      <span aria-hidden="true" className="flex-1 border-t border-border" />
-      <span className="shrink-0">{boundaryLabel(m)}</span>
-      <span aria-hidden="true" className="flex-1 border-t border-border" />
-    </div>
-  ) : m.text === null ? (
-    <StreamingMessage
-      message={m}
-      busy={busy}
-      liveTurn={liveTurn}
-      onReconnectStream={onReconnectStream}
-      onOpenImage={onOpenImage}
-      onOpenArtifact={onOpenArtifact}
-    />
-  ) : (
-    <AgentBubble text={m.text} attachments={m.attachments} onOpenImage={onOpenImage} onOpenArtifact={onOpenArtifact} failed={m.failed}>
-      <p className="mt-1 text-[11px] text-text-muted">{m.agent ?? "agent"} · {ago(m.finished_at ?? m.ts)}{m.failed && <span className="text-danger-700"> · 중단됨</span>}</p>
-    </AgentBubble>
-  );
+  let content: ReactNode;
+  if (m.role === "user") {
+    content = (
+      <UserBubble text={m.text ?? ""} attachments={m.attachments} onOpenImage={onOpenImage} onOpenArtifact={onOpenArtifact} />
+    );
+  } else if (m.role === "compaction" || m.role === "reset") {
+    content = (
+      <div role="status" className="flex items-center gap-3 py-2 text-xs text-text-muted">
+        <span aria-hidden="true" className="flex-1 border-t border-border" />
+        <span className="shrink-0">{boundaryLabel(m)}</span>
+        <span aria-hidden="true" className="flex-1 border-t border-border" />
+      </div>
+    );
+  } else if (m.text === null) {
+    content = (
+      <StreamingMessage
+        message={m}
+        busy={busy}
+        liveTurn={liveTurn}
+        onReconnectStream={onReconnectStream}
+        onOpenImage={onOpenImage}
+        onOpenArtifact={onOpenArtifact}
+      />
+    );
+  } else {
+    const { displayMarkdown, clarifyBlocks } = parseClarifyBlocks(m.text);
+    const body = displayMarkdown || (clarifyBlocks.length === 0 ? m.text : "");
+    const canClarify = Boolean(isLastMessage && !turnRunning && !m.failed && onSendClarify);
+    const inactiveReason = !isLastMessage ? "completed" : turnRunning ? "running" : "unavailable";
+    content = (
+      <AgentBubble text={body} attachments={m.attachments} onOpenImage={onOpenImage} onOpenArtifact={onOpenArtifact} failed={m.failed}>
+        {clarifyBlocks.map((block, idx) => (
+          <ClarifyCard
+            key={`${m.id}-clarify-${idx}`}
+            block={block}
+            active={canClarify}
+            inactiveReason={inactiveReason}
+            onSubmit={onSendClarify}
+          />
+        ))}
+        <p className="mt-1 text-[11px] text-text-muted">{m.agent ?? "agent"} · {ago(m.finished_at ?? m.ts)}{m.failed && <span className="text-danger-700"> · 중단됨</span>}</p>
+      </AgentBubble>
+    );
+  }
   return (
     <div
       data-message-id={m.id}
@@ -396,6 +438,8 @@ export function Messages({
   attachDisabled = false,
   attachDisabledReason,
   highlightMessageId = null,
+  onSendClarify,
+  clarifyDisabled = false,
 }: {
   project: Project;
   thread: ChatThread;
@@ -411,6 +455,8 @@ export function Messages({
   attachDisabled?: boolean;
   attachDisabledReason?: string;
   highlightMessageId?: number | null;
+  onSendClarify?: (text: string) => Promise<boolean | undefined> | boolean | undefined;
+  clarifyDisabled?: boolean;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -659,7 +705,7 @@ export function Messages({
           </div>
         )}
         {count === 0 && sending === null && <Empty project={project} />}
-        {thread.messages.map((message) => (
+        {thread.messages.map((message, idx) => (
           <Message
             key={message.id}
             message={message}
@@ -669,6 +715,9 @@ export function Messages({
             onOpenImage={openImage}
             onOpenArtifact={openArtifact}
             highlighted={highlightMessageId === message.id}
+            isLastMessage={idx === thread.messages.length - 1 && sending === null}
+            turnRunning={Boolean(thread.busy || sending !== null)}
+            onSendClarify={clarifyDisabled ? undefined : onSendClarify}
           />
         ))}
         {sending !== null && !thread.busy && <PendingMessage draft={sending} />}

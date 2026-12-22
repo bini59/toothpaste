@@ -588,7 +588,7 @@ export function GlobalChat({
                 </div>
               </div>
             ) : (
-              chat.thread?.messages.map((m) => (
+              chat.thread?.messages.map((m, idx, arr) => (
                 <GlobalChatMessage
                   key={m.id}
                   message={m}
@@ -597,6 +597,13 @@ export function GlobalChat({
                   activeDraftKey={chat.activeDraftKey}
                   onReconnectStream={chat.reconnectStream}
                   onOpenDraft={chat.openDraftPanel}
+                  isLastMessage={idx === arr.length - 1 && chat.sending === null}
+                  turnRunning={Boolean(chat.busy || chat.sending !== null)}
+                  onSendClarify={
+                    chat.busy || chat.creating || chat.sending !== null
+                      ? undefined
+                      : (text) => chat.send(text)
+                  }
                 />
               ))
             )}

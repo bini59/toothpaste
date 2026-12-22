@@ -191,6 +191,8 @@ export function ChatThread({
         attachDisabled={composerLocked}
         attachDisabledReason={attachDisabledReason}
         highlightMessageId={highlightMessageId}
+        onSendClarify={(text) => send(text, [])}
+        clarifyDisabled={composerLocked}
       />
 
       {(error || loadError) && (
