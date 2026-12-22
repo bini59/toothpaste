@@ -197,6 +197,80 @@ function assignRanks<T extends { score: number | null }>(rows: T[]): Array<T & {
   });
 }
 
+export function partitionLiveModelsBySample<T extends { low_sample: boolean }>(
+  models: readonly T[],
+): { sufficient: T[]; lowSample: T[] } {
+  const sufficient: T[] = [];
+  const lowSample: T[] = [];
+  for (const m of models) {
+    if (m.low_sample) lowSample.push(m);
+    else sufficient.push(m);
+  }
+  return { sufficient, lowSample };
+}
+
+/**
+ * Default live model selection: include only sufficient-sample models (`!m.low_sample`),
+ * falling back to all low-sample models when no sufficient-sample model exists.
+ */
+export function resolveLiveDefaultSelection(
+  models: readonly Pick<LiveModelRow, "key" | "low_sample">[],
+): Set<string> {
+  const { sufficient, lowSample } = partitionLiveModelsBySample(models);
+  const defaults = sufficient.length > 0 ? sufficient : lowSample;
+  return new Set(defaults.map((m) => m.key));
+}
+
+export function resolveLiveEffectiveSelection(
+  models: readonly Pick<LiveModelRow, "key" | "low_sample">[],
+  override: ReadonlySet<string> | null,
+): Set<string> {
+  if (override === null) {
+    return resolveLiveDefaultSelection(models);
+  }
+  const valid = new Set<string>();
+  for (const m of models) {
+    if (override.has(m.key)) valid.add(m.key);
+  }
+  return valid;
+}
+
+/**
+ * Resolve whether the low-sample collapsible section is expanded.
+ * `null` (auto) expands it only when all available models are low-sample.
+ */
+export function resolveLowSampleExpanded(
+  models: readonly Pick<LiveModelRow, "low_sample">[],
+  expandedOverride: boolean | null,
+): boolean {
+  if (expandedOverride !== null) return expandedOverride;
+  const { sufficient, lowSample } = partitionLiveModelsBySample(models);
+  return sufficient.length === 0 && lowSample.length > 0;
+}
+
+/**
+ * Compute the target selection set for the "전체 선택" / "충분한 표본 선택" button.
+ * When the low-sample section is collapsed and sufficient-sample models exist,
+ * only sufficient-sample models are selected; when expanded (or all models are low-sample),
+ * all models are selected.
+ */
+export function resolveLiveSelectAllTarget(
+  models: readonly Pick<LiveModelRow, "key" | "low_sample">[],
+  lowSampleExpanded: boolean,
+): { keys: Set<string>; sufficientOnly: boolean } {
+  const { sufficient } = partitionLiveModelsBySample(models);
+  if (!lowSampleExpanded && sufficient.length > 0) {
+    return {
+      keys: new Set(sufficient.map((m) => m.key)),
+      sufficientOnly: true,
+    };
+  }
+  return {
+    keys: new Set(models.map((m) => m.key)),
+    sufficientOnly: false,
+  };
+}
+
 /**
  * Filter live scorecard rows to selected keys and recompute 5-axis normalized radar,
  * weighted composite score, sorting, and ranks over the selected subset.
