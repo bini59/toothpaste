@@ -398,7 +398,7 @@ AI 리뷰, 수정 라운드 상한, tp 검사, 사유를 적고 승인하기.
   답장하면 에이전트가 다시 돌고 횟수가 새로 시작돼요.
 - **충돌**: PR이 base와 충돌하면 충돌 대기 → 충돌 에이전트가 base를 합쳐 push → 다시 리뷰. 승인 요청이 있었다면 지워집니다.
 - **재투입 핸드오프 스냅샷**: 수정 대기(`rework`), 충돌 대기(`conflict`), 막힘 답장 재개(`unblock`)로 새 세션을 띄울 때 LLM 호출 없이 현재 브랜치·최근 커밋·변경 통계·워킹트리 상태(`git status --short`)·직전 막힘 사유/로그 요약/실패한 `tp 검사` 목록을 시크릿 마스킹 후 브리프 상단에 자동 주입해요.
-- **tp 검사**: 레포 설정의 **검사** 탭(**검사 없음** / **로컬 명령** / **GitHub CI 읽기** 3단 슬라이더, `repo.<이름>.checks` 및 `repo.<이름>.ci`)으로 PR head마다 실행하거나 읽을 검사 방식을 고릅니다. 섹션 우측에 현재 저장·적용 중인 모드 배지(`적용 중: ...`)와 미저장 상태가 표시돼요. **로컬 명령**에서는 개별 슬라이더 스위치(`켜짐`/`꺼짐`)로 명령을 켜거나 끄고 꺼둔 이유를 남길 수 있으며, **검사 없음**이나 **GitHub CI 읽기**로 전환해도 기존 명령은 삭제하지 않고 꺼짐 상태로 보존해요. 로컬 체크아웃의 `.github/workflows/*.{yml,yaml}` 파일이 감지되면 파일명 배지로 보여 주며, `ci: false`일 때는 현재 tp가 해당 워크플로 결과를 읽지 않음을 함께 안내해요. 실패하면 수정 필요 리뷰로 에이전트에게 돌아가고 수정 라운드에 포함됩니다. 카드의 검사 배지를 누르면 로그가 보여요. 검사가 없는 레포는 "검사 없음".
+- **tp 검사**: 레포 설정의 **검사** 탭(**검사 없음** / **로컬 명령** / **GitHub CI 읽기** 3단 슬라이더, `repo.<이름>.checks` 및 `repo.<이름>.ci`)으로 PR head마다 실행하거나 읽을 검사 방식을 고릅니다. 섹션 우측에 현재 저장·적용 중인 모드 배지(`적용 중: ...`)와 미저장 상태가 표시돼요. **로컬 명령**에서는 개별 슬라이더 스위치(`켜짐`/`꺼짐`)로 명령을 켜거나 끄고 꺼둔 이유를 남길 수 있으며, **검사 없음**이나 **GitHub CI 읽기**로 전환해도 기존 명령은 삭제하지 않고 꺼짐 상태로 보존해요. 로컬 체크아웃의 `.github/workflows/*.{yml,yaml}` 파일이 감지되면 파일명 배지로 보여 주며, `ci: false`일 때는 현재 tp가 해당 워크플로 결과를 읽지 않음을 함께 안내해요. **GitHub CI 읽기**에서는 취소(`cancelled`/타임아웃)나 명백한 인프라·네트워크 오류(`runner lost communication`, `ETIMEDOUT`, `ECONNRESET`, `EAI_AGAIN`, `502/503/504`, `rate limit`, 패키지·캐시 다운로드 오류 등)로 실패한 실행을 `(PR, head SHA, run_id)`당 최대 1회 자동으로 `gh run rerun --failed` 재실행하고, 통과하면 `flaky`로 기록해요. 재실행 후에도 실패하거나 일반 코드·테스트 실패인 경우 모든 체크 완료 후 실패 로그 마지막 80줄과 함께 수정 필요 리뷰로 에이전트에게 돌아가고 수정 라운드에 포함됩니다. 카드의 검사 배지를 누르면 로그가 보여요. 검사가 없는 레포는 "검사 없음".
 - **승인**: 리뷰 완료 카드의 **<staging> 머지 승인**을 누르면 즉시 트리거로 호스트가 head, base, 충돌을 다시 보고 staging에 머지합니다(정기 tick이 안전망으로 함께 확인해요).
   취소는 같은 자리에서(`tp approve <키> --cancel`).
 - **사유를 적고 승인하기**: 검사가 통과하지 않았거나 AI 판정이 수정 필요/막힘이어도, 사람은 사유를 적고 승인할 수 있어요
@@ -406,7 +406,7 @@ AI 리뷰, 수정 라운드 상한, tp 검사, 사유를 적고 승인하기.
   그 head에만 적용되고 카드에 사유가 남습니다.
 
 **공개 toothpaste의 staging 검사**는 일반 티켓, 마일스톤, `main` 동기화 PR을 포함해 `staging`을 대상으로 하는 모든 PR에서 실행합니다.
-PR을 열거나 다시 열 때, 새 커밋을 올릴 때, 대상을 `staging`으로 바꿀 때 Ubuntu와 macOS에서 Python 3.12 단위 테스트와 Node 24 웹 빌드·검사(`staging-ubuntu`, `staging-macos`) 및 `scripts/oss-check.sh`(`oss-check`)를 실행하고, `docker/`·`ticket_pilot/mode.py` 등이 바뀌면 Docker·mode 검증(`staging-docker`, `staging-mode`)도 함께 실행해요.
+PR을 열거나 다시 열 때, 새 커밋을 올릴 때, 대상을 `staging`으로 바꿀 때 Ubuntu와 macOS에서 Python 3.12 단위 테스트와 Node 24 웹 빌드·검사(`staging-ubuntu`, `staging-macos`) 및 `scripts/oss-check.sh`(`oss-check`)를 실행하고, `oss-check`가 통과한 뒤 `docker/`·`ticket_pilot/mode.py`·`desktop/` 변경에 따라 무거운 검증(`staging-docker`, `staging-mode`, `staging-desktop-*`)을 실행해요.
 해당되는 모든 작업이 성공해야 `staging-ci-passed`가 통과합니다. 제목이나 본문만 편집하면 진행 중인 검사와 기존 결과를 유지합니다.
 
 1. 첫 `staging` 대상 PR의 **Checks**에서 **staging-ci** 실행이 성공하면 집계 검사 이름이 `staging-ci-passed`인지 확인하세요.

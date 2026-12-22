@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextvars
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -43,7 +44,7 @@ from .proc import run
 from .runtime import DATA, ROOT
 from .staging import restage
 from .storage.db import db
-from .storage.records import event, now
+from .storage.records import event, meta_get, meta_set, now
 
 OK = (CheckStatus.PASS, CheckStatus.FLAKY)
 FAILED = (CheckStatus.FAIL, CheckStatus.TIMEOUT)      # the change broke it: back to the agent
@@ -55,7 +56,47 @@ TAIL_LINES = 80
 CI_MISSING_MIN = 30  # a CI repo whose PR still reports no checks this long after its last update is an error
 CI_REREAD_BACKOFF_MIN = (1.0, 2.0, 5.0)  # adaptive backoff (minutes) for re-reading failed/cancelled CI heads
 CI_MAX_WORKERS = 6
+CI_RERUNS_META_KEY = "ci_flaky_reruns"
+CI_RERUN_MAX_ENTRIES = 500
+CI_RERUN_MAX_AGE_DAYS = 14
+CI_RERUN_GRACE_MIN = 1.0  # wait briefly for GitHub to flip a rerun job to queued/in_progress
 ERROR_RETRIES = 1    # a head whose checks tp could not run (error) is run again this many times
+_GH_RUN_URL_RE = re.compile(r"https?://[^/]+/([^/]+/[^/]+)/actions/runs/(\d+)(?:/jobs?/(\d+))?")
+_CI_FLAKY_LOG_RE = re.compile(
+    r"runner lost communication"
+    r"|the operation was cancell?ed"
+    r"|lost communication with the server"
+    r"|shutting down runner"
+    r"|action timed out"
+    r"|exceeded the maximum execution time"
+    r"|\b(?:ETIMEDOUT|ECONNRESET|EAI_AGAIN|ECONNREFUSED|ENOTFOUND|EPIPE)\b"
+    r"|connection reset by peer"
+    r"|temporary failure in name resolution"
+    r"|TLS handshake timeout"
+    r"|SSL_ERROR_SYSCALL"
+    r"|\b(?:HTTP/?\s*[\d.]*\s+|status(?:\s+code)?[:\s]+|response(?:\s+code)?[:\s]+|received\s+|error[:\s]+|returned\s+)(?:502|503|504)\b"
+    r"|\b(?:502\s+Bad Gateway|503\s+Service Unavailable|504\s+Gateway Time-?out)\b"
+    r"|(?:secondary |API )?rate limit"
+    r"|Too Many Requests"
+    r"|toomanyrequests"
+    r"|failed to (?:fetch|download|restore cache)"
+    r"|unable to (?:connect|access|resolve host|download)"
+    r"|could not resolve host"
+    r"|fetch-pack: unexpected disconnect"
+    r"|early EOF"
+    r"|RPC failed"
+    r"|ERR_PNPM_FETCH"
+    r"|npm error network"
+    r"|ReadTimeoutError"
+    r"|error pulling image",
+    re.IGNORECASE,
+)
+_CI_TRANSIENT_RERUN_ERR_RE = re.compile(
+    r"cannot be rerun|still running|not yet completed|in progress|try again"
+    r"|timed?\s*out|rate limit|connection reset|ECONNRESET|ETIMEDOUT|EAI_AGAIN"
+    r"|temporary failure|\b(?:502|503|504)\b",
+    re.IGNORECASE,
+)
 
 
 def conf() -> dict:
@@ -136,6 +177,15 @@ def gate_error(con, pr, override_sha: str | None = None) -> str | None:
     return "tp 검사 아직 안 끝났어요"
 
 
+def _tail_text(text: str | None, n: int = TAIL_LINES) -> str:
+    if not text:
+        return ""
+    if len(text) > 200_000:
+        text = text[-200_000:]
+    lines = text.splitlines()
+    return "\n".join(lines[-n:])
+
+
 def tail(path: str | None, n: int = TAIL_LINES) -> str:
     if not path or path.startswith("http") or not Path(path).is_file():
         return ""
@@ -144,6 +194,81 @@ def tail(path: str | None, n: int = TAIL_LINES) -> str:
         f.seek(max(0, f.tell() - 200_000))
         lines = f.read().decode("utf-8", "replace").splitlines()
     return "\n".join(lines[-n:])
+
+
+def _parse_gh_run_url(url: str | None) -> tuple[str, str, str | None] | None:
+    if not url:
+        return None
+    m = _GH_RUN_URL_RE.match(url)
+    if not m:
+        return None
+    return m.group(1), m.group(2), m.group(3)
+
+
+def _pr_key(p) -> str:
+    try:
+        return str(p["key"] or p["ticket_gid"] or "?")
+    except (KeyError, IndexError, TypeError):
+        return str(p["ticket_gid"] or "?")
+
+
+def _job_log_slice(full_log: str, job_name: str | None, *, fallback_full: bool = True) -> str:
+    if not full_log or not job_name:
+        return full_log
+    prefix = f"{job_name}\t"
+    matched = [line for line in full_log.splitlines() if line.startswith(prefix)]
+    if matched:
+        return "\n".join(matched)
+    return full_log if fallback_full else ""
+
+
+def _fetch_ci_failed_log(repo: str, run_id: str) -> str | None:
+    try:
+        res = run(["gh", "run", "view", str(run_id), "--repo", repo, "--log-failed"], timeout=60, check=False)
+    except Exception:  # noqa: BLE001
+        return None
+    if getattr(res, "returncode", 1) != 0:
+        return None
+    return res.stdout or ""
+
+
+def _rerun_ci_run(repo: str, run_id: str):
+    return run(["gh", "run", "rerun", str(run_id), "--repo", repo, "--failed"], timeout=60, check=False)
+
+
+def _is_ci_gate_job(name: str | None) -> bool:
+    return bool(name and name.endswith("-passed"))
+
+
+def detect_ci_flaky_reason(is_cancel: bool, log_text: str = "") -> str | None:
+    if is_cancel:
+        return "cancelled"
+    if log_text:
+        m = _CI_FLAKY_LOG_RE.search(log_text)
+        if m:
+            return m.group(0).strip()[:80]
+    return None
+
+
+def _ci_rerun_key(pr_url: str, head_sha: str, run_id: str) -> str:
+    return f"{pr_url}|{head_sha}|{run_id}"
+
+
+def _load_ci_reruns(con) -> dict[str, dict]:
+    raw = meta_get(con, CI_RERUNS_META_KEY, {})
+    return raw if isinstance(raw, dict) else {}
+
+
+def _save_ci_reruns(con, reruns: dict[str, dict]) -> None:
+    max_age_min = CI_RERUN_MAX_AGE_DAYS * 24 * 60
+    kept = {
+        k: v for k, v in reruns.items()
+        if isinstance(v, dict) and _age_min(v.get("at")) <= max_age_min
+    }
+    if len(kept) > CI_RERUN_MAX_ENTRIES:
+        ordered = sorted(kept.items(), key=lambda kv: kv[1].get("at") or "")
+        kept = dict(ordered[-CI_RERUN_MAX_ENTRIES:])
+    meta_set(con, CI_RERUNS_META_KEY, kept)
 
 
 def _age_min(ts: str | None) -> float:
@@ -162,10 +287,34 @@ def _failure_body(rows: list[dict]) -> tuple[str, str]:
              "`git archive` copy) and they failed. Fix the code (or the test, if the test is wrong) so they pass, and "
              "run the same commands yourself before pushing. If a check also fails on the base branch without your "
              "change, do not work around it: explain it on the PR and mark the workspace BLOCKED for the owner."]
-    for r in bad:
+    bad_run_keys = {
+        (parsed[0], parsed[1])
+        for r in bad
+        if _is_ci_gate_job(r.get("name")) and (parsed := _parse_gh_run_url(r.get("log_path")))
+    }
+    report_rows = list(bad)
+    seen_names = {r.get("name") for r in bad}
+    for r in rows:
+        if r["status"] == CheckStatus.ERROR and r.get("name") not in seen_names:
+            parsed = _parse_gh_run_url(r.get("log_path"))
+            if parsed and (parsed[0], parsed[1]) in bad_run_keys:
+                report_rows.append(r)
+                seen_names.add(r.get("name"))
+    ci_log_cache: dict[tuple[str, str], str] = {}
+    for r in report_rows:
         what = "timed out" if r["status"] == "timeout" else f"exit {r['exit_code']}"
-        parts.append(f"### {r['name']}: {r['status']} ({what})\n\n- command: `{r['cmd']}`\n- log: {r['log_path']}\n\n"
-                     f"Last {TAIL_LINES} lines:\n\n~~~\n{tail(r['log_path']) or '(no log)'}\n~~~")
+        log_path = r.get("log_path")
+        parsed = _parse_gh_run_url(log_path)
+        if parsed:
+            repo, run_id, _job_id = parsed
+            cache_key = (repo, run_id)
+            if cache_key not in ci_log_cache:
+                ci_log_cache[cache_key] = _fetch_ci_failed_log(repo, run_id) or ""
+            log_tail = _tail_text(_job_log_slice(ci_log_cache[cache_key], r.get("name")))
+        else:
+            log_tail = tail(log_path)
+        parts.append(f"### {r['name']}: {r['status']} ({what})\n\n- command: `{r['cmd']}`\n- log: {log_path}\n\n"
+                     f"Last {TAIL_LINES} lines:\n\n~~~\n{log_tail or '(no log)'}\n~~~")
     return summary, "\n\n".join(parts)
 
 
@@ -249,6 +398,129 @@ def _fetch_ci_checks(github: str, number: int):
                timeout=120, check=False)
 
 
+def _apply_ci_flaky_reruns(con, p, entries: list[dict], ts: str) -> None:
+    """Detect flaky GitHub Actions failures/cancellations, rerun each run_id at most once, keep rerun jobs
+    ci_pending while waiting, and mark jobs that pass after an automatic rerun as flaky."""
+    reruns = _load_ci_reruns(con)
+    reruns_dirty = False
+    by_run: dict[str, list[dict]] = {}
+    for e in entries:
+        if e["run_id"]:
+            by_run.setdefault(e["run_id"], []).append(e)
+
+    for run_id, run_entries in by_run.items():
+        rkey = _ci_rerun_key(p["url"], p["head_sha"], run_id)
+        rec = reruns.get(rkey)
+        has_pending = any(e["status"] == "ci_pending" for e in run_entries)
+
+        if rec and rec.get("state") == "rerun":
+            rerun_jobs = set(rec.get("jobs") or [])
+            wait_jobs = set(rec.get("wait_jobs") or rerun_jobs)
+            if has_pending and not rec.get("saw_pending"):
+                rec["saw_pending"] = True
+                reruns_dirty = True
+            in_grace = not rec.get("saw_pending") and _age_min(rec.get("at")) < CI_RERUN_GRACE_MIN
+            for e in run_entries:
+                if e["name"] in rerun_jobs and e["status"] == "pass":
+                    e["status"] = CheckStatus.FLAKY
+                elif in_grace and e["name"] in wait_jobs and e["status"] in ("fail", "error"):
+                    e["status"] = CheckStatus.CI_PENDING
+            # Avoid a spurious gate failure if non-gate jobs already passed while the gate lags briefly.
+            if (
+                _age_min(rec.get("at")) < CI_RERUN_GRACE_MIN
+                and all(e["status"] in OK for e in run_entries if not _is_ci_gate_job(e["name"]))
+            ):
+                for e in run_entries:
+                    if _is_ci_gate_job(e["name"]) and e["status"] in ("fail", "error"):
+                        e["status"] = CheckStatus.CI_PENDING
+            continue
+
+        if rec and rec.get("state") == "skip" and has_pending:
+            reruns.pop(rkey, None)
+            reruns_dirty = True
+            continue
+
+        if rec or has_pending:
+            continue
+
+        bad = [e for e in run_entries if e["status"] in ("fail", "error")]
+        if not bad:
+            continue
+        cancels = [e for e in bad if e["is_cancel"]]
+        non_gate_fails = [e for e in bad if not e["is_cancel"] and not _is_ci_gate_job(e["name"])]
+        repo = p["github"] or run_entries[0]["repo"]
+        if not repo:
+            continue
+
+        if cancels and not non_gate_fails:
+            reason = detect_ci_flaky_reason(True)
+        else:
+            log_text = _fetch_ci_failed_log(repo, run_id)
+            if log_text is None:
+                continue  # transient log-fetch failure: do not permanently mark skip
+            if cancels and non_gate_fails:
+                # In mixed cancel + real-failure runs, inspect only non_gate_fails logs so a cancelled
+                # sibling's "The operation was canceled" line cannot trigger a wasted rerun.
+                inspect_text = "\n".join(
+                    sliced for e in non_gate_fails
+                    if (sliced := _job_log_slice(log_text, e.get("name"), fallback_full=False))
+                )
+            else:
+                inspect_text = log_text
+            reason = detect_ci_flaky_reason(False, inspect_text)
+
+        if not reason:
+            reruns[rkey] = {"state": "skip", "at": ts, "reason": "non-flaky"}
+            reruns_dirty = True
+            continue
+
+        key_label = _pr_key(p)
+        try:
+            rerun_res = _rerun_ci_run(repo, run_id)
+        except Exception as exc:  # noqa: BLE001
+            err_msg = str(exc)[:240]
+            if not _CI_TRANSIENT_RERUN_ERR_RE.search(err_msg):
+                reruns[rkey] = {"state": "rerun_failed", "at": ts, "reason": reason, "error": err_msg}
+                reruns_dirty = True
+            event(con, "error", f"{key_label}: gh run rerun {run_id} --failed: {err_msg}", p["ticket_gid"])
+            continue
+
+        if getattr(rerun_res, "returncode", 1) != 0:
+            err_msg = ((getattr(rerun_res, "stderr", "") or getattr(rerun_res, "stdout", "") or "failed").strip())[:240]
+            if not _CI_TRANSIENT_RERUN_ERR_RE.search(err_msg):
+                reruns[rkey] = {"state": "rerun_failed", "at": ts, "reason": reason, "error": err_msg}
+                reruns_dirty = True
+            event(con, "error", f"{key_label}: gh run rerun {run_id} --failed: {err_msg}", p["ticket_gid"])
+            continue
+
+        wait_jobs = [e["name"] for e in bad if e["name"]]
+        flaky_jobs = [e["name"] for e in bad if e["name"] and not _is_ci_gate_job(e["name"])] or wait_jobs
+        reruns[rkey] = {
+            "state": "rerun",
+            "at": ts,
+            "jobs": flaky_jobs,
+            "wait_jobs": wait_jobs,
+            "reason": reason,
+            "saw_pending": False,
+        }
+        for e in bad:
+            e["status"] = CheckStatus.CI_PENDING
+        event(
+            con,
+            "check_rerun",
+            f"{key_label}: PR #{p['number']} ({(p['head_sha'] or '')[:7]}) CI run {run_id} flaky ({reason}) -> gh run rerun --failed ({', '.join(flaky_jobs)})",
+            p["ticket_gid"],
+            data={"run_id": run_id, "reason": reason, "jobs": flaky_jobs},
+        )
+        # Persist the 1-time rerun marker immediately so a later checks-table failure cannot trigger a second rerun.
+        _save_ci_reruns(con, reruns)
+        con.commit()
+        reruns_dirty = False
+
+    if reruns_dirty:
+        _save_ci_reruns(con, reruns)
+
+
 def sync_ci(con, p, *, force: bool = False, prefetched=None) -> None:
     """Copy the PR head's GitHub checks into `checks` (same shape as local checks). Re-read while any is pending,
     with adaptive backoff (1m -> 2m -> 5m) while any did not pass, or immediately when `force` is set."""
@@ -262,12 +534,28 @@ def sync_ci(con, p, *, force: bool = False, prefetched=None) -> None:
         items = json.loads(res.stdout or "[]")
     except json.JSONDecodeError:
         items = []
-    new = []
+    ts = now()
+    entries = []
     for i in items:
-        st = CI_STATUS.get(i.get("bucket"))
+        bucket = i.get("bucket")
+        st = CI_STATUS.get(bucket)
         if st:  # "skipping" checks did not run; they neither pass nor block
-            new.append((i.get("name"), f"GitHub CI: {i.get('workflow') or '-'} / {i.get('name')}", st, i.get("link")))
-    if not new:
+            link = i.get("link")
+            parsed = _parse_gh_run_url(link)
+            state_str = str(i.get("state") or "").upper()
+            entries.append({
+                "name": i.get("name"),
+                "cmd": f"GitHub CI: {i.get('workflow') or '-'} / {i.get('name')}",
+                "status": st,
+                "link": link,
+                "is_cancel": bucket == "cancel" or state_str in ("CANCELLED", "TIMED_OUT"),
+                "repo": parsed[0] if parsed else None,
+                "run_id": parsed[1] if parsed else None,
+            })
+    if entries:
+        _apply_ci_flaky_reruns(con, p, entries, ts)
+        new = [(e["name"], e["cmd"], e["status"], e["link"]) for e in entries]
+    else:
         if items:  # every check was skipped: nothing ran, so nothing is verified
             new = [("ci", "GitHub CI: every check skipped", "error", None)]
         elif "no checks reported" not in (res.stderr or ""):
@@ -282,7 +570,6 @@ def sync_ci(con, p, *, force: bool = False, prefetched=None) -> None:
         attempt = min(_attempt(rows) + 1, len(CI_REREAD_BACKOFF_MIN))
     else:
         attempt = 1
-    ts = now()
     con.execute("DELETE FROM checks WHERE pr_url=? AND head_sha=?", (p["url"], p["head_sha"]))
     for name, cmd, st, link in new:
         con.execute("""INSERT OR REPLACE INTO checks(pr_url,ticket_gid,head_sha,name,cmd,status,log_path,created_at,finished_at,attempt)

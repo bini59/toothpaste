@@ -90,7 +90,7 @@ jobs:
 
   staging-docker:
     name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-docker' || 'staging-docker-metadata-edit' }}
-    needs: changes
+    needs: [changes, oss-check]
     if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -152,7 +152,7 @@ jobs:
 
   staging-mode:
     name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-mode' || 'staging-mode-metadata-edit' }}
-    needs: changes
+    needs: [changes, oss-check]
     if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.mode == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -236,7 +236,7 @@ jobs:
 
   staging-desktop-ubuntu:
     name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-desktop-ubuntu' || 'staging-desktop-ubuntu-metadata-edit' }}
-    needs: changes
+    needs: [changes, oss-check]
     if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.desktop == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -282,7 +282,7 @@ jobs:
 
   staging-desktop-macos:
     name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-desktop-macos' || 'staging-desktop-macos-metadata-edit' }}
-    needs: changes
+    needs: [changes, oss-check]
     if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.desktop == 'true'
     runs-on: macos-latest
     timeout-minutes: 30
@@ -334,7 +334,7 @@ jobs:
 
   staging-desktop-windows:
     name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-desktop-windows' || 'staging-desktop-windows-metadata-edit' }}
-    needs: changes
+    needs: [changes, oss-check]
     if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.desktop == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
