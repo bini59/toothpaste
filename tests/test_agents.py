@@ -1096,5 +1096,181 @@ class AgentReaderTest(unittest.TestCase):
             self.assertFalse(Path(f"{log}.exit.tmp").exists())
 
 
+class ModelFallbackReaderTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.start = at("2026-12-20T10:00:00Z")
+        self.end = at("2026-12-20T10:30:00Z")
+
+    def test_codex_header_fields_respects_setup_marker_and_block_end(self):
+        log = self.root / "with-setup.log"
+        log.write_text(
+            f"--- worktree setup ({MARK})\n"
+            "OpenAI Codex v0.170.0\n--------\nmodel: fake-setup\nreasoning effort: low\n--------\n"
+            f"--- agent ({MARK})\n"
+            "warning line\n"
+            "OpenAI Codex v0.172.0\n--------\n"
+            "workdir: /w\n"
+            "model: gpt-6.2-sol\n"
+            "reasoning effort: none\n"
+            f"session id: {SID}\n"
+            "--------\n"
+            "model: fake-after\nreasoning effort: high\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            runner.codex_header_fields(log),
+            {"model": "gpt-6.2-sol", "effort": "none", "session": SID},
+        )
+        self.assertEqual(runner.codex_header_session(log), SID)
+
+        # Split stderr reads .err only and ignores .log body.
+        split = self.root / "split.log"
+        split.write_text("OpenAI Codex v0.172.0\n--------\nmodel: wrong-body\n--------\n", encoding="utf-8")
+        Path(f"{split}.err").write_text(
+            f"OpenAI Codex v0.172.0\n--------\nmodel: gpt-6.1\nreasoning effort: HIGH\nsession id: {OTHER}\n--------\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            runner.codex_header_fields(split),
+            {"model": "gpt-6.1", "effort": "HIGH", "session": OTHER},
+        )
+
+        # Untokenized setup marker returns empty dict (ambiguous setup end).
+        ambiguous = self.root / "old-setup.log"
+        ambiguous.write_text(
+            "--- worktree setup\n--- agent\nOpenAI Codex v0.172.0\n--------\nmodel: gpt-x\n--------\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(runner.codex_header_fields(ambiguous), {})
+
+    def test_codex_reader_on_model_prefers_window_turn_context_and_ignores_subagent(self):
+        codex_home = self.root / "codex"
+        folder = codex_home / "sessions/2026/12/20"
+        folder.mkdir(parents=True)
+        parent = folder / f"rollout-2026-12-20T09-00-00-{SID}.jsonl"
+        child = folder / f"rollout-2026-12-20T10-05-00-{OTHER}.jsonl"
+        parent_rows = [
+            {"type": "session_meta", "timestamp": "2026-12-20T09:00:00Z", "payload": {"id": SID, "model": "gpt-meta", "effort": "low"}},
+            {"type": "turn_context", "timestamp": "2026-12-20T09:30:00Z", "payload": {"model": "gpt-prior", "effort": "medium"}},
+            {"type": "turn_context", "timestamp": "2026-12-20T10:01:00Z", "payload": {
+                "collaboration_mode": {"settings": {"model": "gpt-6.2-sol", "reasoning_effort": "high"}}}},
+            {"type": "response_item", "timestamp": "2026-12-20T10:02:00Z", "payload": {
+                "type": "function_call", "call_id": "sp", "name": "spawn_agent", "arguments": "{}"}},
+            {"type": "response_item", "timestamp": "2026-12-20T10:03:00Z", "payload": {
+                "type": "function_call_output", "call_id": "sp", "output": json.dumps({"agent_id": OTHER})}},
+            {"type": "event_msg", "timestamp": "2026-12-20T10:04:00Z", "payload": {
+                "type": "token_count", "info": {"total_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 10}}}},
+        ]
+        child_rows = [
+            {"type": "session_meta", "timestamp": "2026-12-20T10:05:00Z", "payload": {
+                "id": OTHER, "model": "gpt-child", "effort": "xhigh",
+                "source": {"subagent": {"thread_spawn": {"parent_thread_id": SID}}}}},
+            {"type": "event_msg", "timestamp": "2026-12-20T10:06:00Z", "payload": {
+                "type": "token_count", "info": {"total_token_usage": {"input_tokens": 50, "cached_input_tokens": 0, "output_tokens": 5}}}},
+        ]
+        parent.write_text("".join(json.dumps(r) + "\n" for r in parent_rows), encoding="utf-8")
+        child.write_text("".join(json.dumps(r) + "\n" for r in child_rows), encoding="utf-8")
+
+        seen: list[tuple[str | None, str | None]] = []
+        agents.codex.READER.read(parent, self.start, self.end, on_model=lambda m, e: seen.append((m, e)), subagents=True)
+        self.assertEqual(seen, [("gpt-6.2-sol", "high")])
+
+        # Earlier window falls back to session_meta when no turn_context is present.
+        seen.clear()
+        agents.codex.READER.read(
+            parent, at("2026-12-20T09:00:00Z"), at("2026-12-20T09:10:00Z"),
+            on_model=lambda m, e: seen.append((m, e)), subagents=False,
+        )
+        self.assertEqual(seen, [("gpt-meta", "low")])
+
+        # Prior turn_context wins over session_meta when window has no turn_context of its own.
+        seen.clear()
+        agents.codex.READER.read(
+            parent, at("2026-12-20T09:40:00Z"), at("2026-12-20T09:50:00Z"),
+            on_model=lambda m, e: seen.append((m, e)), subagents=False,
+        )
+        self.assertEqual(seen, [("gpt-prior", "medium")])
+
+        # Window turn_context with effort: "none" overrides session_meta.effort: "high" (normalized to None by caller).
+        none_rollout = folder / f"rollout-2026-12-20T11-00-00-{SID}.jsonl"
+        none_rollout.write_text("".join(json.dumps(r) + "\n" for r in [
+            {"type": "session_meta", "timestamp": "2026-12-20T11:00:00Z", "payload": {"id": SID, "model": "gpt-6.2-sol", "effort": "high"}},
+            {"type": "turn_context", "timestamp": "2026-12-20T11:01:00Z", "payload": {"effort": "none"}},
+            {"type": "event_msg", "timestamp": "2026-12-20T11:02:00Z", "payload": {
+                "type": "token_count", "info": {"total_token_usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 5}}}},
+        ]), encoding="utf-8")
+        seen.clear()
+        agents.codex.READER.read(
+            none_rollout, at("2026-12-20T11:00:00Z"), at("2026-12-20T11:10:00Z"),
+            on_model=lambda m, e: seen.append((m, e)), subagents=False,
+        )
+        self.assertEqual(seen, [("gpt-6.2-sol", "none")])
+
+    def test_claude_reader_on_model_filters_synthetic_dedups_and_ignores_subagent(self):
+        project = self.root / "claude/projects/work"
+        sub_dir = project / SID / "subagents"
+        sub_dir.mkdir(parents=True)
+        parent = project / f"{SID}.jsonl"
+        parent_rows = [
+            {"type": "assistant", "timestamp": "2026-12-20T10:01:00Z", "message": {
+                "id": "m-syn", "model": "<synthetic>", "usage": {"input_tokens": 1, "output_tokens": 1}, "content": []}},
+            {"type": "assistant", "timestamp": "2026-12-20T10:02:00Z", "message": {
+                "id": "m-1", "model": "claude-opus-5-5", "usage": {"input_tokens": 10, "output_tokens": 5}, "content": []}},
+            {"type": "assistant", "timestamp": "2026-12-20T10:02:10Z", "message": {
+                "id": "m-2", "model": "claude-opus-5-5", "usage": {"input_tokens": 10, "output_tokens": 5}, "content": []}},
+            # Repeated streaming chunks for a single secondary message must not outvote two opus messages.
+            *[
+                {"type": "assistant", "timestamp": "2026-12-20T10:03:00Z", "message": {
+                    "id": "m-haiku", "model": "claude-haiku-4-5", "usage": {"input_tokens": 10, "output_tokens": 5}, "content": []}}
+                for _ in range(5)
+            ],
+            {"type": "assistant", "timestamp": "2026-12-20T10:04:00Z", "isSidechain": True, "message": {
+                "id": "m-side", "model": "claude-sonnet-4-5", "usage": {"input_tokens": 10, "output_tokens": 5}, "content": []}},
+        ]
+        parent.write_text("".join(json.dumps(r) + "\n" for r in parent_rows), encoding="utf-8")
+        (sub_dir / "agent-1.jsonl").write_text(json.dumps({
+            "type": "assistant", "timestamp": "2026-12-20T10:05:00Z", "isSidechain": True, "message": {
+                "id": "m-sub", "model": "claude-sub-model", "usage": {"input_tokens": 10, "output_tokens": 5}, "content": []},
+        }) + "\n", encoding="utf-8")
+
+        seen: list[tuple[str | None, str | None]] = []
+        agents.claude.READER.read(parent, self.start, self.end, on_model=lambda m, e: seen.append((m, e)), subagents=True)
+        self.assertEqual(seen, [("claude-opus-5-5", None)])
+
+    def test_agy_reader_on_model_extracts_model_without_synthesizing_slug_effort(self):
+        brain = self.root / "agy/brain"
+        parent_log = brain / SID / ".system_generated/logs/transcript.jsonl"
+        sub_log = brain / OTHER / ".system_generated/logs/transcript.jsonl"
+        parent_log.parent.mkdir(parents=True)
+        sub_log.parent.mkdir(parents=True)
+        parent_log.write_text("".join(json.dumps(r) + "\n" for r in [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-20T10:01:00Z",
+             "model": "gemini-helium-high", "input_tokens": 10, "output_tokens": 5},
+            {"step_index": 2, "type": "GENERIC", "created_at": "2026-12-20T10:02:00Z",
+             "content": f'Created the following subagent: {{"conversationId": "{OTHER}"}}'},
+        ]), encoding="utf-8")
+        sub_log.write_text(json.dumps({
+            "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-20T10:03:00Z",
+            "model": "gemini-flash-low", "effort": "low", "input_tokens": 10, "output_tokens": 5,
+        }) + "\n", encoding="utf-8")
+
+        seen: list[tuple[str | None, str | None]] = []
+        agents.agy.READER.read(parent_log, self.start, self.end, on_model=lambda m, e: seen.append((m, e)), subagents=True)
+        self.assertEqual(seen, [("gemini-helium-high", None)])
+
+        # Whitespace-only effort falls back to reasoning_effort on parent rows.
+        parent_log.write_text(json.dumps({
+            "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-20T10:01:00Z",
+            "model": "gemini-helium-high", "effort": "   ", "reasoning_effort": "HIGH",
+            "input_tokens": 10, "output_tokens": 5,
+        }) + "\n", encoding="utf-8")
+        seen.clear()
+        agents.agy.READER.read(parent_log, self.start, self.end, on_model=lambda m, e: seen.append((m, e)), subagents=False)
+        self.assertEqual(seen, [("gemini-helium-high", "HIGH".lower())])
+
+
 if __name__ == "__main__":
     unittest.main()

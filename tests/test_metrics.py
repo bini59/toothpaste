@@ -608,7 +608,7 @@ class MetricsTests(unittest.TestCase):
                 return Path("/tmp/fake-agy-transcript.jsonl") if sid == session else None
 
             def read(self, path, s, e, *, on_call=None, on_tool=None, on_text=None,
-                     on_subagent_call=None, on_subagent_tool=None, subagents=False):
+                     on_subagent_call=None, on_subagent_tool=None, on_model=None, subagents=False):
                 if on_call:
                     on_call(s + 5, (100, 40, 10, 25))
                 if on_tool:
@@ -649,7 +649,7 @@ class MetricsTests(unittest.TestCase):
                 return Path(f"/tmp/{sid}.jsonl") if sid in (work_sid, review_sid) else None
 
             def read(self, path, s, e, *, on_call=None, on_tool=None, on_text=None,
-                     on_subagent_call=None, on_subagent_tool=None, subagents=False):
+                     on_subagent_call=None, on_subagent_tool=None, on_model=None, subagents=False):
                 if path.stem == work_sid:
                     if on_call:
                         on_call(s + 5, (20, 10, 5, 4))
