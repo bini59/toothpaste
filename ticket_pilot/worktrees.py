@@ -43,6 +43,7 @@ def insert_run(
     handle: str | None,
     origin: str,
     raw: Mapping[str, Any] | None = None,
+    agent_json: str | None = None,
 ) -> int:
     ticket_gid = str(t["gid"])
     repo_name = str(repo["repo"])
@@ -55,7 +56,8 @@ def insert_run(
     reason = infer_block_reason(comment_str)
     cur = con.execute(
         """INSERT INTO runs(ticket_gid,repo,worktree_id,worktree_name,worktree_path,branch,terminal,ws_status,
-           ws_comment,block_reason,state,origin,created_at,updated_at,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           ws_comment,block_reason,state,origin,created_at,updated_at,raw_json,agent_json)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             ticket_gid,
             repo_name,
@@ -72,6 +74,7 @@ def insert_run(
             ts,
             ts,
             json.dumps(raw or dict(wt))[:20000],
+            agent_json,
         ),
     )
     run_id = int(cur.lastrowid or 0)

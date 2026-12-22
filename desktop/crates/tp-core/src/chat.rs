@@ -910,6 +910,7 @@ pub fn chat_agent_select_tool(tool: Option<&str>) -> Option<AgentConf> {
         model: None,
         effort: None,
         ultracode: None,
+        ..AgentConf::default()
     })
 }
 
@@ -953,6 +954,7 @@ pub fn chat_agent_select_model(
         model: clean_model,
         effort,
         ultracode,
+        ..AgentConf::default()
     }
     .normalized()
 }
@@ -994,6 +996,7 @@ pub fn chat_agent_select_effort(
         model,
         effort: clean_effort,
         ultracode,
+        ..AgentConf::default()
     }
     .normalized()
 }

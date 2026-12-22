@@ -106,8 +106,10 @@ pub struct ModelEvalViewState {
     pub live_response: Option<ModelEvalLiveResponse>,
     pub live_loading: bool,
     pub live_error: Option<String>,
-    /// `None` means all currently available models are selected.
+    /// `None` means default selection (sufficient-sample models only, or low-sample fallback if none).
     pub live_selected_override: Option<HashSet<String>>,
+    /// `None` means auto (expanded only when all available models are low-sample).
+    pub live_low_sample_expanded: Option<bool>,
     pub live_sort_key: ModelEvalLiveSortKey,
     pub live_sort_dir: ModelEvalSortDir,
     pub live_req: RequestSlot<()>,
@@ -170,6 +172,7 @@ impl ModelEvalViewState {
             live_loading: false,
             live_error: None,
             live_selected_override: None,
+            live_low_sample_expanded: None,
             live_sort_key: ModelEvalLiveSortKey::Score,
             live_sort_dir: ModelEvalSortDir::Desc,
             live_req: RequestSlot::new(),
@@ -276,15 +279,19 @@ impl ModelEvalViewState {
         let Some(resp) = self.live_response.as_ref() else {
             return HashSet::new();
         };
-        match self.live_selected_override.as_ref() {
-            None => resp.models.iter().map(|m| m.key.clone()).collect(),
-            Some(ov) => resp
-                .models
-                .iter()
-                .filter(|m| ov.contains(&m.key))
-                .map(|m| m.key.clone())
-                .collect(),
-        }
+        resolve_live_effective_selection(&resp.models, self.live_selected_override.as_ref())
+    }
+
+    pub fn effective_live_low_sample_expanded(&self) -> bool {
+        let Some(resp) = self.live_response.as_ref() else {
+            return false;
+        };
+        resolve_live_low_sample_expanded(&resp.models, self.live_low_sample_expanded)
+    }
+
+    pub fn toggle_live_low_sample_expanded(&mut self) {
+        let next = !self.effective_live_low_sample_expanded();
+        self.live_low_sample_expanded = Some(next);
     }
 
     pub fn initialize_suites_if_needed(&mut self) {
@@ -471,6 +478,67 @@ pub fn build_benchmark_catalog_options(
     }
 
     out
+}
+
+pub fn partition_live_models(
+    models: &[ModelEvalLiveEntry],
+) -> (Vec<&ModelEvalLiveEntry>, Vec<&ModelEvalLiveEntry>) {
+    let mut sufficient = Vec::new();
+    let mut low_sample = Vec::new();
+    for m in models {
+        if m.low_sample {
+            low_sample.push(m);
+        } else {
+            sufficient.push(m);
+        }
+    }
+    (sufficient, low_sample)
+}
+
+pub fn resolve_live_default_selection(models: &[ModelEvalLiveEntry]) -> HashSet<String> {
+    let (sufficient, low_sample) = partition_live_models(models);
+    let defaults = if !sufficient.is_empty() {
+        sufficient
+    } else {
+        low_sample
+    };
+    defaults.into_iter().map(|m| m.key.clone()).collect()
+}
+
+pub fn resolve_live_effective_selection(
+    models: &[ModelEvalLiveEntry],
+    override_set: Option<&HashSet<String>>,
+) -> HashSet<String> {
+    match override_set {
+        None => resolve_live_default_selection(models),
+        Some(ov) => models
+            .iter()
+            .filter(|m| ov.contains(&m.key))
+            .map(|m| m.key.clone())
+            .collect(),
+    }
+}
+
+pub fn resolve_live_low_sample_expanded(
+    models: &[ModelEvalLiveEntry],
+    expanded_override: Option<bool>,
+) -> bool {
+    if let Some(expanded) = expanded_override {
+        return expanded;
+    }
+    let (sufficient, low_sample) = partition_live_models(models);
+    sufficient.is_empty() && !low_sample.is_empty()
+}
+
+pub fn resolve_live_select_all_target(
+    models: &[ModelEvalLiveEntry],
+    low_sample_expanded: bool,
+) -> (HashSet<String>, bool) {
+    let (sufficient, _) = partition_live_models(models);
+    if !low_sample_expanded && !sufficient.is_empty() {
+        return (sufficient.into_iter().map(|m| m.key.clone()).collect(), true);
+    }
+    (models.iter().map(|m| m.key.clone()).collect(), false)
 }
 
 fn round1(val: f64) -> f64 {
@@ -997,23 +1065,41 @@ fn render_live_section(
     };
 
     // Selector chips
-    let chips: Vec<ModelChipData> = resp
-        .models
-        .iter()
-        .map(|m| ModelChipData {
-            key: m.key.clone(),
-            label: m.display_label(),
-            tool: m.tool.clone().unwrap_or_else(|| "unknown".to_string()),
-            sublabel: Some(format!("n={}", m.n)),
-            badge: m.low_sample.then(|| "표본 부족".to_string()),
-            unavailable: false,
-        })
-        .collect();
+    let to_chip = |m: &ModelEvalLiveEntry| ModelChipData {
+        key: m.key.clone(),
+        label: m.display_label(),
+        tool: m.tool.clone().unwrap_or_else(|| "unknown".to_string()),
+        sublabel: Some(format!("n={}", m.n)),
+        badge: m.low_sample.then(|| "표본 부족".to_string()),
+        unavailable: false,
+    };
+    let (sufficient_models, low_sample_models) = partition_live_models(&resp.models);
+    let sufficient_chips: Vec<ModelChipData> = sufficient_models.into_iter().map(to_chip).collect();
+    let low_sample_chips: Vec<ModelChipData> = low_sample_models.into_iter().map(to_chip).collect();
+    let low_sample_expanded = st.effective_live_low_sample_expanded();
+    let (select_all_target, sufficient_only) =
+        resolve_live_select_all_target(&resp.models, low_sample_expanded);
+    let collapsed_section = (!low_sample_chips.is_empty()).then(|| CollapsedSelectorSection {
+        options: &low_sample_chips,
+        label: "표본 적은 모델",
+        hint: format!("n<{threshold}"),
+        expanded: low_sample_expanded,
+        empty_notice: Some(format!(
+            "표본이 충분한 모델(n≥{threshold})이 없어 표본 적은 모델을 기본으로 표시하고 있어요."
+        )),
+        select_all_label: if sufficient_only {
+            "충분한 표본 선택"
+        } else {
+            "전체 선택"
+        },
+        select_all_target,
+    });
 
     col = col.child(render_model_selector(
         "비교할 모델 선택",
         "(tool, model, effort) 조합을 켜고 끄면 아래 카드·그래프·비교표가 즉시 갱신돼요.",
-        &chips,
+        &sufficient_chips,
+        collapsed_section,
         &effective_selected,
         &color_index_by_key,
         false,
@@ -1231,6 +1317,7 @@ fn render_benchmark_section(
         "후보 모델 선택 (실행 · 비교)",
         &desc,
         &chips,
+        None,
         &effective_selected,
         &color_index_by_key,
         true,
@@ -1494,11 +1581,120 @@ struct ModelChipData {
     unavailable: bool,
 }
 
+struct CollapsedSelectorSection<'a> {
+    options: &'a [ModelChipData],
+    label: &'a str,
+    hint: String,
+    expanded: bool,
+    empty_notice: Option<String>,
+    select_all_label: &'a str,
+    select_all_target: HashSet<String>,
+}
+
+fn render_model_chip(
+    opt: &ModelChipData,
+    selected_keys: &HashSet<String>,
+    color_index_by_key: &HashMap<String, usize>,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+    is_benchmark: bool,
+) -> AnyElement {
+    let selected = selected_keys.contains(&opt.key);
+    let color_idx = color_index_by_key.get(&opt.key).copied().unwrap_or(0);
+    let series_color = series_color_at(palette, color_idx);
+    let key = opt.key.clone();
+    let (bg, border, fg) = if selected {
+        (
+            with_alpha(series_color, if palette.is_dark { 0.22 } else { 0.12 }),
+            with_alpha(series_color, if palette.is_dark { 0.65 } else { 0.55 }),
+            palette.text_main,
+        )
+    } else {
+        (palette.surface, palette.border, palette.text_muted)
+    };
+
+    h_flex()
+        .id((
+            "eval-model-chip",
+            hash_id(&format!("{is_benchmark}:{}", opt.key)),
+        ))
+        .cursor_pointer()
+        .items_center()
+        .gap_1p5()
+        .rounded_full()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .px_2p5()
+        .py_1()
+        .text_size(text_badge_size())
+        .font_medium()
+        .text_color(fg)
+        .when(!selected, |el| {
+            el.hover(|s| s.bg(palette.grey.s50).text_color(palette.text_main))
+        })
+        .when(opt.unavailable && !selected, |el| el.opacity(0.75))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let now_selected = if is_benchmark {
+                toggle_selected_model_key(&mut this.model_eval_state.selected_candidates, &key)
+            } else {
+                this.toggle_live_model_key(&key)
+            };
+            if !now_selected
+                && this.model_eval_state.hovered_model_key.as_deref() == Some(key.as_str())
+            {
+                this.model_eval_state.hovered_model_key = None;
+            }
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(px(8.0))
+                .rounded_full()
+                .bg(if selected {
+                    series_color
+                } else {
+                    palette.grey.s300
+                }),
+        )
+        .child(div().child(opt.label.clone()))
+        .when_some(opt.sublabel.as_deref(), |el, sub| {
+            el.child(
+                div()
+                    .text_size(rems(0.68))
+                    .text_color(palette.text_muted)
+                    .child(sub.to_string()),
+            )
+        })
+        .when_some(opt.badge.as_deref(), |el, b| {
+            el.child(
+                div()
+                    .rounded_sm()
+                    .bg(palette.grey.s100)
+                    .px_1()
+                    .text_size(rems(0.625))
+                    .font_semibold()
+                    .text_color(palette.text_muted)
+                    .child(b.to_string()),
+            )
+        })
+        .when(selected, |el| {
+            el.child(
+                Icon::new(IconName::Check)
+                    .size(rems(0.75))
+                    .text_color(series_color),
+            )
+        })
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_model_selector(
     title: &str,
     description: &str,
     options: &[ModelChipData],
+    collapsed: Option<CollapsedSelectorSection<'_>>,
     selected_keys: &HashSet<String>,
     color_index_by_key: &HashMap<String, usize>,
     group_by_tool: bool,
@@ -1508,10 +1704,33 @@ fn render_model_selector(
     cx: &mut Context<DesktopShell>,
     is_benchmark: bool,
 ) -> AnyElement {
-    let active_count = options
+    let collapsed_count = collapsed.as_ref().map_or(0, |c| c.options.len());
+    let total_count = options.len() + collapsed_count;
+    let active_primary = options
         .iter()
         .filter(|o| selected_keys.contains(&o.key))
         .count();
+    let collapsed_selected_count = collapsed.as_ref().map_or(0, |c| {
+        c.options
+            .iter()
+            .filter(|o| selected_keys.contains(&o.key))
+            .count()
+    });
+    let active_count = active_primary + collapsed_selected_count;
+    let (select_all_label, select_all_disabled, live_select_all_target) =
+        if let Some(sec) = collapsed.as_ref() {
+            (
+                sec.select_all_label,
+                total_count == 0 || *selected_keys == sec.select_all_target,
+                Some(sec.select_all_target.clone()),
+            )
+        } else {
+            (
+                "전체 선택",
+                total_count == 0 || active_count == total_count,
+                None,
+            )
+        };
 
     let header = h_flex()
         .w_full()
@@ -1537,7 +1756,7 @@ fn render_model_selector(
                                 .child(title.to_string()),
                         )
                         .child(pill_badge(
-                            format!("{active_count} / {} 선택", options.len()),
+                            format!("{active_count} / {total_count} 선택"),
                             if active_count > 0 {
                                 PillTone::Info
                             } else {
@@ -1562,15 +1781,25 @@ fn render_model_selector(
                 .when_some(extra_action, |r, el| r.child(el))
                 .child(
                     Button::new(("eval-sel-all", is_benchmark as usize))
-                        .label("전체 선택")
+                        .label(select_all_label)
                         .small()
                         .outline()
-                        .disabled(options.is_empty() || active_count == options.len())
+                        .disabled(select_all_disabled)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if is_benchmark {
                                 this.select_all_benchmark_candidates(cx);
                             } else {
-                                this.model_eval_state.live_selected_override = None;
+                                if let Some(target) = live_select_all_target.as_ref()
+                                    && this
+                                        .model_eval_state
+                                        .hovered_model_key
+                                        .as_deref()
+                                        .is_some_and(|k| !target.contains(k))
+                                {
+                                    this.model_eval_state.hovered_model_key = None;
+                                }
+                                this.model_eval_state.live_selected_override =
+                                    live_select_all_target.clone();
                                 cx.notify();
                             }
                         })),
@@ -1607,7 +1836,7 @@ fn render_model_selector(
     }
 
     let mut content = v_flex().w_full().gap_2p5();
-    if options.is_empty() {
+    if total_count == 0 {
         content = content.child(
             div()
                 .text_size(text_badge_size())
@@ -1615,118 +1844,120 @@ fn render_model_selector(
                 .child(empty_text.to_string()),
         );
     } else {
-        for (tool, items) in groups {
-            let mut row = h_flex().w_full().flex_wrap().gap_1p5();
-            for opt in items {
-                let selected = selected_keys.contains(&opt.key);
-                let color_idx = color_index_by_key.get(&opt.key).copied().unwrap_or(0);
-                let series_color = series_color_at(palette, color_idx);
-                let key = opt.key.clone();
-                let (bg, border, fg) = if selected {
-                    (
-                        with_alpha(series_color, if palette.is_dark { 0.22 } else { 0.12 }),
-                        with_alpha(series_color, if palette.is_dark { 0.65 } else { 0.55 }),
-                        palette.text_main,
-                    )
-                } else {
-                    (palette.surface, palette.border, palette.text_muted)
-                };
-
-                row = row.child(
-                    h_flex()
-                        .id((
-                            "eval-model-chip",
-                            hash_id(&format!("{is_benchmark}:{}", opt.key)),
-                        ))
-                        .cursor_pointer()
-                        .items_center()
-                        .gap_1p5()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(border)
-                        .bg(bg)
-                        .px_2p5()
-                        .py_1()
-                        .text_size(text_badge_size())
-                        .font_medium()
-                        .text_color(fg)
-                        .when(!selected, |el| {
-                            el.hover(|s| s.bg(palette.grey.s50).text_color(palette.text_main))
-                        })
-                        .when(opt.unavailable && !selected, |el| el.opacity(0.75))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let now_selected = if is_benchmark {
-                                toggle_selected_model_key(
-                                    &mut this.model_eval_state.selected_candidates,
-                                    &key,
-                                )
-                            } else {
-                                this.toggle_live_model_key(&key)
-                            };
-                            if !now_selected
-                                && this.model_eval_state.hovered_model_key.as_deref()
-                                    == Some(key.as_str())
-                            {
-                                this.model_eval_state.hovered_model_key = None;
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .size(px(8.0))
-                                .rounded_full()
-                                .bg(if selected {
-                                    series_color
-                                } else {
-                                    palette.grey.s300
-                                }),
-                        )
-                        .child(div().child(opt.label.clone()))
-                        .when_some(opt.sublabel.as_deref(), |el, sub| {
-                            el.child(
+        if !options.is_empty() {
+            for (tool, items) in groups {
+                let mut row = h_flex().w_full().flex_wrap().gap_1p5();
+                for opt in items {
+                    row = row.child(render_model_chip(
+                        opt,
+                        selected_keys,
+                        color_index_by_key,
+                        palette,
+                        cx,
+                        is_benchmark,
+                    ));
+                }
+                content = content.child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .when(group_by_tool && !tool.is_empty(), |col| {
+                            col.child(
                                 div()
                                     .text_size(rems(0.68))
-                                    .text_color(palette.text_muted)
-                                    .child(sub.to_string()),
-                            )
-                        })
-                        .when_some(opt.badge.as_deref(), |el, b| {
-                            el.child(
-                                div()
-                                    .rounded_sm()
-                                    .bg(palette.grey.s100)
-                                    .px_1()
-                                    .text_size(rems(0.625))
                                     .font_semibold()
                                     .text_color(palette.text_muted)
-                                    .child(b.to_string()),
+                                    .child(tool.to_ascii_uppercase()),
                             )
                         })
-                        .when(selected, |el| {
-                            el.child(
-                                Icon::new(IconName::Check)
-                                    .size(rems(0.75))
-                                    .text_color(series_color),
-                            )
-                        }),
+                        .child(row),
                 );
             }
+        } else if let Some(notice) = collapsed.as_ref().and_then(|c| c.empty_notice.as_deref()) {
             content = content.child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .when(group_by_tool && !tool.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .text_size(rems(0.68))
-                                .font_semibold()
-                                .text_color(palette.text_muted)
-                                .child(tool.to_ascii_uppercase()),
-                        )
-                    })
-                    .child(row),
+                div()
+                    .text_size(text_badge_size())
+                    .text_color(palette.text_muted)
+                    .child(notice.to_string()),
             );
+        }
+
+        if let Some(sec) = collapsed
+            && !sec.options.is_empty()
+        {
+            let toggle_text = if sec.expanded {
+                format!("{} 접기 ({})", sec.label, sec.hint)
+            } else {
+                format!("{} {}개 보기 ({})", sec.label, sec.options.len(), sec.hint)
+            };
+
+            let mut section_el = v_flex()
+                .w_full()
+                .gap_2()
+                .when(!options.is_empty(), |el| {
+                    el.border_t_1().border_color(palette.border).pt_2p5()
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .child(
+                            h_flex()
+                                .id("eval-low-sample-toggle")
+                                .cursor_pointer()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.grey.s50)
+                                .px_2p5()
+                                .py_1p5()
+                                .text_size(text_badge_size())
+                                .font_medium()
+                                .text_color(palette.text_muted)
+                                .hover(|s| s.bg(palette.grey.s100).text_color(palette.text_main))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.model_eval_state.toggle_live_low_sample_expanded();
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::new(if sec.expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size(rems(0.85))
+                                    .text_color(palette.text_muted),
+                                )
+                                .child(div().child(toggle_text))
+                                .when(collapsed_selected_count > 0, |el| {
+                                    el.child(pill_badge(
+                                        format!("{collapsed_selected_count}개 선택됨"),
+                                        PillTone::Info,
+                                        palette,
+                                        None,
+                                    ))
+                                }),
+                        ),
+                );
+
+            if sec.expanded {
+                let mut low_row = h_flex().w_full().flex_wrap().gap_1p5();
+                for opt in sec.options {
+                    low_row = low_row.child(render_model_chip(
+                        opt,
+                        selected_keys,
+                        color_index_by_key,
+                        palette,
+                        cx,
+                        is_benchmark,
+                    ));
+                }
+                section_el = section_el.child(low_row);
+            }
+
+            content = content.child(section_el);
         }
     }
 
@@ -4451,5 +4682,151 @@ mod tests {
         assert!(label.contains("20/20"));
         assert!(label.contains("84.5"));
         assert!(label.contains("review, work_brief"));
+    }
+
+    #[test]
+    fn live_low_sample_default_selection_and_toggle_behavior() {
+        let mixed = vec![
+            ModelEvalLiveEntry {
+                key: "suf_a".to_string(),
+                n: 20,
+                low_sample: false,
+                score: Some(80.0),
+                ..Default::default()
+            },
+            ModelEvalLiveEntry {
+                key: "suf_b".to_string(),
+                n: 16,
+                low_sample: false,
+                score: Some(70.0),
+                ..Default::default()
+            },
+            ModelEvalLiveEntry {
+                key: "low_top".to_string(),
+                n: 2,
+                low_sample: true,
+                score: Some(99.0),
+                ..Default::default()
+            },
+        ];
+
+        let (suf, low) = partition_live_models(&mixed);
+        assert_eq!(suf.len(), 2);
+        assert_eq!(low.len(), 1);
+
+        let default_sel = resolve_live_default_selection(&mixed);
+        assert_eq!(
+            default_sel,
+            ["suf_a", "suf_b"].into_iter().map(String::from).collect()
+        );
+        assert!(!resolve_live_low_sample_expanded(&mixed, None));
+        assert!(resolve_live_low_sample_expanded(&mixed, Some(true)));
+
+        // Re-ranking default selection excludes low_top.
+        let colors: HashMap<String, usize> = [("suf_a", 0), ("suf_b", 1), ("low_top", 2)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let initial_ranked = rank_live_entries(&mixed, &[], &default_sel, &colors);
+        assert_eq!(
+            initial_ranked
+                .iter()
+                .map(|r| (r.entry.key.as_str(), r.rank))
+                .collect::<Vec<_>>(),
+            vec![("suf_a", Some(1)), ("suf_b", Some(2))]
+        );
+
+        // Collapsed select-all targets sufficient models only; expanded targets all models.
+        let (collapsed_target, suf_only) = resolve_live_select_all_target(&mixed, false);
+        assert!(suf_only);
+        assert_eq!(
+            collapsed_target,
+            ["suf_a", "suf_b"].into_iter().map(String::from).collect()
+        );
+        let (expanded_target, suf_only_exp) = resolve_live_select_all_target(&mixed, true);
+        assert!(!suf_only_exp);
+        assert_eq!(
+            expanded_target,
+            ["suf_a", "suf_b", "low_top"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+
+        // Individual override toggle adds low_top and drops stale keys.
+        let ov: HashSet<String> = ["suf_a", "low_top", "stale"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let effective = resolve_live_effective_selection(&mixed, Some(&ov));
+        assert_eq!(
+            effective,
+            ["suf_a", "low_top"].into_iter().map(String::from).collect()
+        );
+        let added_ranked = rank_live_entries(&mixed, &[], &effective, &colors);
+        assert_eq!(added_ranked[0].entry.key, "low_top");
+        assert_eq!(added_ranked[0].rank, Some(1));
+
+        // ModelEvalViewState toggle and reset.
+        let mut st = ModelEvalViewState::new();
+        st.live_response = Some(ModelEvalLiveResponse {
+            models: mixed.clone(),
+            ..Default::default()
+        });
+        assert!(!st.effective_live_low_sample_expanded());
+        st.toggle_live_low_sample_expanded();
+        assert!(st.effective_live_low_sample_expanded());
+        st.live_selected_override = Some(ov);
+        st.live_low_sample_expanded = None;
+        st.live_selected_override = None;
+        assert_eq!(st.effective_live_selected(), default_sel);
+        assert!(!st.effective_live_low_sample_expanded());
+    }
+
+    #[test]
+    fn live_low_sample_fallback_when_all_models_are_low_sample() {
+        let only_low = vec![
+            ModelEvalLiveEntry {
+                key: "low_1".to_string(),
+                n: 3,
+                low_sample: true,
+                score: Some(60.0),
+                ..Default::default()
+            },
+            ModelEvalLiveEntry {
+                key: "low_2".to_string(),
+                n: 5,
+                low_sample: true,
+                score: Some(80.0),
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(
+            resolve_live_default_selection(&only_low),
+            ["low_1", "low_2"].into_iter().map(String::from).collect()
+        );
+        assert!(resolve_live_low_sample_expanded(&only_low, None));
+        assert!(!resolve_live_low_sample_expanded(&only_low, Some(false)));
+
+        let (target, suf_only) = resolve_live_select_all_target(&only_low, false);
+        assert!(!suf_only);
+        assert_eq!(
+            target,
+            ["low_1", "low_2"].into_iter().map(String::from).collect()
+        );
+
+        let mut st = ModelEvalViewState::new();
+        st.live_response = Some(ModelEvalLiveResponse {
+            models: only_low,
+            ..Default::default()
+        });
+        assert!(st.effective_live_low_sample_expanded());
+        assert_eq!(st.effective_live_selected().len(), 2);
+
+        // Switching to a dataset with no models keeps it empty & collapsed.
+        st.live_response = Some(ModelEvalLiveResponse::default());
+        assert!(!st.effective_live_low_sample_expanded());
+        assert!(st.effective_live_selected().is_empty());
     }
 }

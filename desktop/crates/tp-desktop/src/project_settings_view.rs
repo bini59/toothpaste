@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 use tp_core::{
     AgentConf, CheckCmd, ConfigRepoInfo, ConfigSaveFlow, ConfigState, GardenInterval, GardenMode,
-    NotionChoice, NotionFilters, NotionPreview, NotionProperty, Project, ProjectConf,
+    GlobalConf, NotionChoice, NotionFilters, NotionPreview, NotionProperty, Project, ProjectConf,
     ProjectRepoEntry, RepoConf, RepoDeployProd, RepoDeployRule, RepoDeployStaging, RepoDevConf,
     RepoGardenConf, project_repo_add_candidates, repo_dependency_candidates, serialize_repo_draft,
     validate_notion_filters,
@@ -1990,6 +1990,27 @@ fn render_repo_basics_section(
     .into_any_element()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RepoGlobalWorkPoolStatus {
+    Inactive,
+    Inheriting(Vec<String>),
+    Overridden,
+}
+
+fn repo_global_work_pool_status(
+    global: &GlobalConf,
+    repo_agent: Option<&AgentConf>,
+) -> RepoGlobalWorkPoolStatus {
+    let Some(work) = global.work_agent_conf().filter(|c| c.is_pool_mode()) else {
+        return RepoGlobalWorkPoolStatus::Inactive;
+    };
+    if repo_agent.is_none_or(AgentConf::is_empty) {
+        RepoGlobalWorkPoolStatus::Inheriting(work.pool_labels())
+    } else {
+        RepoGlobalWorkPoolStatus::Overridden
+    }
+}
+
 fn render_repo_agent_section(
     shell: &DesktopShell,
     cfg: &ConfigState,
@@ -2021,49 +2042,130 @@ fn render_repo_agent_section(
         .as_ref()
         .and_then(|a| a.model.clone())
         .unwrap_or_default();
+    let repo_inherits_global = ps.repo_draft.agent.as_ref().is_none_or(AgentConf::is_empty);
+    let pool_status = repo_global_work_pool_status(&cfg.config.global, ps.repo_draft.agent.as_ref());
+    let inheriting_global_pool = matches!(pool_status, RepoGlobalWorkPoolStatus::Inheriting(_));
+    let section_desc = if cfg.config.global.work_is_pool_mode() {
+        format!(
+            "비우면 전역 투입 설정({})을 따라요.",
+            cfg.config.global.work_agent_preview_label()
+        )
+    } else {
+        "비우면 전역 설정의 투입 에이전트를 따라요.".to_string()
+    };
 
-    section_card(
-        "레포 에이전트",
-        Some("비우면 전역 설정의 투입 에이전트를 따라요.".to_string()),
-        None,
-        palette,
-    )
-    .child(setting_row(
-        "도구",
-        None,
-        h_flex()
-            .gap_1p5()
-            .flex_wrap()
-            .child({
-                let btn = Button::new("repo-agent-inherit").label("전역 따름");
-                let btn = if cur_tool.is_empty() {
-                    btn.primary()
-                } else {
-                    btn.secondary()
-                };
-                btn.on_click(cx.listener(|this, _, _, cx| {
-                    this.project_settings_state.repo_draft.agent = None;
-                    cx.notify();
+    section_card("레포 에이전트", Some(section_desc), None, palette)
+        .child(setting_row(
+            "도구",
+            None,
+            h_flex()
+                .gap_1p5()
+                .flex_wrap()
+                .child({
+                    let btn = Button::new("repo-agent-inherit").label("전역 따름");
+                    let btn = if repo_inherits_global {
+                        btn.primary()
+                    } else {
+                        btn.secondary()
+                    };
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.project_settings_state.repo_draft.agent = None;
+                        cx.notify();
+                    }))
+                })
+                .children(cfg.agents.iter().map(|a| {
+                    let sel = cur_tool == *a;
+                    let tool_val = a.clone();
+                    let btn = Button::new(format!("repo-agent-tool-{a}"))
+                        .label(a.clone());
+                    let btn = if sel { btn.primary() } else { btn.secondary() };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        apply_repo_agent_tool_change(
+                            &mut this.project_settings_state.repo_draft.agent,
+                            tool_val.clone(),
+                        );
+                        cx.notify();
+                    }))
                 }))
-            })
-            .children(cfg.agents.iter().map(|a| {
-                let sel = cur_tool == *a;
-                let tool_val = a.clone();
-                let btn = Button::new(format!("repo-agent-tool-{a}"))
-                    .label(a.clone());
-                let btn = if sel { btn.primary() } else { btn.secondary() };
-                btn.on_click(cx.listener(move |this, _, _, cx| {
-                    apply_repo_agent_tool_change(
-                        &mut this.project_settings_state.repo_draft.agent,
-                        tool_val.clone(),
-                    );
-                    cx.notify();
-                }))
-            }))
-            .into_any_element(),
-        palette,
-    ))
-    .when(!models.is_empty(), |card| {
+                .into_any_element(),
+            palette,
+        ))
+        .when_some(
+            match &pool_status {
+                RepoGlobalWorkPoolStatus::Inheriting(labels) => Some(labels.clone()),
+                _ => None,
+            },
+            |card, labels| {
+                card.child(setting_row(
+                    "전역 투입 풀",
+                    Some("작업마다 아래 후보 중 하나를 균등 랜덤으로 뽑아요.".to_string()),
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(pill_badge(
+                                    format!("전역 랜덤 풀 따름 ({}개)", labels.len()),
+                                    if labels.is_empty() {
+                                        PillTone::Warning
+                                    } else {
+                                        PillTone::Info
+                                    },
+                                    palette,
+                                    None,
+                                )),
+                        )
+                        .child(if labels.is_empty() {
+                            div()
+                                .text_xs()
+                                .text_color(palette.warning.s800)
+                                .child("전역 랜덤 풀이 비어 있어요. 전역 설정에서 모델을 추가해 주세요.")
+                                .into_any_element()
+                        } else {
+                            h_flex()
+                                .gap_1p5()
+                                .flex_wrap()
+                                .children(labels.into_iter().map(|lbl| {
+                                    pill_badge(lbl, PillTone::Neutral, palette, None)
+                                }))
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child("위에서 도구를 직접 고르면 전역 랜덤 풀 대신 레포 설정이 우선 적용돼요."),
+                        )
+                        .into_any_element(),
+                    palette,
+                ))
+            },
+        )
+        .when(
+            matches!(pool_status, RepoGlobalWorkPoolStatus::Overridden),
+            |card| {
+                card.child(setting_row(
+                    "적용 우선순위",
+                    None,
+                    div()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(palette.info.s200)
+                        .bg(palette.info.s50)
+                        .px_2p5()
+                        .py_1p5()
+                        .text_xs()
+                        .text_color(palette.info.s800)
+                        .child(
+                            "레포 오버라이드가 설정되어 있어 전역 랜덤 풀 대신 이 설정이 우선 적용돼요.",
+                        )
+                        .into_any_element(),
+                    palette,
+                ))
+            },
+        )
+        .when(!inheriting_global_pool && !models.is_empty(), |card| {
         card.child(setting_row(
             "모델",
             None,
@@ -2988,5 +3090,63 @@ mod tests {
         let cleared_val = apply_notion_draft_reset(&mut slot, None);
         assert_eq!(cleared_val, "");
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn repo_global_work_pool_status_reflects_inheritance_and_override() {
+        use tp_core::{AGENT_MODE_POOL, AgentPoolEntry};
+
+        let mut global = GlobalConf {
+            agent: "codex".to_string(),
+            ..GlobalConf::default()
+        };
+        assert_eq!(
+            repo_global_work_pool_status(&global, None),
+            RepoGlobalWorkPoolStatus::Inactive
+        );
+
+        global.agents.insert(
+            "work".to_string(),
+            AgentConf {
+                mode: Some(AGENT_MODE_POOL.to_string()),
+                pool: vec![
+                    AgentPoolEntry {
+                        tool: "claude".to_string(),
+                        model: Some("opus".to_string()),
+                        effort: Some("medium".to_string()),
+                        ultracode: None,
+                    },
+                    AgentPoolEntry {
+                        tool: "codex".to_string(),
+                        model: Some("gpt-5.4".to_string()),
+                        effort: Some("high".to_string()),
+                        ultracode: None,
+                    },
+                ],
+                ..AgentConf::default()
+            },
+        );
+        assert_eq!(
+            repo_global_work_pool_status(&global, None),
+            RepoGlobalWorkPoolStatus::Inheriting(vec![
+                "claude · opus · medium".to_string(),
+                "codex · gpt-5.4 · high".to_string(),
+            ])
+        );
+        assert_eq!(
+            repo_global_work_pool_status(&global, Some(&AgentConf::default())),
+            RepoGlobalWorkPoolStatus::Inheriting(vec![
+                "claude · opus · medium".to_string(),
+                "codex · gpt-5.4 · high".to_string(),
+            ])
+        );
+        let override_agent = AgentConf {
+            tool: Some("agy".to_string()),
+            ..AgentConf::default()
+        };
+        assert_eq!(
+            repo_global_work_pool_status(&global, Some(&override_agent)),
+            RepoGlobalWorkPoolStatus::Overridden
+        );
     }
 }

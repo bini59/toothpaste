@@ -364,42 +364,59 @@ def agent_exits(con, *, run_ids=None) -> None:
             if not timed_out and not limit_exceeded and agent_fallback.is_enabled():
                 is_rl, rl_code, reset_dt = agent_fallback.detect_rate_limit_handle(r["terminal"])
                 if is_rl:
+                    repo_agent = R.repo_extra(r["repo"]).get("agent")
+                    pinned_raw = r["agent_json"] if "agent_json" in r.keys() else None
+                    pinned = agent_fallback.parse_pinned_agent(pinned_raw)
                     failed_tool = (
                         R.settings_of(r["terminal"]).get("agent")
-                        or R.resolve(R.repo_extra(r["repo"]).get("agent"))["tool"]
+                        or (pinned["tool"] if pinned else None)
+                        or R.resolve(repo_agent)["tool"]
                     )
                     agent_fallback.set_cooldown(con, failed_tool, until=reset_dt, reason=rl_code or "rate_limit")
                     tried_key = f"run_fallback_tried:{r['id']}"
                     tried = list(meta_get(con, tried_key) or [])
                     if failed_tool not in tried:
                         tried.append(failed_tool)
-                    fb = agent_fallback.select_provider(
-                        con, failed_tool, exclude=set(tried), force_switch=True, reason=rl_code or "rate_limit"
+                    sel = agent_fallback.select_agent(
+                        con,
+                        conf=repo_agent,
+                        role="work",
+                        pinned=pinned,
+                        primary_tool=failed_tool,
+                        exclude=set(tried),
+                        force_switch=True,
+                        reason=rl_code or "rate_limit",
                     )
-                    if fb.switched and fb.provider:
+                    if sel.switched and sel.agent and sel.tool:
                         saved_prompt = agent_fallback.read_saved_prompt(r["terminal"])
                         if saved_prompt and r["worktree_path"] and os.path.isdir(r["worktree_path"]):
                             rp = con.execute("SELECT path FROM repos WHERE name=?", (r["repo"],)).fetchone()
                             new_handle = R.launch(
                                 r["worktree_path"], saved_prompt, r["worktree_name"],
-                                repo_path=rp["path"] if rp else None, agent={"tool": fb.provider},
+                                repo_path=rp["path"] if rp else None, agent=sel.agent,
                                 capture_final=True, repo=r["repo"], wake_targets=("review",),
                             )
-                            tried.append(fb.provider)
+                            tried.append(sel.tool)
                             meta_set(con, tried_key, tried)
                             con.execute(
                                 "UPDATE runs SET terminal=?, updated_at=? WHERE id=?",
                                 (new_handle, now(), r["id"]),
                             )
                             MU.register(con, new_handle, "work", r["ticket_gid"], track_ws_set=True)
+                            extra = {"repo": r["repo"]}
+                            if sel.from_pool:
+                                extra["from_pool"] = True
+                                extra["model"] = sel.agent.get("model")
+                                extra["effort"] = sel.agent.get("effort")
+                                extra["ultracode"] = bool(sel.agent.get("ultracode"))
                             agent_fallback.record_fallback_event(
-                                con, failed_tool, fb.provider, rl_code or "rate_limit",
+                                con, failed_tool, sel.tool, rl_code or "rate_limit",
                                 scope="ticket_retry", ticket_gid=r["ticket_gid"], run_id=r["id"],
-                                extra={"repo": r["repo"]},
+                                extra=extra,
                             )
                             continue
-                    if fb.exhausted:
-                        exhausted_reset = fb.earliest_reset or ""
+                    if sel.exhausted:
+                        exhausted_reset = sel.earliest_reset or ""
             said = R.last_message(r["terminal"], final_only=True, end=stopped_at)
             if timed_out:
                 how = f"agent stopped after {limit} min (agent_max_min) without marking the PR ready; log {log_path}"

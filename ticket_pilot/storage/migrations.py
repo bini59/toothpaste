@@ -100,9 +100,11 @@ _COLUMNS = {
     # attempt: checks.py reruns a head once when tp could not run its checks (error)
     "checks": {"attempt": "INTEGER"},
     # cleanup.py: when the ticket worktree was removed after its change was seen in production
+    # TOOTHPASTE-601: agent_json = pinned pool agent combo JSON ({tool, model, effort, ultracode}) for this run
     "runs": {
         "removed_at": "TEXT",
         "block_reason": f"TEXT {sql_check_in('block_reason', BlockReason)}",
+        "agent_json": "TEXT",
     },
     # reply: the owner's dashboard answer to a BLOCKED agent; tp dispatch relaunches the agent with it, then clears it
     # check_override(_sha): the owner's reason for approving a head whose tp checks did not pass (only that head commit)

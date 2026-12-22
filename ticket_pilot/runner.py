@@ -44,6 +44,8 @@ CODEX = ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--dange
 CLAUDE = ["claude", "-p", "--dangerously-skip-permissions"]
 HANDLE = re.compile(r"^(\d+) (/.+\.log)$")
 SESSION = re.compile(r"session id: ([0-9a-f-]{36})\s*", re.I)
+CODEX_MODEL = re.compile(r"model:\s*(\S+)\s*", re.I)
+CODEX_EFFORT = re.compile(r"reasoning effort:\s*(\S+)\s*", re.I)
 CODEX_HEADER = re.compile(r"OpenAI Codex v\S+")
 # folders never searched for .env files to copy into a new worktree
 ENV_SKIP_DIRS = {"node_modules", ".git", "dist", "build", ".next", ".turbo", ".venv", "venv", "vendor", "coverage", ".cache"}
@@ -632,45 +634,56 @@ def codex_json_session(log: Path) -> str | None:
     return None
 
 
-def codex_header_session(log: Path) -> str | None:
-    """The session id in the header `codex exec` prints on stderr: <log>.err when stderr was split (the log is
-    then the answer, never searched), else the log after the worktree setup output. Only the first header block
-    counts ("OpenAI Codex v..." then "--------", "key: value" lines, "--------"), so an id quoted in setup output,
-    the prompt, or the answer is never taken for the execution's own. A log whose setup marker has no launch token
-    (written before it existed) gives None: its setup output may hold another Codex session's header."""
+def codex_header_fields(log: Path) -> dict[str, str]:
+    """Parse session/model/effort from the first `codex exec` stderr header block.
+
+    Reads <log>.err when stderr was split (the log is then the answer, never searched), else <log> after the
+    tokenized worktree setup output. Only the first header block counts ("OpenAI Codex v..." then "--------",
+    "key: value" lines, "--------"), so values quoted in setup output, the prompt, or the answer are ignored.
+    A log whose setup marker has no launch token gives {} (setup end is ambiguous).
+    """
     err = Path(f"{log}.err")
     try:
         with open(err if err.exists() else log, errors="replace") as fh:
             first = fh.readline()
             if not (m := SETUP_START.fullmatch(first.rstrip("\n"))):
-                return _codex_header_from(fh, first)
-            if not m.group(1):  # logs from before the token: setup end is ambiguous, so no recovery (None)
-                return None
+                return _codex_header_fields_from(fh, first)
+            if not m.group(1):  # logs from before the token: setup end is ambiguous, so no recovery
+                return {}
             end = f"--- agent ({m.group(1)})"  # the setup ends only at the marker carrying this launch's token
             while line := fh.readline():
                 if line.rstrip("\n") == end:
-                    return _codex_header_from(fh, fh.readline())
+                    return _codex_header_fields_from(fh, fh.readline())
     except OSError:
         pass
-    return None
+    return {}
 
 
-def _codex_header_from(fh, first: str) -> str | None:
-    """The session id of the Codex header block starting at the line `first` (stderr warnings may precede it: the
-    header is the first "OpenAI Codex" line within 200 lines) and continuing in fh."""
+def _codex_header_fields_from(fh, first: str) -> dict[str, str]:
+    """Parse session/model/effort from the Codex header block starting at `first` and continuing in `fh`."""
     for _ in range(200):
         if not first or CODEX_HEADER.match(first):
             break
         first = fh.readline()
     if not first or not CODEX_HEADER.match(first) or fh.readline().rstrip("\n") != "--------":
-        return None
+        return {}
+    fields: dict[str, str] = {}
     for _ in range(50):
         line = fh.readline().rstrip("\n")
         if not line or line == "--------":
-            return None
+            break
         if m := SESSION.fullmatch(line):
-            return m.group(1)
-    return None
+            fields.setdefault("session", m.group(1))
+        elif m := CODEX_MODEL.fullmatch(line):
+            fields.setdefault("model", m.group(1))
+        elif m := CODEX_EFFORT.fullmatch(line):
+            fields.setdefault("effort", m.group(1))
+    return fields
+
+
+def codex_header_session(log: Path) -> str | None:
+    """The session id in the header `codex exec` prints on stderr."""
+    return codex_header_fields(log).get("session")
 
 
 def resume_cmd(handle: str | None) -> str | None:

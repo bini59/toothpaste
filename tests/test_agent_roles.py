@@ -8,8 +8,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import accounts, automation, config as G, runner
+from ticket_pilot import accounts, agent_env, automation, config as G, runner, runtime
 from ticket_pilot.storage import config_io
+from ticket_pilot.storage.db import db
 
 
 def st(**kw):
@@ -105,6 +106,162 @@ class ValidateTest(unittest.TestCase):
         # ultracode needs claude: the repo has no tool, the work card says claude, the global agent is codex
         self.assertEqual(self.errors({"work": {"tool": "claude"}}, {"ultracode": True}), [])
         self.assertTrue(self.errors({}, {"ultracode": True}))
+
+
+class ModelPoolTest(unittest.TestCase):
+    SAMPLE_POOL = [
+        {"tool": "claude", "model": "opus", "effort": "medium", "ultracode": False},
+        {"tool": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+        {"tool": "agy", "model": "gemini-helium-high"},
+    ]
+
+    def errors(self, agents, repo_agent=None):
+        doc = config_io.effective_config({
+            "settings": {"agents": agents},
+            "project_map": {"repos": {"r": {"path": "/tmp", "agent": repo_agent}} if repo_agent else {}},
+        })
+        with mock.patch.object(G, "agent_models", lambda: {"codex": [], "claude": []}):
+            return [e for e in G.validate(doc) if "agent" in e]
+
+    def test_work_and_review_pool_validation_accepts_valid_configs(self):
+        self.assertEqual(self.errors({
+            "work": {"mode": "pool", "pool": self.SAMPLE_POOL},
+            "review": {"mode": "pool", "pool": [
+                {"tool": "claude", "model": "opus", "ultracode": False},
+                {"tool": "claude", "model": "opus", "ultracode": True},
+            ]},
+        }), [])
+        # Single mode with preserved pool (including empty list) is valid
+        self.assertEqual(self.errors({
+            "work": {"tool": "claude", "model": "opus", "mode": "single", "pool": self.SAMPLE_POOL},
+            "review": {"mode": "single", "pool": []},
+        }), [])
+        # Pool omitted mode behaves like single mode and preserves pool
+        self.assertEqual(self.errors({
+            "work": {"tool": "codex", "pool": self.SAMPLE_POOL},
+        }), [])
+
+    def test_pool_validation_rejects_invalid_configs(self):
+        cases = [
+            # Non-pool roles reject mode/pool
+            ({"check": {"mode": "pool", "pool": self.SAMPLE_POOL}}, None, "global.agents.check.mode"),
+            ({"chat": {"mode": "pool", "pool": self.SAMPLE_POOL}}, None, "global.agents.chat.mode"),
+            ({"check": {"mode": "single"}}, None, "global.agents.check.mode"),
+            ({"chat": {"pool": self.SAMPLE_POOL}}, None, "global.agents.chat.pool"),
+            ({}, {"mode": "pool", "pool": self.SAMPLE_POOL}, "repo.r.agent.mode"),
+            ({}, {"pool": self.SAMPLE_POOL}, "repo.r.agent.pool"),
+            # Invalid mode / empty or missing pool
+            ({"work": {"mode": "random", "pool": self.SAMPLE_POOL}}, None, "global.agents.work.mode"),
+            ({"work": {"mode": "pool"}}, None, "global.agents.work.pool"),
+            ({"work": {"mode": "pool", "pool": None}}, None, "global.agents.work.pool"),
+            ({"work": {"mode": "pool", "pool": []}}, None, "global.agents.work.pool"),
+            ({"work": {"mode": "pool", "pool": "codex"}}, None, "global.agents.work.pool"),
+            # Invalid pool item shapes/fields
+            ({"work": {"mode": "pool", "pool": ["claude"]}}, None, "global.agents.work.pool[0]"),
+            ({"work": {"mode": "pool", "pool": [{"model": "opus"}]}}, None, "global.agents.work.pool[0].tool"),
+            ({"work": {"mode": "pool", "pool": [{"tool": None, "model": "opus"}]}}, None, "global.agents.work.pool[0].tool"),
+            ({"work": {"mode": "pool", "pool": [{"tool": "gemini", "model": "x"}]}}, None, "global.agents.work.pool[0].tool"),
+            ({"work": {"mode": "pool", "pool": [{"tool": "claude", "model": ""}]}}, None, "global.agents.work.pool[0].model"),
+            ({"work": {"mode": "pool", "pool": [{"tool": "claude", "model": "bad name"}]}}, None, "global.agents.work.pool[0].model"),
+            ({"work": {"mode": "pool", "pool": [{"tool": "claude", "effort": "ultra"}]}}, None, "global.agents.work.pool[0].effort"),
+            ({"work": {"mode": "pool", "pool": [{"tool": "agy", "model": "gemini-helium-high", "effort": "low"}]}},
+             None, "global.agents.work.pool[0].effort"),
+            ({"work": {"mode": "pool", "pool": [{"tool": "codex", "ultracode": True}]}},
+             None, "global.agents.work.pool[0].ultracode"),
+            ({"work": {"mode": "pool", "pool": [{"tool": "agy", "ultracode": True}]}},
+             None, "global.agents.work.pool[0].ultracode"),
+            ({"work": {"mode": "pool", "pool": [{"tool": "claude", "ultracode": 1}]}},
+             None, "global.agents.work.pool[0].ultracode"),
+            ({"work": {"mode": "pool", "pool": [{"tool": "claude", "model": "opus", "weight": 2}]}},
+             None, "weight"),
+            ({"work": {"mode": "pool", "pool": [{"tool": "claude", "model": "opus", "unknown": 1}]}},
+             None, "unknown"),
+            # Duplicates (exact, implicit ultracode=False, implicit effort=None, agy pinned effort)
+            ({"work": {"mode": "pool", "pool": [
+                {"tool": "claude", "model": "opus", "effort": "medium"},
+                {"tool": "claude", "model": "opus", "effort": "medium", "ultracode": False},
+            ]}}, None, "중복"),
+            ({"review": {"mode": "pool", "pool": [
+                {"tool": "codex", "model": "gpt-6.2-sol"},
+                {"tool": "codex", "model": "gpt-6.2-sol", "effort": None},
+            ]}}, None, "중복"),
+            ({"work": {"mode": "pool", "pool": [
+                {"tool": "agy", "model": "gemini-helium-high"},
+                {"tool": "agy", "model": "gemini-helium-high", "effort": "high"},
+            ]}}, None, "중복"),
+            # Duplicates are rejected even when mode is single so toggling back to pool stays safe
+            ({"work": {"mode": "single", "pool": [
+                {"tool": "codex", "model": "gpt-6.2-sol"},
+                {"tool": "codex", "model": "gpt-6.2-sol"},
+            ]}}, None, "중복"),
+        ]
+        for agents, repo_agent, needle in cases:
+            with self.subTest(agents=agents, repo_agent=repo_agent, needle=needle):
+                errs = self.errors(agents, repo_agent=repo_agent)
+                self.assertTrue(any(needle in e for e in errs), f"expected {needle!r} in {errs}")
+
+    def test_pool_candidates_and_deterministic_resolve_compat(self):
+        s = st(agent="codex", agents={
+            "work": {"mode": "pool", "pool": self.SAMPLE_POOL},
+            "review": {"tool": "claude", "model": "sonnet", "mode": "single", "pool": self.SAMPLE_POOL},
+            "check": {"mode": "pool", "pool": self.SAMPLE_POOL},  # ignored even if injected bypassing validation
+        })
+        self.assertEqual(agent_env.pool_candidates(None, "work", s), [
+            {"tool": "claude", "model": "opus", "effort": "medium", "ultracode": False},
+            {"tool": "codex", "model": "gpt-6.2-sol", "effort": "high", "ultracode": False},
+            {"tool": "agy", "model": "gemini-helium-high", "effort": None, "ultracode": False},
+        ])
+        # Empty repo override still uses pool
+        self.assertEqual(len(agent_env.pool_candidates({"model": None, "ultracode": False}, "work", s)), 3)
+        # Non-empty repo override disables pool
+        self.assertEqual(agent_env.pool_candidates({"effort": "low"}, "work", s), [])
+        # Single mode and non-pool roles return []
+        self.assertEqual(agent_env.pool_candidates(None, "review", s), [])
+        self.assertEqual(agent_env.pool_candidates(None, "check", s), [])
+        self.assertEqual(agent_env.pool_candidates(None, "chat", s), [])
+        # resolve_with_sources remains deterministic using card single fields or global.agent
+        vals, srcs = agent_env.resolve_with_sources(None, "work", s)
+        self.assertEqual(vals, {"tool": "codex", "model": None, "effort": None, "ultracode": False})
+        self.assertEqual(srcs, {"tool": "global", "model": "cli", "effort": "cli", "ultracode": "cli"})
+        # describe/format_agent stay compatible
+        self.assertEqual(agent_env.format_agent(
+            {"tool": "claude", "model": "opus", "effort": "high", "ultracode": True}
+        ), "claude opus/high ultracode")
+        self.assertEqual(agent_env.format_agent({"tool": "codex", "model": None, "effort": None, "ultracode": False}),
+                         "codex")
+
+    def test_single_pool_toggle_preserves_pool_and_export_import_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "tp.db"
+            with mock.patch.object(runtime, "DB_PATH", db_path), \
+                    mock.patch.object(G, "agent_models", lambda: {"codex": [], "claude": []}):
+                con = db()
+                try:
+                    # 1. Save work pool
+                    G.set_path("global.agents.work", {"mode": "pool", "pool": self.SAMPLE_POOL}, actor="cli")
+                    self.assertEqual(G.get("global.agents.work"), {"mode": "pool", "pool": self.SAMPLE_POOL})
+
+                    # 2. Switch to single while keeping pool
+                    G.set_path("global.agents.work.mode", "single", actor="cli")
+                    self.assertEqual(G.get("global.agents.work"), {"mode": "single", "pool": self.SAMPLE_POOL})
+
+                    # 3. Export -> reset -> import roundtrip
+                    exported = G.export()
+                    self.assertEqual(exported["settings"]["agents"]["work"],
+                                     {"mode": "single", "pool": self.SAMPLE_POOL})
+
+                    G.set_path("global.agents.work", {"tool": "codex"}, actor="cli")
+                    self.assertEqual(G.get("global.agents.work"), {"tool": "codex"})
+
+                    G.import_doc(exported, actor="cli")
+                    self.assertEqual(G.get("global.agents.work"), {"mode": "single", "pool": self.SAMPLE_POOL})
+
+                    # 4. Switch back to pool without re-entering candidates
+                    G.set_path("global.agents.work.mode", "pool", actor="cli")
+                    self.assertEqual(G.get("global.agents.work"), {"mode": "pool", "pool": self.SAMPLE_POOL})
+                finally:
+                    con.close()
+                    config_io.config_cache_clear()
 
 
 class AccountsTest(unittest.TestCase):

@@ -9,7 +9,7 @@ import type {
   AgentModel, CheckCmd, CheckStatus, ConfigState, DeployRule, GardenInterval, GardenMode, GardenScope, RepoConf, RepoGardenConf,
   RepoInfo, State, TrialRun,
 } from "../../types";
-import { AgentFields } from "./AgentFields";
+import { AgentFields, hasAgentOverride } from "./AgentFields";
 import { AgentInstructions, type InstructionFileEditor } from "./AgentInstructions";
 import { AgentPreview } from "./AgentPreview";
 import { Block, Check, CheckRow, Key, Row, Section, areaCls, inputCls, numCls, selectCls } from "./Form";
@@ -146,15 +146,41 @@ function AgentSection({ d, set, c, agentModels, modelsLoading, modelsError, agyN
   agyNeonReason: string | null; onRefreshModels: () => void;
 }) {
   const g = c.config.global;
-  const work = g.agents?.work?.tool ? { label: "전역 투입 카드", tool: g.agents.work.tool } : { label: "전역 설정", tool: String(g.agent || "codex") };
+  const globalWork = g.agents?.work;
+  const workPoolCount = globalWork?.mode === "pool" && Array.isArray(globalWork.pool) ? globalWork.pool.length : 0;
+  const overridden = hasAgentOverride(d.agent);
+  const work = workPoolCount > 0 && !overridden
+    ? { label: "전역 투입 카드", tool: globalWork?.tool || String(g.agent || "codex"), poolCount: workPoolCount }
+    : globalWork?.tool
+      ? { label: "전역 투입 카드", tool: globalWork.tool }
+      : { label: "전역 설정", tool: String(g.agent || "codex") };
   return (
     <div className="flex flex-col gap-4">
       <Section title="에이전트" desc="새로 투입하는 티켓과 수정·충돌·답장 재실행에 적용돼요. 이미 돌고 있는 에이전트는 그대로 둬요. 비우면 전역 설정 > 에이전트의 투입 카드를 따라요."
         aside={<Button size="sm" variant="secondary" onClick={onRefreshModels} loading={modelsLoading}><RefreshCw className="h-4 w-4" /> 모델 새로고침</Button>}>
+        {workPoolCount > 0 && (
+          <Block>
+            <p
+              role="status"
+              className={cn(
+                "rounded-lg border p-3 text-xs leading-relaxed",
+                overridden
+                  ? "border-warning-200 bg-warning-50 text-warning-800"
+                  : "border-info-200 bg-info-50 text-info-800",
+              )}
+            >
+              {overridden ? (
+                <>이 레포에 오버라이드가 설정돼 전역 투입 카드의 <strong>랜덤 풀 ({workPoolCount}개)</strong> 대신 아래 단일 설정이 우선 적용돼요. 모두 비우면 다시 전역 랜덤 풀을 따라요.</>
+              ) : (
+                <>전역 투입 카드가 <strong>랜덤 풀 ({workPoolCount}개)</strong> 모드예요. 아래 항목을 비워 두면 작업마다 풀 후보 중 균등 랜덤으로 선택해요.</>
+              )}
+            </p>
+          </Block>
+        )}
         <AgentFields a={d.agent || {}} c={c} inherit={work} agentModels={agentModels} modelsLoading={modelsLoading}
           modelsError={modelsError} agyNeonReason={agyNeonReason} onChange={(v) => set((x) => void (x.agent = v))} />
       </Section>
-      <AgentPreview draft={{ agent: g.agent, agents: g.agents?.work ? { work: g.agents.work } : {}, repo_agent: d.agent ?? null }} />
+      <AgentPreview draft={{ agent: g.agent, agents: globalWork ? { work: globalWork } : {}, repo_agent: d.agent ?? null }} />
     </div>
   );
 }

@@ -3,6 +3,7 @@ for settings()/repo_rules()/project_map()/repo_checks(), validation, history + b
 Run: python3 -m unittest discover tests"""
 import copy
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -601,6 +602,159 @@ class ConfigTest(unittest.TestCase):
                 with self.assertRaises(G.ConfigError) as ctx:
                     G.set_path(key, bad)
                 self.assertTrue(any(key in e for e in ctx.exception.errors), ctx.exception.errors)
+
+
+class ClaudeModelsCatalogTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tp-claude-cat-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(G.clear_models_cache)
+        G.clear_models_cache()
+
+    def _write_catalog(self, config_dir: Path, name: str, payload: object) -> Path:
+        cat_dir = config_dir / "cache" / "model-catalog"
+        cat_dir.mkdir(parents=True, exist_ok=True)
+        path = cat_dir / name
+        path.write_text(payload if isinstance(payload, str) else json.dumps(payload), encoding="utf-8")
+        return path
+
+    def test_reads_latest_catalog_orders_main_aliases_overflow_and_respects_env(self):
+        cfg_dir = self.tmp / "claude-a"
+        # Older valid file
+        self._write_catalog(
+            cfg_dir,
+            "old-cc.json",
+            {
+                "fetchedAt": 1000,
+                "catalog": {"config": {"models": [
+                    {"id": "claude-opus-5-0", "name": "Opus 5.0", "section": "main",
+                     "runtime": {"family": "opus", "effort_levels": ["low", "high"], "default_effort": "high"}},
+                ]}},
+            },
+        )
+        # Newer badges file (must be ignored)
+        self._write_catalog(
+            cfg_dir,
+            "zzz-cc.badges.json",
+            {
+                "fetchedAt": 99999,
+                "catalog": {"config": {"models": [
+                    {"id": "should-ignore", "name": "Ignore", "section": "main"},
+                ]}},
+            },
+        )
+        # Newer corrupt file (must be skipped in favor of latest valid file)
+        self._write_catalog(cfg_dir, "corrupt-cc.json", "{not json")
+        # Non-finite fetchedAt must not outrank valid numeric timestamps
+        self._write_catalog(
+            cfg_dir,
+            "inf-cc.json",
+            {
+                "fetchedAt": "Infinity",
+                "catalog": {"config": {"models": [
+                    {"id": "claude-opus-inf", "name": "Opus Inf", "section": "main"},
+                ]}},
+            },
+        )
+        # Latest valid file
+        self._write_catalog(
+            cfg_dir,
+            "latest-cc.json",
+            {
+                "fetchedAt": 5000,
+                "catalog": {
+                    "config": {
+                        "models": [
+                            {"id": "claude-opus-4-6", "name": "Opus 4.6", "section": "overflow",
+                             "runtime": {"family": "opus", "effort_levels": ["low", "medium", "high", "max"], "default_effort": "high"}},
+                            {"id": "claude-opus-5-5", "name": "Opus 5.5", "section": "main",
+                             "runtime": {"family": "opus", "effort_levels": ["low", "medium", "high", "xhigh", "max"], "default_effort": "medium"}},
+                            {"id": "claude-fable-5-2", "name": "Fable 5.2", "section": "main",
+                             "runtime": {"family": "fable", "effort_levels": ["low", "medium", "high", "xhigh", "max"], "default_effort": "medium"}},
+                            {"id": "claude-sonnet-5-5", "name": "Sonnet 5.5", "section": "main",
+                             "runtime": {"family": "sonnet", "effort_levels": ["low", "medium", "high", "xhigh", "max"], "default_effort": "medium"}},
+                            {"id": "claude-haiku-4-5-20251001", "name": "Haiku 4.5", "section": "overflow",
+                             "runtime": {"family": "haiku"}},
+                            {"id": "claude-haiku-5-5", "name": "Haiku 5.5", "section": "main",
+                             "runtime": {"family": "haiku", "effort_levels": ["low", "medium", "high"], "default_effort": "invalid"}},
+                        ],
+                        "provider_alias_targets": {
+                            "opus": {"default": "claude-opus-5-5"},
+                            "fable": {"default": "claude-fable-5-2"},
+                        },
+                    }
+                },
+            },
+        )
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg_dir)}):
+            models = G.claude_models()
+            ids = [m["id"] for m in models]
+            self.assertEqual(ids, [
+                "claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5",
+                "opus", "sonnet", "fable", "haiku",
+                "claude-opus-4-6", "claude-haiku-4-5-20251001",
+            ])
+            by_id = {m["id"]: m for m in models}
+            self.assertEqual(by_id["claude-opus-5-5"]["name"], "Opus 5.5")
+            self.assertEqual(by_id["claude-opus-5-5"]["default_effort"], "medium")
+            self.assertEqual(by_id["claude-haiku-5-5"]["default_effort"], None)
+            self.assertEqual(by_id["claude-haiku-5-5"]["efforts"], ["low", "medium", "high"])
+            self.assertEqual(by_id["claude-haiku-4-5-20251001"]["efforts"], list(G.AGENT_EFFORTS["claude"]))
+            self.assertEqual(by_id["claude-haiku-4-5-20251001"]["default_effort"], None)
+            self.assertEqual(by_id["claude-opus-4-6"]["efforts"], ["low", "medium", "high", "max"])
+            # Alias labels come from provider_alias_targets or runtime.family fallback.
+            self.assertEqual(by_id["opus"]["name"], "Opus (최신 · 5.5)")
+            self.assertEqual(by_id["fable"]["name"], "Fable (최신 · 5.2)")
+            self.assertEqual(by_id["sonnet"]["name"], "Sonnet (최신 · 5.5)")
+            self.assertEqual(by_id["haiku"]["name"], "Haiku (최신 · 5.5)")
+            self.assertEqual(by_id["haiku"]["efforts"], ["low", "medium", "high"])
+
+            # agent_models() wires claude_models() and config validation accepts both versioned IDs and aliases.
+            with mock.patch.object(G, "codex_models", return_value=[]):
+                am = G.agent_models()
+                self.assertEqual(am["claude"][0]["id"], "claude-opus-5-5")
+                self.assertEqual(G._agent_conf_errors("global.agents.work", {"tool": "claude", "model": "opus", "effort": "high"}, "claude"), [])
+                self.assertEqual(G._agent_conf_errors("global.agents.work", {"tool": "claude", "model": "claude-opus-4-6", "effort": "max"}, "claude"), [])
+                self.assertTrue(G._agent_conf_errors("global.agents.work", {"tool": "claude", "model": "claude-opus-4-6", "effort": "xhigh"}, "claude"))
+
+        # Switching CLAUDE_CONFIG_DIR to an empty dir invalidates cache and falls back to CLAUDE_MODELS.
+        empty_dir = self.tmp / "claude-empty"
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(empty_dir)}):
+            fallback = G.claude_models()
+            self.assertEqual([m["id"] for m in fallback], [m["id"] for m in G.CLAUDE_MODELS])
+            self.assertEqual([m["name"] for m in fallback], [m["name"] for m in G.CLAUDE_MODELS])
+            self.assertTrue(all(m["efforts"] == list(G.AGENT_EFFORTS["claude"]) for m in fallback))
+
+    def test_falls_back_when_catalog_missing_or_corrupt(self):
+        cfg_dir = self.tmp / "claude-bad"
+        self._write_catalog(cfg_dir, "bad-cc.json", "{broken")
+        self._write_catalog(cfg_dir, "empty-cc.json", {"fetchedAt": 10, "catalog": {"config": {"models": []}}})
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg_dir)}):
+            models = G.claude_models(refresh=True)
+            self.assertEqual([m["id"] for m in models], [m["id"] for m in G.CLAUDE_MODELS])
+            self.assertTrue(all(m["default_effort"] is None for m in models))
+
+    def test_cache_ttl_and_refresh(self):
+        cfg_dir = self.tmp / "claude-cache"
+        cat_path = self._write_catalog(
+            cfg_dir,
+            "a-cc.json",
+            {"fetchedAt": 1, "catalog": {"config": {"models": [
+                {"id": "claude-opus-5-4", "name": "Opus 5.4", "section": "main", "runtime": {"family": "opus"}},
+            ]}}},
+        )
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg_dir)}):
+            self.assertEqual(G.claude_models()[0]["id"], "claude-opus-5-4")
+            cat_path.write_text(json.dumps({
+                "fetchedAt": 2,
+                "catalog": {"config": {"models": [
+                    {"id": "claude-opus-5-5", "name": "Opus 5.5", "section": "main", "runtime": {"family": "opus"}},
+                ]}},
+            }), encoding="utf-8")
+            # Cached hit still returns 5.4
+            self.assertEqual(G.claude_models()[0]["id"], "claude-opus-5-4")
+            # refresh=True reloads 5.5
+            self.assertEqual(G.claude_models(refresh=True)[0]["id"], "claude-opus-5-5")
 
 
 if __name__ == "__main__":

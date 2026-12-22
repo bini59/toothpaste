@@ -25,6 +25,97 @@ pub const BUILDER_EDIT_EXAMPLES: &[&str] = &[
     "프롬프트에 간결한 체크리스트 요약 형식을 추가해 줘",
 ];
 
+pub const AGENT_MODE_SINGLE: &str = "single";
+pub const AGENT_MODE_POOL: &str = "pool";
+pub const AGENT_POOL_ROLES: [&str; 2] = ["work", "review"];
+
+pub fn role_supports_agent_pool(role: &str) -> bool {
+    AGENT_POOL_ROLES.contains(&role)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentPoolEntry {
+    pub tool: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ultracode: Option<bool>,
+}
+
+impl AgentPoolEntry {
+    /// Return a trimmed copy, or `None` if `tool` is blank.
+    /// `ultracode` is only kept when `tool == "claude"` and `true`.
+    pub fn normalized(&self) -> Option<Self> {
+        let tool = self.tool.trim();
+        if tool.is_empty() {
+            return None;
+        }
+        let model = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let effort = self
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let ultracode = if tool == "claude" {
+            self.ultracode.filter(|&v| v)
+        } else {
+            None
+        };
+        Some(Self {
+            tool: tool.to_string(),
+            model,
+            effort,
+            ultracode,
+        })
+    }
+
+    /// Canonical collision-free key for duplicate detection across `(tool, model, effort, ultracode)`.
+    /// Treats omitted `ultracode` and `ultracode: false` as equivalent (and ignores `ultracode` on non-claude tools).
+    pub fn canonical_key(&self) -> String {
+        let tool = self.tool.trim();
+        let model = self.model.as_deref().map(str::trim).unwrap_or("");
+        let effort = self.effort.as_deref().map(str::trim).unwrap_or("");
+        let ultra = if tool == "claude" && self.ultracode.unwrap_or(false) {
+            "1"
+        } else {
+            "0"
+        };
+        format!("{tool}\0{model}\0{effort}\0{ultra}")
+    }
+
+    /// Human-readable summary matching `ChatEffectiveAgent::summary_label`.
+    pub fn summary_label(&self) -> String {
+        let mut parts = Vec::new();
+        let tool = self.tool.trim();
+        if !tool.is_empty() {
+            parts.push(tool);
+        }
+        if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(m);
+        }
+        if let Some(e) = self.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(e);
+        }
+        if tool == "claude" && self.ultracode.unwrap_or(false) {
+            parts.push("ultracode");
+        }
+        if parts.is_empty() {
+            "미지정".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AgentConf {
@@ -36,14 +127,37 @@ pub struct AgentConf {
     pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ultracode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pool: Vec<AgentPoolEntry>,
 }
 
 impl AgentConf {
+    pub fn is_pool_mode(&self) -> bool {
+        self.mode.as_deref().map(str::trim) == Some(AGENT_MODE_POOL)
+    }
+
+    pub fn effective_mode(&self) -> &str {
+        if self.is_pool_mode() {
+            AGENT_MODE_POOL
+        } else {
+            AGENT_MODE_SINGLE
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
+        let has_non_single_mode = self
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|m| !m.is_empty() && m != AGENT_MODE_SINGLE);
         self.tool.as_deref().unwrap_or("").trim().is_empty()
             && self.model.as_deref().unwrap_or("").trim().is_empty()
             && self.effort.as_deref().unwrap_or("").trim().is_empty()
             && !self.ultracode.unwrap_or(false)
+            && !has_non_single_mode
+            && self.pool.is_empty()
     }
 
     /// Return a trimmed copy, or `None` if no fields are set.
@@ -67,16 +181,115 @@ impl AgentConf {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let ultracode = self.ultracode.filter(|&v| v);
+        let mode = self
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let pool: Vec<AgentPoolEntry> = self
+            .pool
+            .iter()
+            .filter_map(AgentPoolEntry::normalized)
+            .collect();
         let out = Self {
             tool,
             model,
             effort,
             ultracode,
+            mode,
+            pool,
         };
         if out.is_empty() { None } else { Some(out) }
     }
 
+    /// Indices of duplicate pool entries (every occurrence after the first with the same canonical key).
+    /// Entries with an empty tool are skipped to match `validate_for_role()`.
+    pub fn duplicate_pool_indices(&self) -> Vec<usize> {
+        let mut seen = std::collections::HashSet::new();
+        let mut dups = Vec::new();
+        for (idx, entry) in self.pool.iter().enumerate() {
+            if entry.tool.trim().is_empty() {
+                continue;
+            }
+            let key = entry.canonical_key();
+            if !seen.insert(key) {
+                dups.push(idx);
+            }
+        }
+        dups
+    }
+
+    /// Human-readable labels for each entry in `pool`.
+    pub fn pool_labels(&self) -> Vec<String> {
+        self.pool.iter().map(AgentPoolEntry::summary_label).collect()
+    }
+
+    /// Client-side validation errors for `global.agents.<role>` pool configuration
+    /// matching the backend `TOOTHPASTE-600` contract.
+    pub fn validate_for_role(&self, role: &str, allowed_agents: &[String]) -> Vec<String> {
+        let mut errors = Vec::new();
+        let prefix = format!("global.agents.{role}");
+
+        if let Some(m) = self.mode.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && m != AGENT_MODE_SINGLE
+            && m != AGENT_MODE_POOL
+        {
+            errors.push(format!("{prefix}.mode: single 또는 pool이어야 해요"));
+        }
+
+        if !role_supports_agent_pool(role) {
+            if self.is_pool_mode() {
+                errors.push(format!("{prefix}.mode: {role} 역할은 랜덤 풀을 지원하지 않아요"));
+            }
+            if !self.pool.is_empty() {
+                errors.push(format!("{prefix}.pool: {role} 역할은 단일 모델만 허용해요"));
+            }
+            return errors;
+        }
+
+        if self.is_pool_mode() && self.pool.is_empty() {
+            errors.push(format!(
+                "{prefix}.pool: 랜덤 풀에는 최소 1개 이상의 모델을 추가해야 해요"
+            ));
+            return errors;
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        for (idx, entry) in self.pool.iter().enumerate() {
+            let item_prefix = format!("{prefix}.pool[{idx}]");
+            let tool = entry.tool.trim();
+            if tool.is_empty() {
+                errors.push(format!("{item_prefix}.tool: 도구를 선택해 주세요"));
+            } else if !allowed_agents.is_empty() && !allowed_agents.iter().any(|a| a == tool) {
+                errors.push(format!(
+                    "{item_prefix}.tool: {} 중 하나여야 해요",
+                    allowed_agents.join(", ")
+                ));
+            }
+            if entry.ultracode.unwrap_or(false) && tool != "claude" {
+                errors.push(format!(
+                    "{item_prefix}.ultracode: claude에서만 켤 수 있어요"
+                ));
+            }
+            if !tool.is_empty() && !seen.insert(entry.canonical_key()) {
+                errors.push(format!(
+                    "{item_prefix}: 중복된 조합이에요 ({})",
+                    entry.summary_label()
+                ));
+            }
+        }
+        errors
+    }
+
     pub fn summary_label(&self) -> String {
+        if self.is_pool_mode() {
+            return if self.pool.is_empty() {
+                "랜덤 풀 (항목 없음)".to_string()
+            } else {
+                format!("랜덤 풀 ({}개 · 균등 랜덤)", self.pool.len())
+            };
+        }
         let mut parts = Vec::new();
         if let Some(t) = self.tool.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             parts.push(t);

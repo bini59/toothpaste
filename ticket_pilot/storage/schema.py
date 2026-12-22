@@ -127,7 +127,8 @@ CREATE TABLE IF NOT EXISTS runs (
   origin TEXT {sql_check_in("origin", RunOrigin)},             -- dispatch | adopt
   created_at TEXT,
   updated_at TEXT,
-  raw_json TEXT
+  raw_json TEXT,
+  agent_json TEXT
 );
 CREATE TABLE IF NOT EXISTS prs (
   url TEXT PRIMARY KEY,
