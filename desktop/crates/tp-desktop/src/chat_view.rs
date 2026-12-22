@@ -1,3 +1,7 @@
+use crate::clarify_card::{
+    ClarifyTarget, ClarifyUiState, render_clarify_card, render_clarify_pending_card,
+    resolve_project_clarify_mode,
+};
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
@@ -30,7 +34,8 @@ use tp_core::{
     HtmlArtifactKind, MarkdownSegment, PROJECT_MEMORY_MAX_CHARS, Project, RequestSeq, RequestSlot,
     RequestToken, ServerProfile, archived_conversations, chat_bubble_alignment,
     encode_hash_segment, filter_and_group_conversations, format_artifact_size, html_artifact_kind,
-    is_html_artifact_attachment, new_chat_repo_path_ok, parse_markdown_segments,
+    is_html_artifact_attachment, new_chat_repo_path_ok, parse_clarify_blocks,
+    parse_clarify_blocks_with_streaming, parse_markdown_segments,
     parse_search_snippet_highlights, profile_web_url, project_supports_new_chat_repo_picker,
     resolve_new_chat_repo,
 };
@@ -407,6 +412,9 @@ pub struct ChatViewState {
     // Independent timeline scroll state & tail-following tracker
     pub timeline_scroll_handle: ScrollHandle,
     pub scroll_tracker: ChatScrollTracker,
+
+    // Interactive clarify question card UI state
+    pub clarify_ui: ClarifyUiState,
 }
 
 impl Drop for ChatViewState {
@@ -722,6 +730,31 @@ impl ChatViewState {
         self.load_older_error = None;
     }
 
+    pub fn is_active_clarify_card_key(&self, card_key: &str) -> bool {
+        if !self.can_send()
+            || self.stopping
+            || self.live_turn.is_some()
+            || self.is_active_sending()
+        {
+            return false;
+        }
+        let Some(thread) = self.thread.as_ref() else {
+            return false;
+        };
+        if thread.busy.is_some() {
+            return false;
+        }
+        let Some(last) = thread.messages.last() else {
+            return false;
+        };
+        if last.role != "assistant" || last.failed || last.text.is_none() {
+            return false;
+        }
+        let conv_scope = self.selected_conversation_id.as_deref().unwrap_or("none");
+        let prefix = format!("project:{conv_scope}:{}:", last.id);
+        card_key.starts_with(&prefix)
+    }
+
     pub fn clear_transient_ui(&mut self) {
         self.renaming_conversation_id = None;
         self.rename_busy = false;
@@ -731,6 +764,7 @@ impl ChatViewState {
         self.attachment_notice = None;
         self.invalidate_artifact_preview_requests();
         self.expanded_artifact_code.clear();
+        self.clarify_ui.reset();
         self.archive_modal_open = false;
         self.agent_picker_open = false;
         self.agent_updating = false;
@@ -1042,6 +1076,7 @@ impl ChatViewState {
         self.image_viewer = None;
         self.attachment_notice = None;
         self.invalidate_artifact_preview_requests();
+        self.clarify_ui.reset();
         let action = self.scroll_tracker.reset();
         self.apply_timeline_scroll_action(action);
     }
@@ -2378,10 +2413,20 @@ fn render_thread_pane(
                     .child("아직 메시지가 없어요. 아래에서 첫 메시지를 보내 보세요."),
             );
         } else {
+            let visible_len = visible_messages.len();
+            let last_thread_msg_id = thread.messages.last().map(|m| m.id);
+            let is_busy_or_sending = has_live_turn
+                || state.is_active_sending()
+                || state.stopping
+                || thread.busy.is_some();
             for (msg_idx, msg) in visible_messages.into_iter().enumerate() {
+                let is_last_message =
+                    msg_idx + 1 == visible_len && last_thread_msg_id == Some(msg.id);
                 timeline_content = timeline_content.child(render_chat_message(
                     msg_idx,
                     msg,
+                    is_last_message,
+                    is_busy_or_sending,
                     state,
                     web_url.as_deref(),
                     theme,
@@ -3413,9 +3458,12 @@ pub(crate) fn should_render_thread_message(msg: &ChatMessage, has_live_turn: boo
     msg.failed || !msg.attachments.is_empty()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_chat_message(
     msg_idx: usize,
     msg: &ChatMessage,
+    is_last_message: bool,
+    is_busy_or_sending: bool,
     state: &ChatViewState,
     web_url: Option<&str>,
     theme: &TpTheme,
@@ -3515,11 +3563,19 @@ fn render_chat_message(
         }
     }
     let has_artifact_card = !artifact_atts.is_empty();
+    let clarify_parsed = (msg.role == "assistant").then(|| parse_clarify_blocks(body_text));
+    let markdown_source = clarify_parsed
+        .as_ref()
+        .map(|p| p.display_markdown.as_str())
+        .unwrap_or(body_text);
+    let has_clarify_card = clarify_parsed
+        .as_ref()
+        .is_some_and(|p| !p.blocks.is_empty());
 
     let mut card = v_flex()
         .min_w_0()
         .max_w(relative(CHAT_BUBBLE_MAX_WIDTH_RATIO))
-        .when(has_artifact_card, |c| c.w_full())
+        .when(has_artifact_card || has_clarify_card, |c| c.w_full())
         .gap_2p5()
         .rounded_xl()
         .border_1()
@@ -3567,17 +3623,44 @@ fn render_chat_message(
                 ),
         );
 
-    card = render_markdown_body(
-        card,
-        state.selected_conversation_id.as_deref().unwrap_or("none"),
-        "chat-msg",
-        msg_idx * 1000,
-        body_text,
-        web_url,
-        theme,
-        copied_code_block_key,
-        cx,
-    );
+    let conv_scope = state.selected_conversation_id.as_deref().unwrap_or("none");
+    if !markdown_source.is_empty() {
+        card = render_markdown_body(
+            card,
+            conv_scope,
+            "chat-msg",
+            msg_idx * 1000,
+            markdown_source,
+            web_url,
+            theme,
+            copied_code_block_key,
+            cx,
+        );
+    }
+
+    if let Some(parsed) = clarify_parsed
+        && !parsed.blocks.is_empty()
+    {
+        let mode = resolve_project_clarify_mode(
+            is_last_message,
+            msg.failed,
+            state.is_viewing_archive(),
+            is_busy_or_sending,
+            state.can_send(),
+        );
+        for (block_idx, block) in parsed.blocks.iter().enumerate() {
+            let card_key = format!("project:{conv_scope}:{}:{block_idx}", msg.id);
+            card = card.child(render_clarify_card(
+                ClarifyTarget::ProjectChat,
+                &card_key,
+                block,
+                mode,
+                &state.clarify_ui,
+                theme,
+                cx,
+            ));
+        }
+    }
 
     if !msg.attachments.is_empty() {
         let image_atts: Vec<&ChatAttachment> = msg.attachments.iter().filter(|a| a.image).collect();
@@ -4272,17 +4355,30 @@ fn render_live_turn_bubble(
                 .child("응답을 생성하고 있어요…"),
         );
     } else {
-        card = render_markdown_body(
-            card,
-            conv_scope,
-            "chat-live",
-            0,
-            &live.text,
-            web_url,
-            theme,
-            copied_code_block_key,
-            cx,
-        );
+        let clarify_parsed = parse_clarify_blocks_with_streaming(&live.text, true);
+        if !clarify_parsed.display_markdown.is_empty() {
+            card = render_markdown_body(
+                card,
+                conv_scope,
+                "chat-live",
+                0,
+                &clarify_parsed.display_markdown,
+                web_url,
+                theme,
+                copied_code_block_key,
+                cx,
+            );
+        }
+        if clarify_parsed.has_pending_block || !clarify_parsed.blocks.is_empty() {
+            card = card.child(render_clarify_pending_card(theme));
+        } else if clarify_parsed.display_markdown.is_empty() {
+            card = card.child(
+                div()
+                    .text_sm()
+                    .text_color(palette.text_muted)
+                    .child("응답을 생성하고 있어요…"),
+            );
+        }
     }
 
     div()
@@ -5493,5 +5589,86 @@ mod tests {
             state.drafts.get(&created_key).map(|d| d.attachments.len()),
             Some(1)
         );
+    }
+
+    #[test]
+    fn clarify_send_preserves_composer_draft_and_resets_clarify_ui_on_profile_switch() {
+        let mut state = ChatViewState::default();
+        let key = ChatDraftKey::conversation("prof-1", "proj-1", "c-1");
+        state.active_draft_key = Some(key.clone());
+        state
+            .drafts
+            .save_composer(key.clone(), "keep draft".to_string(), Vec::new());
+
+        state.drafts.mark_sending(key.clone());
+        assert!(state.is_active_sending());
+        state.drafts.finish_sending(&key);
+        assert!(!state.is_active_sending());
+        assert_eq!(
+            state.drafts.get(&key).map(|d| d.text.as_str()),
+            Some("keep draft")
+        );
+
+        state.clarify_ui.toggle_expanded_inactive("project:c-1:10:0");
+        assert!(state.clarify_ui.is_expanded_inactive("project:c-1:10:0"));
+        state.reset_for_profile_switch();
+        assert!(!state.clarify_ui.is_expanded_inactive("project:c-1:10:0"));
+    }
+
+    #[test]
+    fn project_is_active_clarify_card_key_rejects_stale_cross_conv_busy_and_archive() {
+        let mut state = ChatViewState::default();
+        state.selected_project_id = Some("proj-1".to_string());
+        state.selected_conversation_id = Some("c-1".to_string());
+        state.main_conversation_id = Some("c-1".to_string());
+        state.thread = Some(ChatMessagesResponse {
+            conversation: Conversation {
+                id: "c-1".to_string(),
+                is_main: true,
+                ..Conversation::default()
+            },
+            messages: vec![
+                ChatMessage {
+                    id: 1,
+                    role: "user".to_string(),
+                    text: Some("hi".to_string()),
+                    ..ChatMessage::default()
+                },
+                ChatMessage {
+                    id: 2,
+                    role: "assistant".to_string(),
+                    text: Some("```clarify\n{}\n```".to_string()),
+                    ..ChatMessage::default()
+                },
+            ],
+            busy: None,
+            ..ChatMessagesResponse::default()
+        });
+
+        assert!(state.is_active_clarify_card_key("project:c-1:2:0"));
+        assert!(!state.is_active_clarify_card_key("project:c-1:1:0"));
+        assert!(!state.is_active_clarify_card_key("project:c-other:2:0"));
+
+        // Busy or stopping -> rejected
+        state.stopping = true;
+        assert!(!state.is_active_clarify_card_key("project:c-1:2:0"));
+        state.stopping = false;
+        state.thread.as_mut().unwrap().busy = Some(tp_core::ChatBusyProgress::default());
+        assert!(!state.is_active_clarify_card_key("project:c-1:2:0"));
+        state.thread.as_mut().unwrap().busy = None;
+
+        // Archive -> rejected
+        state.thread.as_mut().unwrap().conversation.is_main = false;
+        assert!(!state.is_active_clarify_card_key("project:c-1:2:0"));
+        state.thread.as_mut().unwrap().conversation.is_main = true;
+
+        // User reply appended -> previous assistant card rejected
+        state.thread.as_mut().unwrap().messages.push(ChatMessage {
+            id: 3,
+            role: "user".to_string(),
+            text: Some("- Q: A".to_string()),
+            ..ChatMessage::default()
+        });
+        assert!(!state.is_active_clarify_card_key("project:c-1:2:0"));
     }
 }

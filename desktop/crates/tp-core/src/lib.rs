@@ -2,6 +2,7 @@ pub mod automations;
 pub mod board;
 pub mod capabilities;
 pub mod chat;
+pub mod clarify;
 pub mod client;
 pub mod error;
 pub mod gardener;
@@ -77,6 +78,12 @@ pub use chat::{
     merge_latest_thread, merge_older_thread_page, new_chat_repo_path_ok, parse_btw_command,
     parse_markdown_segments, parse_search_snippet_highlights, plan_chat_thread_sync,
     project_supports_new_chat_repo_picker, resolve_new_chat_repo, validate_draft_attachments,
+};
+pub use clarify::{
+    ClarifyBlock, ClarifyOption, ClarifyQuestion, ClarifyQuestionSelection, ClarifySelectionState,
+    DEFAULT_CLARIFY_TITLE, MAX_CLARIFY_OPTIONS, MAX_CLARIFY_QUESTIONS, MIN_CLARIFY_OPTIONS,
+    MIN_CLARIFY_QUESTIONS, ParsedClarifyMarkdown, format_clarify_answers, parse_clarify_blocks,
+    parse_clarify_blocks_with_streaming, parse_clarify_object,
 };
 pub use client::TpClient;
 pub use error::CoreError;

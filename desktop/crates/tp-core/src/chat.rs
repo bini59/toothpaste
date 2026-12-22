@@ -829,6 +829,11 @@ impl ChatDraftStore {
         self.in_flight_sends.insert(key);
     }
 
+    /// Clear only the in-flight send marker without modifying any saved composer draft.
+    pub fn finish_sending(&mut self, key: &ChatDraftKey) {
+        self.in_flight_sends.remove(key);
+    }
+
     pub fn is_sending(&self, key: &ChatDraftKey) -> bool {
         self.in_flight_sends.contains(key)
     }

@@ -2552,6 +2552,7 @@ impl DesktopShell {
                 match result {
                     Ok(res) => {
                         self.chat_state.send_error = None;
+                        self.chat_state.clarify_ui.reset();
                         self.chat_state.main_conversation_id = Some(res.id.clone());
                         self.chat_state.reset_notice =
                             Some("새 주제로 전환했어요. 다음 메시지부터 새 세션으로 이어집니다.".to_string());
@@ -7418,6 +7419,77 @@ impl DesktopShell {
             self.chat_state.drafts.set_selected_agent(key, next_agent);
             self.chat_state.agent_error = None;
         }
+        cx.notify();
+    }
+
+    pub(crate) fn send_project_chat_clarify_answer(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_active_chat_draft_state(cx);
+        self.sync_pending_chat_composer(window, cx);
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty()
+            || !self.chat_state.can_send()
+            || self.chat_state.stopping
+            || self
+                .chat_state
+                .thread
+                .as_ref()
+                .is_some_and(|t| t.busy.is_some())
+        {
+            return;
+        }
+        let Some(project_id) = self.chat_state.selected_project_id.clone() else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let Some(cid) = self
+            .chat_state
+            .selected_conversation_id
+            .clone()
+            .or_else(|| self.chat_state.main_conversation_id.clone())
+        else {
+            return;
+        };
+        let send_key = ChatDraftKey::conversation(&profile_id, &project_id, &cid);
+        self.chat_state.active_draft_key = Some(send_key.clone());
+        self.chat_state.drafts.mark_sending(send_key.clone());
+        self.chat_state.send_error = None;
+        self.chat_state.agent_picker_open = false;
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<i64, String>>();
+        let cid_req = cid.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .send_chat_message(&cid_req, &trimmed, &[])
+                .await
+                .map(|r| r.turn)
+                .map_err(|e| e.to_string());
+            let _ = done_tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = done_rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.chat_state.drafts.finish_sending(&send_key);
+                shell.handle_async_event(
+                    ShellAsyncEvent::ChatSendDone {
+                        profile_id,
+                        conversation_id: cid,
+                        result: res,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
         cx.notify();
     }
 

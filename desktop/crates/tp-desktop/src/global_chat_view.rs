@@ -1,3 +1,7 @@
+use crate::clarify_card::{
+    ClarifyTarget, ClarifyUiState, render_clarify_card, render_clarify_pending_card,
+    resolve_global_clarify_mode,
+};
 use crate::shell::{DesktopShell, ProjectTab, SettingsCallback, ShellAsyncEvent};
 use crate::theme::TpTheme;
 use crate::ui::{PillTone, format_relative_time, pill_badge, text_badge_size, text_secondary_size};
@@ -23,7 +27,8 @@ use tp_core::{
     GLOBAL_CHAT_MAX_TEXT, GlobalChatConversation, GlobalChatMessagesResponse,
     GlobalChatStreamEvent, GlobalChatStreamDone, MarkdownSegment, ProjectDraft, RequestSlot,
     RequestToken, apply_done_to_global_thread, apply_global_stream_event_to_live_turn,
-    canonical_draft_key, parse_markdown_segments, parse_project_draft_blocks,
+    canonical_draft_key, parse_clarify_blocks, parse_clarify_blocks_with_streaming,
+    parse_markdown_segments, parse_project_draft_blocks,
     resolve_deleted_global_conversation_fallback, resolve_global_draft, summarize_project_draft,
     upsert_global_conversation,
 };
@@ -69,6 +74,7 @@ pub struct GlobalChatViewState {
 
     pub saved_project_banner: Option<(String, String)>,
     pub timeline_scroll: ScrollHandle,
+    pub clarify_ui: ClarifyUiState,
 }
 
 impl Default for GlobalChatViewState {
@@ -96,6 +102,7 @@ impl Default for GlobalChatViewState {
             expanded_draft_json: HashSet::new(),
             saved_project_banner: None,
             timeline_scroll: ScrollHandle::new(),
+            clarify_ui: ClarifyUiState::default(),
         }
     }
 }
@@ -143,8 +150,32 @@ impl GlobalChatViewState {
             let chat_copy = thread.chat.clone();
             self.conversations = upsert_global_conversation(&self.conversations, chat_copy);
         }
+        self.clarify_ui.clear_custom_inputs();
         self.scroll_to_bottom();
         true
+    }
+
+    pub fn is_active_clarify_card_key(&self, card_key: &str) -> bool {
+        if self.sending
+            || self.is_busy()
+            || self.live_turn.is_some()
+            || self.pending_user_text.is_some()
+            || self.stopping
+        {
+            return false;
+        }
+        let Some(thread) = self.active_thread() else {
+            return false;
+        };
+        let Some(last) = thread.messages.last() else {
+            return false;
+        };
+        if last.role != "assistant" || last.failed || last.text.is_none() {
+            return false;
+        }
+        let conv_scope = self.selected_id.as_deref().unwrap_or("none");
+        let prefix = format!("global:{conv_scope}:{}:", last.id);
+        card_key.starts_with(&prefix)
     }
 
     pub fn active_thread(&self) -> Option<&GlobalChatMessagesResponse> {
@@ -182,6 +213,7 @@ impl GlobalChatViewState {
         self.confirm_delete_id = None;
         self.expanded_draft_json.clear();
         self.saved_project_banner = None;
+        self.clarify_ui.reset();
     }
 
     pub fn leave_view(&mut self) {
@@ -219,6 +251,7 @@ impl DesktopShell {
                 self.global_chat_state.stopping = false;
                 self.global_chat_state.confirm_delete_id = None;
                 self.global_chat_state.expanded_draft_json.clear();
+                self.global_chat_state.clarify_ui.reset();
                 self.global_chat_state.saved_project_banner = None;
             }
             changed || self.global_chat_state.active_thread().is_none()
@@ -283,6 +316,7 @@ impl DesktopShell {
                                 this.global_chat_state.selected_id = next.clone();
                                 this.global_chat_state.thread = None;
                                 this.global_chat_state.live_turn = None;
+                                this.global_chat_state.clarify_ui.reset();
                                 if let Some(cid) = next {
                                     this.load_global_chat_messages(cid, cx);
                                 }
@@ -327,6 +361,7 @@ impl DesktopShell {
         self.global_chat_state.confirm_delete_id = None;
         self.global_chat_state.saved_project_banner = None;
         self.global_chat_state.expanded_draft_json.clear();
+        self.global_chat_state.clarify_ui.reset();
         self.route = crate::shell::NavRoute::GlobalChat {
             conversation_id: Some(conversation_id.clone()),
         };
@@ -503,6 +538,7 @@ impl DesktopShell {
                                 this.global_chat_state.saved_project_banner = None;
                                 this.global_chat_state.thread_error = None;
                                 this.global_chat_state.expanded_draft_json.clear();
+                                this.global_chat_state.clarify_ui.reset();
                                 this.route = crate::shell::NavRoute::GlobalChat {
                                     conversation_id: Some(new_id),
                                 };
@@ -538,7 +574,31 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.global_chat_state.sending || self.global_chat_state.is_busy() {
+        self.send_global_chat_text_inner(text, true, window, cx);
+    }
+
+    pub(crate) fn send_global_chat_clarify_answer(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_global_chat_text_inner(text, false, window, cx);
+    }
+
+    fn send_global_chat_text_inner(
+        &mut self,
+        text: String,
+        clear_composer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.global_chat_state.sending
+            || self.global_chat_state.is_busy()
+            || self.global_chat_state.live_turn.is_some()
+            || self.global_chat_state.stopping
+            || self.global_chat_state.pending_user_text.is_some()
+        {
             return;
         }
         let trimmed = text.trim().to_string();
@@ -556,8 +616,10 @@ impl DesktopShell {
             return;
         };
 
-        self.global_chat_composer_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        if clear_composer {
+            self.global_chat_composer_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
         self.global_chat_state.sending = true;
         self.global_chat_state.pending_user_text = Some(trimmed.clone());
         self.global_chat_state.action_error = None;
@@ -790,6 +852,7 @@ impl DesktopShell {
                                 this.global_chat_state.thread = None;
                                 this.global_chat_state.live_turn = None;
                                 this.global_chat_state.saved_project_banner = None;
+                                this.global_chat_state.clarify_ui.reset();
                                 if matches!(this.route, crate::shell::NavRoute::GlobalChat { .. }) {
                                     this.route = crate::shell::NavRoute::GlobalChat {
                                         conversation_id: next_id.clone(),
@@ -1242,7 +1305,15 @@ pub fn render_global_chat_view(
     } else if show_empty {
         timeline_inner = timeline_inner.child(render_empty_state(&theme, cx));
     } else {
-        for msg in messages {
+        let last_msg_id = messages.last().map(|m| m.id);
+        let msg_count = messages.len();
+        let is_busy_or_sending = state.sending
+            || is_busy
+            || state.live_turn.is_some()
+            || state.pending_user_text.is_some()
+            || state.stopping;
+        let conv_scope = state.selected_id.as_deref().unwrap_or("none");
+        for (msg_idx, msg) in messages.iter().enumerate() {
             if msg.role == "user" {
                 timeline_inner = timeline_inner.child(render_user_bubble(
                     msg.text.as_deref().unwrap_or(""),
@@ -1258,14 +1329,21 @@ pub fn render_global_chat_view(
                     ));
                 }
             } else {
+                let is_last_message =
+                    msg_idx + 1 == msg_count && last_msg_id == Some(msg.id);
                 timeline_inner = timeline_inner.child(render_assistant_bubble(
+                    conv_scope,
                     msg.id,
+                    &msg.role,
                     msg.text.as_deref().unwrap_or(""),
                     msg.agent.as_deref(),
                     msg.finished_at.as_deref().unwrap_or(&msg.ts),
                     msg.failed,
+                    is_last_message,
+                    is_busy_or_sending,
                     &active_draft_key,
                     &state.expanded_draft_json,
+                    &state.clarify_ui,
                     &theme,
                     cx,
                 ));
@@ -1776,21 +1854,32 @@ fn render_user_bubble(text: &str, theme: &TpTheme) -> AnyElement {
 
 #[allow(clippy::too_many_arguments)]
 fn render_assistant_bubble(
+    conv_scope: &str,
     msg_id: i64,
+    role: &str,
     text: &str,
     agent: Option<&str>,
     ts: &str,
     failed: bool,
+    is_last_message: bool,
+    is_busy_or_sending: bool,
     active_draft_key: &str,
     expanded_draft_json: &HashSet<String>,
+    clarify_ui: &ClarifyUiState,
     theme: &TpTheme,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
-    let parsed = parse_project_draft_blocks(text);
+    let clarify_parsed = (role == "assistant").then(|| parse_clarify_blocks(text));
+    let draft_input = clarify_parsed
+        .as_ref()
+        .map(|p| p.display_markdown.as_str())
+        .unwrap_or(text);
+    let parsed = parse_project_draft_blocks(draft_input);
+    let has_clarify = clarify_parsed.as_ref().is_some_and(|p| !p.blocks.is_empty());
     let body = if !parsed.display_markdown.is_empty() {
         parsed.display_markdown.as_str()
-    } else if parsed.draft_blocks.is_empty() {
+    } else if parsed.draft_blocks.is_empty() && !has_clarify {
         text
     } else {
         ""
@@ -1799,6 +1888,7 @@ fn render_assistant_bubble(
     let mut card = v_flex()
         .min_w_0()
         .max_w(relative(CHAT_BUBBLE_MAX_WIDTH_RATIO))
+        .when(has_clarify, |c| c.w_full())
         .gap_2()
         .rounded_xl()
         .border_1()
@@ -2037,6 +2127,25 @@ fn render_assistant_bubble(
         card = card.child(draft_card);
     }
 
+    if let Some(clarify_parsed) = clarify_parsed
+        && !clarify_parsed.blocks.is_empty()
+    {
+        let clarify_mode =
+            resolve_global_clarify_mode(is_last_message, failed, is_busy_or_sending);
+        for (block_idx, block) in clarify_parsed.blocks.iter().enumerate() {
+            let card_key = format!("global:{conv_scope}:{msg_id}:{block_idx}");
+            card = card.child(render_clarify_card(
+                ClarifyTarget::GlobalChat,
+                &card_key,
+                block,
+                clarify_mode,
+                clarify_ui,
+                theme,
+                cx,
+            ));
+        }
+    }
+
     let meta_text = format!(
         "{} · {}{}",
         agent.unwrap_or("agent"),
@@ -2185,19 +2294,28 @@ fn render_global_live_bubble(
                 .child("답변을 작성하고 있어요…"),
         );
     } else {
-        let parsed = parse_project_draft_blocks(&live.text);
-        let body = if !parsed.display_markdown.is_empty() {
-            parsed.display_markdown
-        } else {
-            live.text.clone()
-        };
-        card = card.child(
-            div()
-                .min_w_0()
-                .text_sm()
-                .text_color(palette.text_main)
-                .child(TextView::markdown("gchat-live-md", body).selectable(true)),
-        );
+        let clarify_parsed = parse_clarify_blocks_with_streaming(&live.text, true);
+        let parsed = parse_project_draft_blocks(&clarify_parsed.display_markdown);
+        let has_display_md = !parsed.display_markdown.is_empty();
+        if has_display_md {
+            card = card.child(
+                div()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(palette.text_main)
+                    .child(TextView::markdown("gchat-live-md", parsed.display_markdown).selectable(true)),
+            );
+        }
+        if clarify_parsed.has_pending_block || !clarify_parsed.blocks.is_empty() {
+            card = card.child(render_clarify_pending_card(theme));
+        } else if !has_display_md {
+            card = card.child(
+                div()
+                    .text_sm()
+                    .text_color(palette.text_muted)
+                    .child("답변을 작성하고 있어요…"),
+            );
+        }
     }
 
     div()
@@ -2306,5 +2424,48 @@ mod tests {
         assert!(state.live_turn.is_some());
         assert!(state.stopping);
         assert!(state.thread_req.finish(inflight_thread_token).is_some());
+    }
+
+    #[test]
+    fn reset_for_profile_switch_clears_global_clarify_ui_state() {
+        let mut state = GlobalChatViewState::default();
+        state.clarify_ui.toggle_expanded_inactive("global:gc-1:2:0");
+        assert!(state.clarify_ui.is_expanded_inactive("global:gc-1:2:0"));
+        state.reset_for_profile_switch();
+        assert!(!state.clarify_ui.is_expanded_inactive("global:gc-1:2:0"));
+    }
+
+    #[test]
+    fn global_is_active_clarify_card_key_rejects_stale_cross_conv_and_busy() {
+        let mut state = sample_state_with_busy_thread("gc-1");
+        // Clear busy & live turn and add final assistant message
+        state.live_turn = None;
+        state.stopping = false;
+        let thread = state.thread.as_mut().unwrap();
+        thread.busy = None;
+        thread.messages.push(GlobalChatMessage {
+            id: 2,
+            conversation_id: "gc-1".to_string(),
+            role: "assistant".to_string(),
+            text: Some("question".to_string()),
+            ..GlobalChatMessage::default()
+        });
+
+        assert!(state.is_active_clarify_card_key("global:gc-1:2:0"));
+        assert!(!state.is_active_clarify_card_key("global:gc-1:1:0"));
+        assert!(!state.is_active_clarify_card_key("global:gc-2:2:0"));
+
+        state.pending_user_text = Some("sending".to_string());
+        assert!(!state.is_active_clarify_card_key("global:gc-1:2:0"));
+        state.pending_user_text = None;
+
+        state.thread.as_mut().unwrap().messages.push(GlobalChatMessage {
+            id: 3,
+            conversation_id: "gc-1".to_string(),
+            role: "user".to_string(),
+            text: Some("reply".to_string()),
+            ..GlobalChatMessage::default()
+        });
+        assert!(!state.is_active_clarify_card_key("global:gc-1:2:0"));
     }
 }
