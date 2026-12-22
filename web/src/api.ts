@@ -5,12 +5,15 @@ import {
   type ServerMeta,
 } from "./app/profiles";
 import type {
-  AgentAccounts, AgentFallbackStatus, AgentModelsState, AutomationsResponse, ConfigChange, ConfigState, DevCheck, DevConflict, DevServer,
-  GardenerFindingsResponse, GardenerOverviewResponse, GardenerProposal, GardenerProposalStatus, GardenerRun,
-  GardenerRunLogResponse, GardenerRunStatus, GardenerRunsResponse, HistoryRow, LanMe, RepoInfo, ReviewFinding,
-  ReviewFindingStatus, Routine, RoutineBuilderChat, RoutineBuilderMessagesResponse, RoutineCreatePayload,
-  RoutineDetailResponse, RoutineDraft, RoutineRun, RoutineRunDetailResponse, RoutineRunStatus, RoutineRunsResponse,
-  RoutinesResponse, RoutineUpdatePayload, State, SystemJobLog, SystemJobsResponse,
+  AgentAccounts, AgentFallbackStatus, AgentModelsState, AutomationsResponse,
+  BenchmarkRun, BenchmarkRunDetailResponse, BenchmarkRunsResponse, BenchmarkSuitesResponse, ConfigChange,
+  ConfigState, DevCheck, DevConflict, DevServer, GardenerFindingsResponse, GardenerOverviewResponse,
+  GardenerProposal, GardenerProposalStatus, GardenerRun, GardenerRunLogResponse, GardenerRunStatus,
+  GardenerRunsResponse, HistoryRow, LanMe, LiveScorecardResponse, ModelEvalDays, ModelEvalRole, RepoInfo,
+  ReviewFinding, ReviewFindingStatus, Routine, RoutineBuilderChat, RoutineBuilderMessagesResponse,
+  RoutineCreatePayload, RoutineDetailResponse, RoutineDraft, RoutineRun, RoutineRunDetailResponse,
+  RoutineRunStatus, RoutineRunsResponse, RoutinesResponse, RoutineUpdatePayload, State, SystemJobLog,
+  SystemJobsResponse,
 } from "./types";
 
 let remoteUnauthorizedHandler: (() => void) | null = null;
@@ -513,4 +516,46 @@ export function triggerGardenerProseAudit(
   force = false,
 ): Promise<{ ok: true; repo: string; project_id: string; ticket: { key: string; gid: string; url: string; source: string } }> {
   return postJson("/api/gardener/prose-audit", { repo, ...(force ? { force: true } : {}) });
+}
+
+export function fetchModelEvalLive(
+  role: ModelEvalRole,
+  days: ModelEvalDays,
+  signal?: AbortSignal,
+): Promise<LiveScorecardResponse> {
+  const qs = new URLSearchParams({ role, days: String(days) });
+  return getJson(`/api/model-eval/live?${qs}`, signal);
+}
+
+export function fetchModelEvalSuites(
+  refresh = false,
+  signal?: AbortSignal,
+): Promise<BenchmarkSuitesResponse> {
+  const path = refresh ? "/api/model-eval/suites?refresh=1" : "/api/model-eval/suites";
+  return getJson(path, signal);
+}
+
+export function fetchModelEvalRuns(
+  limit = 30,
+  signal?: AbortSignal,
+): Promise<BenchmarkRunsResponse> {
+  return getJson(`/api/model-eval/runs?limit=${limit}`, signal);
+}
+
+export function fetchModelEvalRun(
+  id: number,
+  signal?: AbortSignal,
+): Promise<BenchmarkRunDetailResponse> {
+  return getJson(`/api/model-eval/run?id=${id}`, signal);
+}
+
+export function startModelEvalRun(
+  suites: string[],
+  candidates: Array<{ tool: string; model?: string; effort?: string; ultracode?: boolean }>,
+): Promise<{ ok: true; run: BenchmarkRun }> {
+  return postJson("/api/model-eval/run", { suites, candidates });
+}
+
+export function stopModelEvalRun(id: number): Promise<{ ok: true; run: BenchmarkRun }> {
+  return postJson("/api/model-eval/stop", { id });
 }

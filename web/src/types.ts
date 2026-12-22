@@ -54,6 +54,26 @@ export type {
   ReviewFindingStatus,
 } from "./types/gardener";
 export type {
+  BenchmarkCandidateCatalog,
+  BenchmarkCandidateSpec,
+  BenchmarkCandidateSummary,
+  BenchmarkCaseEntry,
+  BenchmarkCaseResultCell,
+  BenchmarkResultRow,
+  BenchmarkRun,
+  BenchmarkRunDetailResponse,
+  BenchmarkRunsResponse,
+  BenchmarkRunStatus,
+  BenchmarkSuite,
+  BenchmarkSuitesResponse,
+  LiveModelRow,
+  LiveScorecardResponse,
+  ModelEvalAxis,
+  ModelEvalDays,
+  ModelEvalMode,
+  ModelEvalRole,
+} from "./types/modelEval";
+export type {
   AgentUsage,
   AutomationsResponse,
   ClaudeUsage,
