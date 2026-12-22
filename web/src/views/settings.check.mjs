@@ -18,7 +18,7 @@ for (const [file, name] of [
 }
 
 const globalSrc = readFileSync(new URL("./settings/GlobalSettings.tsx", import.meta.url), "utf8");
-for (const key of ["review.max_parallel", "review.max_rework_rounds", "agent_fallback", "AgentFallbackSection", 'role("chat"']) {
+for (const key of ["review.max_parallel", "review.max_rework_rounds", "agent_fallback", "AgentFallbackSection", 'role("chat"', "allowPool"]) {
   if (!globalSrc.includes(key)) {
     throw new Error(`settings check failed: GlobalSettings.tsx missing ${key}`);
   }
@@ -26,6 +26,9 @@ for (const key of ["review.max_parallel", "review.max_rework_rounds", "agent_fal
 const previewSrc = readFileSync(new URL("./settings/AgentPreview.tsx", import.meta.url), "utf8");
 if (!previewSrc.includes('"chat"')) {
   throw new Error('settings check failed: AgentPreview.tsx missing "chat" role');
+}
+if (!previewSrc.includes("작업마다 균등 랜덤 선택")) {
+  throw new Error("settings check failed: AgentPreview.tsx missing pool hint");
 }
 const fallbackSrc = readFileSync(new URL("./settings/AgentFallbackSection.tsx", import.meta.url), "utf8");
 for (const key of ["agent_fallback.order", "agent_fallback.utilization_threshold", "agent_fallback.cooldown_minutes", "clearAgentFallbackCooldown"]) {
