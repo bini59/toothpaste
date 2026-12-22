@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from .config_runtime import settings
+from .storage.config_io import AGENT_POOL_ROLES
 
 # role of each automation's AI step (automation.AUTOMATIONS ids) for the agents.<role> setting (TP-168)
 AUTOMATION_ROLES: dict[str, str] = {
@@ -44,10 +45,69 @@ def agent_path() -> str:
     return os.pathsep.join(paths)
 
 
-def resolve_with_sources(conf: Mapping[str, Any] | None, role: str, st: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
-    """Resolve an explicit settings snapshot and identify the origin of each launch setting."""
+def _role_card(role: str, st: Mapping[str, Any]) -> Mapping[str, Any]:
     agents_map = st.get("agents")
-    card: dict[str, Any] = cast(dict[str, Any], cast(Mapping[str, Any], agents_map).get(role) or {}) if isinstance(agents_map, Mapping) else {}
+    if not isinstance(agents_map, Mapping):
+        return {}
+    card = cast(Mapping[str, Any], agents_map).get(role)
+    return cast(Mapping[str, Any], card) if isinstance(card, Mapping) else {}
+
+
+def normalize_pool_item(item: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a pool entry into canonical {tool, model, effort, ultracode}."""
+    tool_raw = item.get("tool")
+    tool = tool_raw if isinstance(tool_raw, str) and tool_raw else None
+    model_raw = item.get("model")
+    model = model_raw if isinstance(model_raw, str) and model_raw else None
+    effort_raw = item.get("effort")
+    effort = effort_raw if isinstance(effort_raw, str) and effort_raw else None
+    ultracode = bool(item.get("ultracode")) and tool == "claude"
+    return {
+        "tool": tool,
+        "model": model,
+        "effort": effort,
+        "ultracode": ultracode,
+    }
+
+
+def pool_candidates(
+    conf: Mapping[str, Any] | None,
+    role: str,
+    st: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Return normalized pool candidates when role is in pool mode with no non-empty override; else []."""
+    if role not in AGENT_POOL_ROLES:
+        return []
+    if conf and any(conf.values()):
+        return []
+    eff_st = settings() if st is None else st
+    card = _role_card(role, eff_st)
+    if card.get("mode") != "pool":
+        return []
+    raw_pool = card.get("pool")
+    if not isinstance(raw_pool, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in cast(list[Any], raw_pool):
+        if isinstance(item, Mapping):
+            norm = normalize_pool_item(cast(Mapping[str, Any], item))
+            if norm["tool"] is not None:
+                out.append(norm)
+    return out
+
+
+def format_agent(a: Mapping[str, Any]) -> str:
+    """Format agent settings as a compact label, e.g. 'claude opus/high ultracode' or 'codex'."""
+    extra = "/".join(str(x) for x in (a.get("model"), a.get("effort")) if x)
+    return " ".join(str(x) for x in (a.get("tool"), extra, "ultracode" if a.get("ultracode") else "") if x)
+
+
+def resolve_with_sources(conf: Mapping[str, Any] | None, role: str, st: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+    """Resolve an explicit settings snapshot and identify the origin of each launch setting.
+
+    In pool mode, callers that need random selection should consult pool_candidates() first;
+    this function stays deterministic by resolving the card's single-model fields or global.agent."""
+    card = _role_card(role, st)
     source = "repo" if conf and any(conf.values()) else "role"
     selected: Mapping[str, Any] = card if source == "role" or conf is None else conf
     tool: Any = selected.get("tool")
@@ -81,6 +141,4 @@ def resolve(conf: Mapping[str, Any] | None, role: str = "work") -> dict[str, Any
 
 def describe(conf: Mapping[str, Any] | None, role: str = "work") -> str:
     """e.g. "claude opus/high ultracode", "codex" (for events and logs)."""
-    a = resolve(conf, role)
-    extra = "/".join(str(x) for x in (a["model"], a["effort"]) if x)
-    return " ".join(str(x) for x in (a["tool"], extra, "ultracode" if a["ultracode"] else "") if x)
+    return format_agent(resolve(conf, role))

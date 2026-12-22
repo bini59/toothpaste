@@ -21,6 +21,9 @@ from . import config_schema, config_store, config_trials, config_validation
 from .config_schema import (  # noqa: F401
     AGENT_EFFORTS,
     AGENT_KEYS,
+    AGENT_MODES,
+    AGENT_POOL_ROLES,
+    AGENT_ROLE_KEYS,
     AGENT_ROLES,
     AGENTS,
     CHECK_KEYS,
