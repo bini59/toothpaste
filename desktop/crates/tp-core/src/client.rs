@@ -18,6 +18,11 @@ use crate::global_chat::{
     GlobalChatChatResponse, GlobalChatConversationsResponse, GlobalChatDeleteResponse,
     GlobalChatMessagesResponse, GlobalChatNewResponse, GlobalChatSendResponse,
 };
+use crate::model_eval::{
+    ModelEvalDays, ModelEvalLiveResponse, ModelEvalRole, ModelEvalRunDetail,
+    ModelEvalRunsResponse, ModelEvalStartRequest, ModelEvalStartResponse, ModelEvalStopRequest,
+    ModelEvalStopResponse, ModelEvalSuitesResponse,
+};
 use crate::monitoring::{
     ChatCompactionsResponse, ConfigHistoryResponse, EventsResponse, GuideResponse,
     MetricMarkRequest, MetricMarker, MetricsReport, SystemJobLog, SystemJobsResponse,
@@ -1802,6 +1807,47 @@ impl TpClient {
     ) -> Result<ChatCompactionsResponse, CoreError> {
         let path = format_query_path("/api/chat/compactions", &[("days", days)])?;
         self.get_json(&path).await
+    }
+
+    // ------------------------------------------------------------ Model Eval (/api/model-eval/*)
+
+    pub async fn get_model_eval_live(
+        &self,
+        role: ModelEvalRole,
+        days: ModelEvalDays,
+    ) -> Result<ModelEvalLiveResponse, CoreError> {
+        let days_str = days.as_query_param();
+        let path = format_query_path(
+            "/api/model-eval/live",
+            &[("role", role.as_str()), ("days", &days_str)],
+        )?;
+        self.get_json(&path).await
+    }
+
+    pub async fn get_model_eval_suites(&self) -> Result<ModelEvalSuitesResponse, CoreError> {
+        self.get_json("/api/model-eval/suites").await
+    }
+
+    pub async fn get_model_eval_runs(&self) -> Result<ModelEvalRunsResponse, CoreError> {
+        self.get_json("/api/model-eval/runs").await
+    }
+
+    pub async fn get_model_eval_run(&self, id: i64) -> Result<ModelEvalRunDetail, CoreError> {
+        let id_str = id.to_string();
+        let path = format_query_path("/api/model-eval/run", &[("id", &id_str)])?;
+        self.get_json(&path).await
+    }
+
+    pub async fn start_model_eval_run(
+        &self,
+        req: &ModelEvalStartRequest,
+    ) -> Result<ModelEvalStartResponse, CoreError> {
+        self.post_json("/api/model-eval/run", req).await
+    }
+
+    pub async fn stop_model_eval_run(&self, id: i64) -> Result<ModelEvalStopResponse, CoreError> {
+        let req = ModelEvalStopRequest { id };
+        self.post_json("/api/model-eval/stop", &req).await
     }
 
     pub async fn fetch_events(&self) -> Result<EventsResponse, CoreError> {
