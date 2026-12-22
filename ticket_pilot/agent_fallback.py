@@ -570,7 +570,12 @@ def select_agent(
             exhausted=False, earliest_reset=None,
         )
 
-    return _global_fallback(switch_base, excluded | pool_tools, first_reason or reason or "rate_limit")
+    fallback_from = (
+        switch_base
+        if force_switch or switch_base in pool_tools
+        else next((str(c["tool"]) for c in candidates if c.get("tool") in AGENTS), switch_base)
+    )
+    return _global_fallback(fallback_from, excluded | pool_tools, first_reason or reason or "rate_limit")
 
 
 def parse_reset_time(text: str, *, now_dt: datetime | None = None) -> datetime | None:

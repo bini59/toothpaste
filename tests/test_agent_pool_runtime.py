@@ -78,6 +78,7 @@ class AgentPoolRuntimeTest(unittest.TestCase):
     def _write_settings(
         self,
         *,
+        agent: str = "claude",
         max_active_runs: int = 10,
         work_pool: list[dict] | None = None,
         review_pool: list[dict] | None = None,
@@ -98,7 +99,7 @@ class AgentPoolRuntimeTest(unittest.TestCase):
         if repo_agent is not None:
             repo_entry["agent"] = repo_agent
         settings = {
-            "agent": "claude",
+            "agent": agent,
             "max_active_runs": max_active_runs,
             "worktree_root": str(self.root / "worktrees"),
             "agents": agents,
@@ -248,6 +249,120 @@ class AgentPoolRuntimeTest(unittest.TestCase):
         self.assertTrue(sel_exhausted.exhausted)
         self.assertIsNone(sel_exhausted.agent)
         self.assertEqual(sel_exhausted.earliest_reset, (t0 + timedelta(minutes=10)).isoformat(timespec="seconds"))
+
+    def test_select_agent_global_fallback_includes_non_pool_resolved_primary(self) -> None:
+        non_codex_pool = [self.WORK_POOL[0], self.WORK_POOL[2]]  # claude, agy (codex is outside the pool)
+        self._write_settings(
+            agent="codex",
+            work_pool=non_codex_pool,
+            fallback_enabled=True,
+            fallback_order=["claude", "codex", "agy"],
+        )
+        t0 = datetime(2026, 12, 22, 5, 0, 0, tzinfo=timezone.utc)
+        rng = random.Random(7)
+        agent_fallback.set_cooldown(self.con, "claude", until=t0 + timedelta(minutes=20), reason="http_429", now_dt=t0)
+        agent_fallback.set_cooldown(self.con, "agy", until=t0 + timedelta(minutes=30), reason="rate_limit", now_dt=t0)
+
+        # Fresh pool draw: codex is healthy and outside the pool, so global fallback must select codex
+        sel = agent_fallback.select_agent(
+            self.con,
+            role="work",
+            rng=rng,
+            now_dt=t0,
+            availability_fn=lambda: {"claude", "codex", "agy"},
+        )
+        self.assertFalse(sel.from_pool)
+        self.assertTrue(sel.switched)
+        self.assertFalse(sel.exhausted)
+        self.assertEqual(sel.tool, "codex")
+        self.assertEqual(sel.agent, {"tool": "codex"})
+        self.assertEqual(sel.switched_from, "claude")
+        self.assertEqual(sel.reason, "cooldown:http_429")
+
+        # When codex is explicitly excluded, it must still be skipped
+        sel_excluded = agent_fallback.select_agent(
+            self.con,
+            role="work",
+            exclude={"codex"},
+            rng=rng,
+            now_dt=t0,
+            availability_fn=lambda: {"claude", "codex", "agy"},
+        )
+        self.assertTrue(sel_excluded.exhausted)
+        self.assertEqual(sel_excluded.switched_from, "claude")
+
+        # Reactive retry (force_switch=True) with primary_tool="codex": codex actually failed, so skip it
+        sel_forced = agent_fallback.select_agent(
+            self.con,
+            role="work",
+            primary_tool="codex",
+            force_switch=True,
+            reason="rate_limit",
+            rng=rng,
+            now_dt=t0,
+            availability_fn=lambda: {"claude", "codex", "agy"},
+        )
+        self.assertTrue(sel_forced.exhausted)
+        self.assertEqual(sel_forced.switched_from, "codex")
+
+        # If codex is also in cooldown, exhausted reports earliest reset including codex
+        agent_fallback.set_cooldown(self.con, "codex", until=t0 + timedelta(minutes=10), reason="usage_limit", now_dt=t0)
+        sel_all_down = agent_fallback.select_agent(
+            self.con,
+            role="work",
+            rng=rng,
+            now_dt=t0,
+            availability_fn=lambda: {"claude", "codex", "agy"},
+        )
+        self.assertTrue(sel_all_down.exhausted)
+        self.assertEqual(sel_all_down.switched_from, "claude")
+        self.assertEqual(sel_all_down.earliest_reset, (t0 + timedelta(minutes=10)).isoformat(timespec="seconds"))
+
+    def test_tick_review_and_dispatch_fallback_to_non_pool_default_primary(self) -> None:
+        non_codex_pool = [self.WORK_POOL[0], self.WORK_POOL[2]]  # claude, agy
+        review_non_codex_pool = [
+            {"tool": "claude", "model": "sonnet", "effort": "medium", "ultracode": False},
+            {"tool": "agy", "model": "gemini-helium-high", "effort": None, "ultracode": False},
+        ]
+        self._write_settings(
+            agent="codex",
+            work_pool=non_codex_pool,
+            review_pool=review_non_codex_pool,
+            fallback_enabled=True,
+            fallback_order=["claude", "codex", "agy"],
+        )
+        agent_fallback.set_cooldown(self.con, "claude", reason="http_429", cooldown_minutes=20)
+        agent_fallback.set_cooldown(self.con, "agy", reason="rate_limit", cooldown_minutes=30)
+        self._ticket("NP-1")
+
+        launched: list[dict] = []
+
+        def _fake_launch(cwd, prompt, tag, **kwargs):
+            launched.append(kwargs["agent"])
+            return self._fake_handle(tag, agent=kwargs["agent"])
+
+        with (
+            mock.patch.object(agent_fallback, "available_providers", return_value={"claude", "codex", "agy"}),
+            mock.patch.object(runner, "launch", side_effect=_fake_launch),
+        ):
+            done = P.dispatch(log=lambda *_: None)
+            h_rev = tick._launch(
+                self.con,
+                "review",
+                "automation_review.md",
+                target={"ticket_gid": "RV-NP", "pr_url": "https://github.com/o/r/pull/9", "pr_number": 9, "head_sha": "xyz"},
+            )
+
+        self.assertEqual(done, ["NP-1"])
+        self.assertIsNotNone(h_rev)
+        self.assertEqual(launched, [{"tool": "codex"}, {"tool": "codex"}])
+        fb_rows = self.con.execute("SELECT message, data_json FROM events WHERE kind='agent_fallback' ORDER BY id").fetchall()
+        self.assertEqual(len(fb_rows), 2)
+        self.assertIn("claude -> codex", fb_rows[0]["message"])
+        self.assertEqual(json.loads(fb_rows[0]["data_json"])["scope"], "dispatch")
+        self.assertIn("claude -> codex", fb_rows[1]["message"])
+        self.assertEqual(json.loads(fb_rows[1]["data_json"])["scope"], "automation:review")
+        self.assertEqual(records.meta_get(self.con, f"auto_fallback_tried:{h_rev}"), ["claude", "codex"])
 
     def test_dispatch_draws_from_pool_pins_run_and_relaunch_keeps_pinned_combo(self) -> None:
         self._write_settings(work_pool=self.WORK_POOL, fallback_enabled=True, fallback_order=["claude", "codex", "agy"])
