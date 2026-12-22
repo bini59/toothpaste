@@ -91,6 +91,15 @@ jobs:
           [ "$code" = 401 ] || { echo "/api/state: $code"; docker logs tp; exit 1; }
           docker exec tp tp --help >/dev/null
           docker exec tp claude --version
+          expected_ruff=$(python3 -c 'import tomllib; deps = tomllib.load(open("pyproject.toml", "rb"))["dependency-groups"]["dev"]; print(next(d.split("==", 1)[1] for d in deps if d.startswith("ruff==")))')
+          expected_pyright=$(python3 -c 'import tomllib; deps = tomllib.load(open("pyproject.toml", "rb"))["dependency-groups"]["dev"]; print(next(d.split("==", 1)[1] for d in deps if d.startswith("pyright==")))')
+          ruff_out=$(docker exec tp ruff --version)
+          echo "$ruff_out"
+          printf '%s\n' "$ruff_out" | grep -qE "(^|[[:space:]])${expected_ruff//./\\.}([[:space:]]|$)"
+          pyright_out=$(docker exec tp pyright --version)
+          echo "$pyright_out"
+          printf '%s\n' "$pyright_out" | grep -qE "(^|[[:space:]])${expected_pyright//./\\.}([[:space:]]|$)"
+          docker run --rm --network none ticket-pilot:ci sh -eu -c 'ruff --version >/dev/null && pyright --version >/dev/null'
           docker exec tp rustc --version
           docker exec tp cargo --version
           docker exec tp cargo clippy --version

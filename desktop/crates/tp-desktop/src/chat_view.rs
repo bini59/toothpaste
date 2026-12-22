@@ -1,7 +1,8 @@
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
-    PillTone, format_relative_time, pill_badge, selectable_code_block, text_secondary_size,
+    PendingInputSync, PillTone, format_relative_time, pill_badge, selectable_code_block,
+    text_secondary_size,
 };
 use chrono::Local;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -141,8 +142,7 @@ pub struct MemoryModalState {
     pub updated_by: Option<String>,
     pub error: Option<String>,
     pub notice: Option<String>,
-    pub pending_input_sync: bool,
-    pub syncing_input: bool,
+    pub input_sync: PendingInputSync,
 }
 
 impl MemoryModalState {
@@ -183,8 +183,7 @@ impl MemoryModalState {
         self.updated_by = None;
         self.error = None;
         self.notice = None;
-        self.pending_input_sync = false;
-        self.syncing_input = false;
+        self.input_sync.reset();
     }
 }
 
@@ -348,7 +347,7 @@ pub struct ChatViewState {
     pub main_conversation_id: Option<String>,
     pub main_req: RequestSeq,
     pub conversation_search_query: String,
-    pub pending_clear_search_input: bool,
+    pub search_input_sync: PendingInputSync,
     /// True when the user explicitly clicked "새 대화" to compose a new (uncreated) thread.
     /// Prevents background conversation refreshes from auto-selecting the first existing thread.
     pub new_draft_mode: bool,
@@ -390,8 +389,7 @@ pub struct ChatViewState {
     // Isolated per-(profile, project, conversation | NewDraft) drafts & in-flight sends
     pub drafts: ChatDraftStore,
     pub active_draft_key: Option<ChatDraftKey>,
-    pub pending_composer_sync: bool,
-    pub syncing_composer_input: bool,
+    pub composer_sync: PendingInputSync,
 
     // Active target's draft attachments & preview images (mirrored from `drafts`)
     pub draft_attachments: Vec<DraftAttachment>,
@@ -671,7 +669,7 @@ impl ChatViewState {
 
     /// Flush the current composer text & attachments into the previous `active_draft_key`,
     /// switch `active_draft_key` to `next_key`, restore `draft_attachments` & `draft_images`,
-    /// and mark `pending_composer_sync` when the key changed.
+    /// and mark `composer_sync` pending when the key changed.
     pub fn switch_active_draft(
         &mut self,
         next_key: Option<ChatDraftKey>,
@@ -680,7 +678,7 @@ impl ChatViewState {
         if self.active_draft_key == next_key {
             return None;
         }
-        if !self.pending_composer_sync
+        if !self.composer_sync.is_pending()
             && let Some(prev_key) = self.active_draft_key.clone()
         {
             self.drafts.save_composer(
@@ -694,12 +692,12 @@ impl ChatViewState {
             let draft = self.drafts.draft_or_default(key);
             self.draft_attachments = draft.attachments;
             self.draft_images = build_draft_images(&self.draft_attachments);
-            self.pending_composer_sync = true;
+            self.composer_sync.mark_pending();
             Some(draft.text)
         } else {
             self.draft_attachments.clear();
             self.draft_images.clear();
-            self.pending_composer_sync = true;
+            self.composer_sync.mark_pending();
             Some(String::new())
         }
     }
@@ -885,7 +883,7 @@ impl ChatViewState {
                     self.invalidate_artifact_preview_requests();
                     if !self.conversation_search_query.is_empty() {
                         self.conversation_search_query.clear();
-                        self.pending_clear_search_input = true;
+                        self.search_input_sync.mark_pending();
                     }
                     self.pending_conversation_target = None;
                     self.thread = None;
@@ -1007,7 +1005,7 @@ impl ChatViewState {
         self.main_conversation_id = None;
         self.main_req.invalidate();
         self.conversation_search_query.clear();
-        self.pending_clear_search_input = false;
+        self.search_input_sync.clear_pending();
         self.new_draft_mode = false;
         self.resetting = false;
         self.reset_notice = None;
@@ -1034,7 +1032,7 @@ impl ChatViewState {
         self.confirm_delete_conversation_id = None;
         self.delete_busy = false;
         self.active_draft_key = None;
-        self.pending_composer_sync = true;
+        self.composer_sync.mark_pending();
         self.draft_attachments.clear();
         self.draft_images.clear();
         self.cached_images.clear();
@@ -4815,7 +4813,7 @@ mod tests {
             state.switch_active_draft(Some(key_a.clone()), ""),
             Some(String::new())
         );
-        state.pending_composer_sync = false;
+        state.composer_sync.clear_pending();
         let img_draft = DraftAttachment {
             name: "shot.png".to_string(),
             content_type: "image/png".to_string(),
@@ -4833,7 +4831,7 @@ mod tests {
             state.switch_active_draft(Some(key_b.clone()), "unsent in A"),
             Some(String::new())
         );
-        state.pending_composer_sync = false;
+        state.composer_sync.clear_pending();
         assert!(state.draft_attachments.is_empty());
         assert!(state.draft_images.is_empty());
 
@@ -5450,5 +5448,47 @@ mod tests {
         // Archive conversation (read-only) -> blocked
         state.thread.as_mut().unwrap().conversation.is_main = false;
         assert!(!state.can_change_agent());
+    }
+
+    #[test]
+    fn failed_new_draft_send_preserves_composer_text_and_moves_to_created_conversation() {
+        let mut state = ChatViewState::default();
+        let draft_key = ChatDraftKey::new_draft("prof-1", "proj-1");
+        let created_key = ChatDraftKey::conversation("prof-1", "proj-1", "c-new");
+        let img = DraftAttachment {
+            name: "err.png".to_string(),
+            content_type: "image/png".to_string(),
+            bytes: vec![9, 8, 7],
+            is_image: true,
+        };
+
+        state.active_draft_key = Some(draft_key.clone());
+        state
+            .drafts
+            .save_composer(draft_key.clone(), "preserve me".to_string(), vec![img.clone()]);
+        state.drafts.mark_sending(draft_key.clone());
+
+        // Sending failed: composer must NOT be cleared and draft stays intact.
+        assert!(!state.drafts.complete_send(&draft_key, Some(&draft_key), false));
+        assert_eq!(
+            state.drafts.get(&draft_key).map(|d| d.text.as_str()),
+            Some("preserve me")
+        );
+        assert_eq!(
+            state.drafts.get(&draft_key).map(|d| d.attachments.len()),
+            Some(1)
+        );
+
+        // When conversation creation succeeded before send failed, move draft to created_key.
+        state.drafts.move_composer_draft(&draft_key, created_key.clone());
+        assert!(state.drafts.get(&draft_key).is_none());
+        assert_eq!(
+            state.drafts.get(&created_key).map(|d| d.text.as_str()),
+            Some("preserve me")
+        );
+        assert_eq!(
+            state.drafts.get(&created_key).map(|d| d.attachments.len()),
+            Some(1)
+        );
     }
 }
