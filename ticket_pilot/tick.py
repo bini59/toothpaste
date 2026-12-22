@@ -74,24 +74,41 @@ def _precheck(con, aid, *, release_state=None, wake_context=None):
 def _launch(con, aid, prompt, *, target=None):
     role = runner.AUTOMATION_ROLES[aid]
     primary = runner.resolve(None, role)["tool"]
-    fb = agent_fallback.select_provider(con, primary)
-    if fb.exhausted:
-        reset_note = f" (가장 빠른 복귀 시각: {fb.earliest_reset})" if fb.earliest_reset else ""
+    if aid == "review":
+        sel = agent_fallback.select_agent(con, conf=None, role=role, primary_tool=primary)
+        exhausted = sel.exhausted
+        earliest_reset = sel.earliest_reset
+        reason = sel.reason
+        launch_agent = sel.agent
+        switched = sel.switched
+        switched_to = sel.tool
+        switched_from = sel.switched_from or primary
+    else:
+        fb = agent_fallback.select_provider(con, primary)
+        exhausted = fb.exhausted
+        earliest_reset = fb.earliest_reset
+        reason = fb.reason
+        launch_agent = {"tool": fb.provider} if fb.switched and fb.provider else None
+        switched = fb.switched
+        switched_to = fb.provider
+        switched_from = primary
+    if exhausted:
+        reset_note = f" (가장 빠른 복귀 시각: {earliest_reset})" if earliest_reset else ""
         event(con, "agent_fallback_exhausted",
               f"automation {aid}: 모든 에이전트 제공사가 한도에 도달했어요{reset_note}",
-              data={"automation": aid, "earliest_reset": fb.earliest_reset, "reason": fb.reason})
+              data={"automation": aid, "earliest_reset": earliest_reset, "reason": reason})
         return None
     prompt_text = (ROOT / "prompts" / prompt).read_text()
     if aid == "review" and target is not None:
         prompt_text = review.render_review_prompt(prompt_text, target)
     launch_kwargs = {"role": role, "wake_targets": (aid,)}
-    if fb.switched and fb.provider:
-        launch_kwargs["agent"] = {"tool": fb.provider}
+    if launch_agent is not None:
+        launch_kwargs["agent"] = launch_agent
     handle = runner.launch(str(ROOT), prompt_text, f"auto-{aid}", **launch_kwargs)
-    if fb.switched and fb.provider:
-        meta_set(con, f"auto_fallback_tried:{handle}", [primary, fb.provider])
+    if switched and switched_to:
+        meta_set(con, f"auto_fallback_tried:{handle}", [switched_from, switched_to])
         agent_fallback.record_fallback_event(
-            con, primary, fb.provider, fb.reason or "preflight",
+            con, switched_from, switched_to, reason or "preflight",
             scope=f"automation:{aid}",
             ticket_gid=target.get("ticket_gid") if isinstance(target, dict) else None,
         )
@@ -117,35 +134,63 @@ def _on_automation_failure(con, aid, handle, context):
     con.execute("DELETE FROM meta WHERE k=?", (f"auto_fallback_tried:{handle}",))
     if failed_tool not in tried:
         tried.append(failed_tool)
-    fb = agent_fallback.select_provider(
-        con, failed_tool, exclude=set(tried), force_switch=True, reason=rl_code or "rate_limit"
-    )
+    if aid == "review":
+        sel = agent_fallback.select_agent(
+            con, conf=None, role=role, primary_tool=failed_tool,
+            exclude=set(tried), force_switch=True, reason=rl_code or "rate_limit",
+        )
+        switched = sel.switched
+        next_agent = sel.agent
+        next_tool = sel.tool
+        earliest_reset = sel.earliest_reset
+        reason = sel.reason
+        from_pool = sel.from_pool
+    else:
+        fb = agent_fallback.select_provider(
+            con, failed_tool, exclude=set(tried), force_switch=True, reason=rl_code or "rate_limit"
+        )
+        switched = fb.switched
+        next_agent = {"tool": fb.provider} if fb.provider else None
+        next_tool = fb.provider
+        earliest_reset = fb.earliest_reset
+        reason = fb.reason
+        from_pool = False
     ticket_gid = None
     if isinstance(context, dict) and context.get("pr_url"):
         pr_row = con.execute("SELECT ticket_gid FROM prs WHERE url=?", (context["pr_url"],)).fetchone()
         ticket_gid = pr_row["ticket_gid"] if pr_row else None
-    if fb.switched and fb.provider:
+    if switched and next_agent and next_tool:
         saved_prompt = agent_fallback.read_saved_prompt(handle)
         if saved_prompt:
             new_handle = runner.launch(
                 str(ROOT), saved_prompt, f"auto-{aid}",
-                agent={"tool": fb.provider}, role=role, wake_targets=(aid,),
+                agent=next_agent, role=role, wake_targets=(aid,),
             )
-            tried.append(fb.provider)
+            tried.append(next_tool)
             context["fallback_tried"] = tried
             if aid == "review":
                 metrics_usage.register(con, new_handle, "review", ticket_gid=ticket_gid)
+            extra = (
+                {
+                    "model": next_agent.get("model"),
+                    "effort": next_agent.get("effort"),
+                    "ultracode": bool(next_agent.get("ultracode")),
+                    "from_pool": True,
+                }
+                if from_pool else None
+            )
             agent_fallback.record_fallback_event(
-                con, failed_tool, fb.provider, rl_code or "rate_limit",
+                con, failed_tool, next_tool, rl_code or "rate_limit",
                 scope=f"automation:{aid}", ticket_gid=ticket_gid,
+                extra=extra,
             )
             return new_handle
-    status_txt = f"rate_limited (resets {fb.earliest_reset})" if fb.earliest_reset else "rate_limited"
+    status_txt = f"rate_limited (resets {earliest_reset})" if earliest_reset else "rate_limited"
     event(
         con, "agent_fallback_exhausted",
         f"automation {aid}: 모든 에이전트 제공사가 한도에 도달했어요 ({status_txt})",
         ticket_gid,
-        data={"automation": aid, "earliest_reset": fb.earliest_reset, "reason": fb.reason},
+        data={"automation": aid, "earliest_reset": earliest_reset, "reason": reason},
     )
     return {"status": status_txt}
 

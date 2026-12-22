@@ -760,14 +760,22 @@ def relaunch(con, r, brief: str, tag: str, *, ticket=None, before_relaunch=None)
         if branch.stdout.strip() != f"refs/heads/{r['branch']}":
             raise RuntimeError("마일스톤 워크트리의 브랜치가 바뀌었어요")
     agent = R.repo_extra(r["repo"]).get("agent")
-    primary_tool = R.resolve(agent)["tool"]
-    fb = agent_fallback.select_provider(con, primary_tool)
-    if fb.exhausted:
+    has_override = bool(agent and any(agent.values()))
+    pinned = None if has_override else agent_fallback.parse_pinned_agent(row_field(r, "agent_json"))
+    primary_tool = pinned["tool"] if pinned else R.resolve(agent)["tool"]
+    sel = agent_fallback.select_agent(
+        con,
+        conf=agent,
+        role="work",
+        pinned=pinned,
+        primary_tool=primary_tool,
+    )
+    if sel.exhausted:
         wait_msg = f"{r['worktree_name']}: 모든 에이전트 제공사가 한도에 도달했어요"
-        if fb.earliest_reset:
-            wait_msg += f" (가장 빠른 복귀 시각: {fb.earliest_reset})"
+        if sel.earliest_reset:
+            wait_msg += f" (가장 빠른 복귀 시각: {sel.earliest_reset})"
         event(con, "agent_fallback_exhausted", wait_msg, r["ticket_gid"], run_id=r["id"],
-              data={"repo": r["repo"], "earliest_reset": fb.earliest_reset, "reason": fb.reason})
+              data={"repo": r["repo"], "earliest_reset": sel.earliest_reset, "reason": sel.reason})
         con.commit()
         return None
     if R.running(r["terminal"]):
@@ -775,16 +783,28 @@ def relaunch(con, r, brief: str, tag: str, *, ticket=None, before_relaunch=None)
     if head:
         run([*git, "merge", "-q", "--ff-only", head], timeout=10, check=False)
     rp = con.execute("SELECT path FROM repos WHERE name=?", (r["repo"],)).fetchone()
-    launch_agent = {"tool": fb.provider} if fb.switched and fb.provider else agent
+    launch_agent = sel.agent
     handle = R.launch(r["worktree_path"], brief, tag, repo_path=rp["path"] if rp else None,
                       agent=launch_agent, capture_final=True, repo=r["repo"],
                       wake_targets=("review",))
-    if fb.switched and fb.provider:
-        meta_set(con, f"run_fallback_tried:{r['id']}", [primary_tool, fb.provider])
+    if pinned is None and sel.from_pool and sel.agent:
+        con.execute(
+            "UPDATE runs SET agent_json=? WHERE id=? AND agent_json IS NULL",
+            (json.dumps(sel.agent, ensure_ascii=False), r["id"]),
+        )
+    if sel.switched and sel.tool:
+        switched_from = sel.switched_from or primary_tool
+        meta_set(con, f"run_fallback_tried:{r['id']}", [switched_from, sel.tool])
+        extra = {"repo": r["repo"], "tag": tag}
+        if sel.from_pool and sel.agent:
+            extra["from_pool"] = True
+            extra["model"] = sel.agent.get("model")
+            extra["effort"] = sel.agent.get("effort")
+            extra["ultracode"] = bool(sel.agent.get("ultracode"))
         agent_fallback.record_fallback_event(
-            con, primary_tool, fb.provider, fb.reason or "preflight",
+            con, switched_from, sel.tool, sel.reason or "preflight",
             scope="relaunch", ticket_gid=r["ticket_gid"], run_id=r["id"],
-            extra={"repo": r["repo"], "tag": tag},
+            extra=extra,
         )
     else:
         con.execute("DELETE FROM meta WHERE k=?", (f"run_fallback_tried:{r['id']}",))
