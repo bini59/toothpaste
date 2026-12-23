@@ -1,4 +1,7 @@
 use crate::board_view::tone_to_pill;
+use crate::context_menu::{
+    ReleaseDeployMenuAction, ReleaseRowMenuContext, build_release_row_menu_items,
+};
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
@@ -13,8 +16,9 @@ use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, rems,
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div,
+    prelude::FluentBuilder as _, rems,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tp_core::{
@@ -343,7 +347,16 @@ pub fn render_release_view(
 
     // 2. Live releases section
     let live_section = (!live.is_empty()).then(|| {
-        render_live_releases_section(&live, &rules, modes, &tickets_by_gid, rel_state, &palette, cx)
+        render_live_releases_section(
+            dashboard,
+            &live,
+            &rules,
+            modes,
+            &tickets_by_gid,
+            rel_state,
+            &palette,
+            cx,
+        )
     });
 
     // 3. Ticket deploy candidates section
@@ -366,7 +379,8 @@ pub fn render_release_view(
     );
 
     // 6. Release history section
-    let history_section = render_history_section(&history, &rules, modes, &palette);
+    let history_section =
+        render_history_section(dashboard, &history, &rules, modes, rel_state, &palette, cx);
 
     let scroll_body = v_flex()
         .id("release-view-scroll")
@@ -404,6 +418,69 @@ fn staged_count(dashboard: &DashboardState, repo: &str) -> usize {
         .get(repo)
         .map(Vec::len)
         .unwrap_or(0)
+}
+
+fn staging_diff_compare_url(d: &StagingDiff) -> Option<String> {
+    if d.verdict == StagingDiffVerdict::Error.as_str() {
+        return None;
+    }
+    let gh = d.github.trim();
+    let prod = d.prod_branch.trim();
+    let stg = d.staging_branch.trim();
+    if gh.is_empty() || prod.is_empty() || stg.is_empty() {
+        return None;
+    }
+    Some(format!("https://github.com/{gh}/compare/{prod}...{stg}"))
+}
+
+fn repo_diff_compare_url(dashboard: &DashboardState, repo: &str) -> Option<String> {
+    dashboard
+        .staging_diffs
+        .iter()
+        .find(|d| d.repo == repo)
+        .and_then(staging_diff_compare_url)
+}
+
+fn is_repo_all_deploy_busy(
+    dashboard: &DashboardState,
+    rel_state: &ReleaseViewState,
+    repo: &str,
+) -> bool {
+    rel_state.busy
+        || dashboard
+            .releases
+            .iter()
+            .any(|x| x.repo == repo && x.mode.as_deref() == Some("all") && is_live_release(x))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_section_all_confirm_box(
+    source_key: &'static str,
+    confirm_id_prefix: &'static str,
+    dashboard: &DashboardState,
+    rules: &BTreeMap<String, DeployRule>,
+    rel_state: &ReleaseViewState,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> Option<AnyElement> {
+    let Some(ReleaseConfirmAction::All { repo, source, .. }) = &rel_state.confirm_action else {
+        return None;
+    };
+    if *source != source_key {
+        return None;
+    }
+    let rule = rules.get(repo)?;
+    render_all_deploy_button(
+        source_key,
+        confirm_id_prefix,
+        0,
+        repo,
+        rule,
+        dashboard,
+        rel_state,
+        palette,
+        cx,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -871,6 +948,25 @@ fn render_staging_diffs_section(
                 .into_any_element()
         };
 
+        let diff_menu_ctx = ReleaseRowMenuContext {
+            deploy_actions: if !pending.is_empty()
+                && rule.is_some_and(|r| r.has_mode("all") && r.staging.is_some())
+            {
+                vec![ReleaseDeployMenuAction::All {
+                    repo: d.repo.clone(),
+                    source: "diff-all-ask",
+                }]
+            } else {
+                Vec::new()
+            },
+            deploy_busy: is_repo_all_deploy_busy(dashboard, rel_state, &d.repo),
+            diff_url: staging_diff_compare_url(d),
+            pr_url: None,
+            pr_label: None,
+            commit_url: None,
+            commit_sha: d.staging_head.clone(),
+        };
+
         let mut card = v_flex()
             .w(rems(28.0))
             .flex_grow(1.0)
@@ -884,6 +980,18 @@ fn render_staging_diffs_section(
             .bg(palette.surface)
             .px_5()
             .py_4()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.open_context_menu(
+                        ev.position,
+                        build_release_row_menu_items(&diff_menu_ctx),
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            )
             .child(badges)
             .child(summary_el);
 
@@ -1020,6 +1128,7 @@ fn render_staging_diffs_section(
                         item,
                         &d.github,
                         &palette,
+                        cx,
                     ));
                 }
                 items_box = items_box.child(list);
@@ -1089,6 +1198,7 @@ fn render_diff_item_line(
     item: &DiffItem,
     github: &str,
     palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let is_live = item.live.unwrap_or(false);
     let text_color = if is_live {
@@ -1108,6 +1218,22 @@ fn render_diff_item_line(
             short_sha,
             format!("https://github.com/{github}/commit/{}", item.sha),
         )
+    };
+
+    let gh = github.trim();
+    let item_menu_ctx = ReleaseRowMenuContext {
+        deploy_actions: Vec::new(),
+        deploy_busy: false,
+        diff_url: None,
+        pr_url: (!gh.is_empty())
+            .then(|| item.number.map(|num| format!("https://github.com/{gh}/pull/{num}")))
+            .flatten(),
+        pr_label: item
+            .number
+            .map(|num| format!("PR #{num} 브라우저에서 열기")),
+        commit_url: (!gh.is_empty() && item.number.is_none() && !item.sha.trim().is_empty())
+            .then(|| format!("https://github.com/{gh}/commit/{}", item.sha)),
+        commit_sha: (!item.sha.trim().is_empty()).then(|| item.sha.clone()),
     };
 
     let kind_el: AnyElement = if item.kind == "ticket"
@@ -1152,6 +1278,18 @@ fn render_diff_item_line(
         .items_start()
         .text_size(text_badge_size())
         .text_color(text_color)
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.open_context_menu(
+                    ev.position,
+                    build_release_row_menu_items(&item_menu_ctx),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
         .child(
             div()
                 .id(("diff-item-ref", item_id))
@@ -1170,6 +1308,7 @@ fn render_diff_item_line(
 
 #[allow(clippy::too_many_arguments)]
 fn render_live_releases_section(
+    dashboard: &DashboardState,
     live: &[&Release],
     rules: &BTreeMap<String, DeployRule>,
     modes: &HashMap<String, String>,
@@ -1349,6 +1488,41 @@ fn render_live_releases_section(
             }
         });
 
+        let rel_pr_url = r
+            .release_pr_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let first_pr = prs
+            .iter()
+            .find(|p| !p.url.trim().is_empty());
+        let live_menu_ctx = ReleaseRowMenuContext {
+            deploy_actions: if rules
+                .get(&r.repo)
+                .is_some_and(|rule| rule.has_mode("all") && rule.staging.is_some())
+            {
+                vec![ReleaseDeployMenuAction::All {
+                    repo: r.repo.clone(),
+                    source: "live-all-ask",
+                }]
+            } else {
+                Vec::new()
+            },
+            deploy_busy: is_repo_all_deploy_busy(dashboard, rel_state, &r.repo),
+            diff_url: repo_diff_compare_url(dashboard, &r.repo),
+            pr_url: rel_pr_url
+                .clone()
+                .or_else(|| first_pr.map(|p| p.url.trim().to_string())),
+            pr_label: if rel_pr_url.is_some() {
+                Some("배포 PR 브라우저에서 열기".to_string())
+            } else {
+                first_pr.map(|p| format!("PR #{} 브라우저에서 열기", p.number))
+            },
+            commit_url: None,
+            commit_sha: r.merge_sha.clone(),
+        };
+
         rows = rows.child(
             h_flex()
                 .w_full()
@@ -1359,6 +1533,18 @@ fn render_live_releases_section(
                 .px_4()
                 .py_3()
                 .when(idx > 0, |row| row.border_t_1().border_color(palette.border))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.open_context_menu(
+                            ev.position,
+                            build_release_row_menu_items(&live_menu_ctx),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
                 .child(
                     h_flex()
                         .flex_wrap()
@@ -1416,6 +1602,16 @@ fn render_live_releases_section(
         );
     }
 
+    let live_all_confirm = render_section_all_confirm_box(
+        "live-all-ask",
+        "live-all-confirm",
+        dashboard,
+        rules,
+        rel_state,
+        palette,
+        cx,
+    );
+
     v_flex()
         .w_full()
         .gap_3()
@@ -1426,6 +1622,7 @@ fn render_live_releases_section(
                 .text_color(palette.text_main)
                 .child("진행 중"),
         )
+        .when_some(live_all_confirm, |col, el| col.child(el))
         .child(rows)
         .into_any_element()
 }
@@ -1523,6 +1720,49 @@ fn render_ticket_deploys_section(
             cx,
         );
 
+        let mut cand_deploy_actions = Vec::new();
+        if let Some(rule) = rules.get(&pr.repo) {
+            if !cand.staged && pr.staging_deploy_error.is_none() {
+                let can_staging = rule.has_mode("staging")
+                    && rule
+                        .staging
+                        .as_ref()
+                        .is_some_and(|s| pr.base.as_deref() == Some(s.branch.as_str()));
+                let can_preview =
+                    !can_staging && rule.has_mode("staging") && rule.preview_label.is_some();
+                if can_staging || can_preview {
+                    cand_deploy_actions.push(ReleaseDeployMenuAction::TicketStaging {
+                        ticket_gid: t.gid.clone(),
+                        pr_url: pr.url.clone(),
+                        is_preview: !can_staging,
+                    });
+                }
+                if rule.has_mode("direct") && pr.direct_deploy_error.is_none() {
+                    cand_deploy_actions.push(ReleaseDeployMenuAction::TicketDirect {
+                        ticket_gid: t.gid.clone(),
+                        pr_url: pr.url.clone(),
+                    });
+                }
+            } else if cand.staged
+                && rule.has_mode("promote")
+                && !pr.awaiting_milestone_round.unwrap_or(false)
+            {
+                cand_deploy_actions.push(ReleaseDeployMenuAction::TicketPromote {
+                    ticket_gid: t.gid.clone(),
+                    pr_url: pr.url.clone(),
+                });
+            }
+        }
+        let cand_menu_ctx = ReleaseRowMenuContext {
+            deploy_actions: cand_deploy_actions,
+            deploy_busy: rel_state.busy || live_release_of(dashboard, &t.gid).is_some(),
+            diff_url: repo_diff_compare_url(dashboard, &pr.repo),
+            pr_url: (!pr.url.trim().is_empty()).then(|| pr.url.clone()),
+            pr_label: Some(format!("PR #{} 브라우저에서 열기", pr.number)),
+            commit_url: None,
+            commit_sha: pr.head_sha.clone(),
+        };
+
         list = list.child(
             v_flex()
                 .w_full()
@@ -1530,6 +1770,18 @@ fn render_ticket_deploys_section(
                 .px_4()
                 .py_3p5()
                 .when(idx > 0, |row| row.border_t_1().border_color(palette.border))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.open_context_menu(
+                            ev.position,
+                            build_release_row_menu_items(&cand_menu_ctx),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
                 .child(
                     h_flex()
                         .w_full()
@@ -1594,7 +1846,12 @@ fn render_ticket_deploys_section(
         );
     }
 
-    v_flex().w_full().gap_3().child(header).child(list).into_any_element()
+    v_flex()
+        .w_full()
+        .gap_3()
+        .child(header)
+        .child(list)
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2003,6 +2260,27 @@ fn render_repo_rules_section(
             cx,
         );
 
+        let rule_menu_ctx = ReleaseRowMenuContext {
+            deploy_actions: if r.has_mode("all") && r.staging.is_some() {
+                vec![ReleaseDeployMenuAction::All {
+                    repo: name.clone(),
+                    source: "rule-all-ask",
+                }]
+            } else {
+                Vec::new()
+            },
+            deploy_busy: is_repo_all_deploy_busy(dashboard, rel_state, name),
+            diff_url: repo_diff_compare_url(dashboard, name),
+            pr_url: None,
+            pr_label: None,
+            commit_url: None,
+            commit_sha: dashboard
+                .staging_diffs
+                .iter()
+                .find(|d| d.repo == *name)
+                .and_then(|d| d.staging_head.clone()),
+        };
+
         let mut card = v_flex()
             .w(rems(22.0))
             .flex_grow(1.0)
@@ -2014,6 +2292,18 @@ fn render_repo_rules_section(
             .bg(palette.surface)
             .px_5()
             .py_4()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.open_context_menu(
+                        ev.position,
+                        build_release_row_menu_items(&rule_menu_ctx),
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            )
             .child(header_badges)
             .child(chain_row)
             .child(
@@ -2293,11 +2583,15 @@ fn render_train_section(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_history_section(
+    dashboard: &DashboardState,
     history: &[&Release],
     rules: &BTreeMap<String, DeployRule>,
     modes: &HashMap<String, String>,
+    rel_state: &ReleaseViewState,
     palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let header = div()
         .text_base()
@@ -2378,6 +2672,41 @@ fn render_history_section(
             );
         }
 
+        let rel_pr_url = r
+            .release_pr_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let first_pr = prs
+            .iter()
+            .find(|p| !p.url.trim().is_empty());
+        let hist_menu_ctx = ReleaseRowMenuContext {
+            deploy_actions: if rules
+                .get(&r.repo)
+                .is_some_and(|rule| rule.has_mode("all") && rule.staging.is_some())
+            {
+                vec![ReleaseDeployMenuAction::All {
+                    repo: r.repo.clone(),
+                    source: "hist-all-ask",
+                }]
+            } else {
+                Vec::new()
+            },
+            deploy_busy: is_repo_all_deploy_busy(dashboard, rel_state, &r.repo),
+            diff_url: repo_diff_compare_url(dashboard, &r.repo),
+            pr_url: rel_pr_url
+                .clone()
+                .or_else(|| first_pr.map(|p| p.url.trim().to_string())),
+            pr_label: if rel_pr_url.is_some() {
+                Some("배포 PR 브라우저에서 열기".to_string())
+            } else {
+                first_pr.map(|p| format!("PR #{} 브라우저에서 열기", p.number))
+            },
+            commit_url: None,
+            commit_sha: r.merge_sha.clone(),
+        };
+
         list = list.child(
             v_flex()
                 .w_full()
@@ -2385,6 +2714,18 @@ fn render_history_section(
                 .px_4()
                 .py_3()
                 .when(idx > 0, |row| row.border_t_1().border_color(palette.border))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.open_context_menu(
+                            ev.position,
+                            build_release_row_menu_items(&hist_menu_ctx),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
                 .child(
                     h_flex()
                         .w_full()
@@ -2472,7 +2813,23 @@ fn render_history_section(
         );
     }
 
-    v_flex().w_full().gap_3().child(header).child(list).into_any_element()
+    let hist_all_confirm = render_section_all_confirm_box(
+        "hist-all-ask",
+        "hist-all-confirm",
+        dashboard,
+        rules,
+        rel_state,
+        palette,
+        cx,
+    );
+
+    v_flex()
+        .w_full()
+        .gap_3()
+        .child(header)
+        .when_some(hist_all_confirm, |col, el| col.child(el))
+        .child(list)
+        .into_any_element()
 }
 
 fn render_loading_or_error(

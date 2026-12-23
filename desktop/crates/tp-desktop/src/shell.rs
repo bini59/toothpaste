@@ -23,9 +23,9 @@ use crate::compat_banner::{
     render_app_update_banner, render_compatibility_banner, render_compatibility_modal,
 };
 use crate::context_menu::{
-    ContextMenuAction, ContextMenuItem, ContextMenuState, TextInputContextMenuCapabilities,
-    TextInputTarget, build_sidebar_project_menu_items, build_text_input_menu_items,
-    render_context_menu_overlay,
+    ContextMenuAction, ContextMenuItem, ContextMenuState, ReleaseDeployMenuAction,
+    TextInputContextMenuCapabilities, TextInputTarget, build_sidebar_project_menu_items,
+    build_text_input_menu_items, render_context_menu_overlay,
 };
 use crate::gardener_view::{
     FindingFilter, GardenerTab, GardenerViewState, RepoErrorState, create_gardener_dismiss_input,
@@ -46,7 +46,7 @@ use crate::office_view::{OfficeViewState, render_office_view};
 use crate::onboard_modal::{OnboardModalState, render_onboard_modal};
 use crate::profile_modal::{DeviceFlowState, ProbeState, ProfileModalState, render_profile_modal};
 use crate::project_settings_view::{ProjectSettingsState, render_project_settings_view};
-use crate::release_view::{ReleaseViewState, render_release_view};
+use crate::release_view::{ReleaseConfirmAction, ReleaseViewState, render_release_view};
 use crate::settings_view::{
     AppUpdatePhase, AppUpdateState, GlobalSettingsSection, GlobalSettingsState,
     render_settings_view,
@@ -9892,8 +9892,46 @@ impl DesktopShell {
             ContextMenuAction::CopyText { text, notice } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 if let Some(msg) = notice {
-                    self.chat_state.attachment_notice = Some(msg);
+                    match &self.route {
+                        NavRoute::Board { .. }
+                        | NavRoute::Project {
+                            tab: ProjectTab::Board,
+                            ..
+                        } => {
+                            self.board_state.action_notice = Some(msg);
+                        }
+                        NavRoute::Tickets
+                        | NavRoute::Project {
+                            tab: ProjectTab::Tickets,
+                            ..
+                        } => {
+                            self.tickets_state.action_notice = Some(msg);
+                        }
+                        NavRoute::Milestones { .. }
+                        | NavRoute::Project {
+                            tab: ProjectTab::Milestones,
+                            ..
+                        } => {
+                            self.milestones_state.action_notice = Some(msg);
+                        }
+                        NavRoute::Release => {
+                            self.release_state.action_notice = Some(msg);
+                        }
+                        NavRoute::GlobalChat { .. }
+                        | NavRoute::Project {
+                            tab: ProjectTab::Chat,
+                            ..
+                        } => {
+                            self.chat_state.attachment_notice = Some(msg);
+                        }
+                        _ => {}
+                    }
                     cx.notify();
+                }
+            }
+            ContextMenuAction::OpenUrl { url } => {
+                if !url.trim().is_empty() {
+                    cx.open_url(&url);
                 }
             }
             ContextMenuAction::CopyCodeBlock { copy_key, code } => {
@@ -9967,6 +10005,149 @@ impl DesktopShell {
             ContextMenuAction::CopyProjectId { project_id } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(project_id));
             }
+            ContextMenuAction::OpenTicketDetail(payload) => {
+                let crate::context_menu::TicketDetailMenuPayload {
+                    ticket_gid,
+                    ticket_key,
+                    ticket_name,
+                    ticket_url,
+                    project_id,
+                    is_blocked,
+                    review_pr,
+                } = *payload;
+                if is_blocked {
+                    self.open_blocked_ticket(project_id, ticket_gid, cx);
+                } else {
+                    let on_tickets_table = matches!(
+                        &self.route,
+                        NavRoute::Tickets
+                            | NavRoute::Project {
+                                tab: ProjectTab::Tickets,
+                                ..
+                            }
+                    );
+                    if on_tickets_table {
+                        self.navigate_to_ticket_card_view(ticket_gid, ticket_key, cx);
+                    } else if let Some(rp) = review_pr {
+                        self.open_board_review_modal(
+                            ticket_key,
+                            ticket_name,
+                            rp.pr_number,
+                            rp.pr_url,
+                            rp.summary,
+                            cx,
+                        );
+                    } else if !ticket_url.trim().is_empty() {
+                        cx.open_url(&ticket_url);
+                    } else {
+                        self.navigate_to_ticket_card_view(ticket_gid, ticket_key, cx);
+                    }
+                }
+            }
+            ContextMenuAction::RequestApproveTicket {
+                ticket_gid,
+                ticket_key,
+            } => {
+                self.board_state.confirm_action =
+                    Some(crate::board_view::BoardConfirmAction::Approve(
+                        ticket_gid.clone(),
+                    ));
+                if matches!(
+                    &self.route,
+                    NavRoute::Tickets
+                        | NavRoute::Project {
+                            tab: ProjectTab::Tickets,
+                            ..
+                        }
+                ) {
+                    self.navigate_to_ticket_card_view(ticket_gid, ticket_key, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            ContextMenuAction::CancelApproveTicket { ticket_gid } => {
+                self.approve_board_ticket(&ticket_gid, true, cx);
+            }
+            ContextMenuAction::SetTicketSkipped { ticket_gid, skip } => {
+                self.skip_board_ticket(&ticket_gid, skip, cx);
+            }
+            ContextMenuAction::RequestDropTicket {
+                ticket_gid,
+                ticket_key,
+            } => {
+                self.board_state.confirm_action = Some(crate::board_view::BoardConfirmAction::Drop(
+                    ticket_gid.clone(),
+                ));
+                if matches!(
+                    &self.route,
+                    NavRoute::Tickets
+                        | NavRoute::Project {
+                            tab: ProjectTab::Tickets,
+                            ..
+                        }
+                ) {
+                    self.navigate_to_ticket_card_view(ticket_gid, ticket_key, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            ContextMenuAction::OpenMilestoneDetail { parent_gid } => {
+                self.set_route(
+                    NavRoute::Milestones {
+                        milestone_gid: Some(parent_gid),
+                    },
+                    cx,
+                );
+            }
+            ContextMenuAction::RequestMilestoneDone { parent_gid } => {
+                self.milestones_state.confirming_done_gid = Some(parent_gid.clone());
+                let already_in_detail = matches!(
+                    &self.route,
+                    NavRoute::Milestones {
+                        milestone_gid: Some(cur)
+                    } if cur == &parent_gid
+                );
+                if !already_in_detail {
+                    self.set_route(
+                        NavRoute::Milestones {
+                            milestone_gid: Some(parent_gid),
+                        },
+                        cx,
+                    );
+                } else {
+                    cx.notify();
+                }
+            }
+            ContextMenuAction::CancelMilestoneDone { parent_gid } => {
+                self.submit_milestone_done(&parent_gid, true, false, cx);
+            }
+            ContextMenuAction::RequestReleaseDeploy(deploy_action) => {
+                self.release_state.confirm_action = Some(match deploy_action {
+                    ReleaseDeployMenuAction::All { repo, source } => ReleaseConfirmAction::All {
+                        repo,
+                        source,
+                        bump: tp_core::VersionBump::Patch,
+                    },
+                    ReleaseDeployMenuAction::TicketStaging {
+                        ticket_gid, pr_url, ..
+                    } => ReleaseConfirmAction::TicketStaging { ticket_gid, pr_url },
+                    ReleaseDeployMenuAction::TicketDirect { ticket_gid, pr_url } => {
+                        ReleaseConfirmAction::TicketDirect {
+                            ticket_gid,
+                            pr_url,
+                            bump: tp_core::VersionBump::Patch,
+                        }
+                    }
+                    ReleaseDeployMenuAction::TicketPromote { ticket_gid, pr_url } => {
+                        ReleaseConfirmAction::TicketPromote {
+                            ticket_gid,
+                            pr_url,
+                            bump: tp_core::VersionBump::Patch,
+                        }
+                    }
+                });
+                cx.notify();
+            }
             ContextMenuAction::TextInputCut(target) => {
                 if let Some((_, focus_handle)) = self.text_input_capabilities_and_focus(&target, cx)
                 {
@@ -10002,6 +10183,28 @@ impl DesktopShell {
                 }
             }
         }
+    }
+
+    fn navigate_to_ticket_card_view(
+        &mut self,
+        ticket_gid: String,
+        ticket_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        let ticket = self
+            .dashboard_state
+            .as_ref()
+            .and_then(|d| d.tickets.iter().find(|t| t.gid == ticket_gid));
+        let (route, clear_filter) = resolve_ticket_card_navigation(
+            ticket,
+            ticket_gid,
+            ticket_key,
+            self.board_state.project_filter.as_deref(),
+        );
+        if clear_filter {
+            self.board_state.project_filter = None;
+        }
+        self.set_route(route, cx);
     }
 
     // ------------------------------------------------------------ Automations Actions
@@ -14140,6 +14343,39 @@ pub(crate) fn write_temp_attachment_file(name: &str, bytes: &[u8]) -> Result<Pat
     Ok(path)
 }
 
+fn resolve_ticket_card_navigation(
+    ticket: Option<&tp_core::Ticket>,
+    ticket_gid: String,
+    ticket_key: String,
+    current_board_project_filter: Option<&str>,
+) -> (NavRoute, bool) {
+    if let Some(t) = ticket
+        && let Some(parent_gid) = t.parent_gid.as_deref().filter(|s| !s.is_empty())
+        && (!tp_core::on_board(t)
+            || (tp_core::is_milestone_ticket(&t.gid)
+                && matches!(t.stage.as_str(), "collecting" | "ms_hold")))
+    {
+        return (
+            NavRoute::Milestones {
+                milestone_gid: Some(parent_gid.to_string()),
+            },
+            false,
+        );
+    }
+
+    let clear_filter = current_board_project_filter.is_some_and(|filter| {
+        ticket.and_then(|t| t.project_name.as_deref()) != Some(filter)
+    });
+    (
+        NavRoute::Board {
+            ticket_key: Some(ticket_key),
+            ticket_gid: Some(ticket_gid),
+            project_id: None,
+        },
+        clear_filter,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15442,5 +15678,94 @@ mod tests {
                 conversation_id: None
             }
         );
+    }
+
+    #[test]
+    fn resolve_ticket_card_navigation_handles_milestone_subtasks_and_board_filter() {
+        let mut subtask: tp_core::Ticket = serde_json::from_value(serde_json::json!({
+            "gid": "sub-1",
+            "key": "TP-101",
+            "name": "하위 작업",
+            "stage": "reviewed",
+            "in_milestone": 1,
+            "parent_gid": "ms-parent-1",
+            "project_name": "toothpaste"
+        }))
+        .expect("subtask json");
+        let (route, clear_filter) = resolve_ticket_card_navigation(
+            Some(&subtask),
+            subtask.gid.clone(),
+            subtask.key.clone(),
+            Some("other-proj"),
+        );
+        assert_eq!(
+            route,
+            NavRoute::Milestones {
+                milestone_gid: Some("ms-parent-1".to_string()),
+            }
+        );
+        assert!(!clear_filter);
+
+        // Milestone PR ticket grouped as a milestone card on the board (collecting/ms_hold)
+        // also renders its individual ticket card on the milestone detail screen.
+        subtask.gid = "ms:ms-parent-1:bini59/toothpaste".to_string();
+        subtask.in_milestone = Some(0);
+        subtask.stage = "collecting".to_string();
+        assert!(tp_core::on_board(&subtask));
+        let (route, clear_filter) = resolve_ticket_card_navigation(
+            Some(&subtask),
+            subtask.gid.clone(),
+            subtask.key.clone(),
+            Some("other-proj"),
+        );
+        assert_eq!(
+            route,
+            NavRoute::Milestones {
+                milestone_gid: Some("ms-parent-1".to_string()),
+            }
+        );
+        assert!(!clear_filter);
+
+        // Normal board ticket with a mismatched project filter clears the filter.
+        let board_ticket: tp_core::Ticket = serde_json::from_value(serde_json::json!({
+            "gid": "t-200",
+            "key": "TP-200",
+            "name": "보드 티켓",
+            "stage": "reviewed",
+            "project_name": "toothpaste"
+        }))
+        .expect("board ticket json");
+        let (route, clear_filter) = resolve_ticket_card_navigation(
+            Some(&board_ticket),
+            board_ticket.gid.clone(),
+            board_ticket.key.clone(),
+            Some("other-proj"),
+        );
+        assert_eq!(
+            route,
+            NavRoute::Board {
+                ticket_key: Some("TP-200".to_string()),
+                ticket_gid: Some("t-200".to_string()),
+                project_id: None,
+            }
+        );
+        assert!(clear_filter);
+
+        // Matching project filter is preserved.
+        let (route, clear_filter) = resolve_ticket_card_navigation(
+            Some(&board_ticket),
+            board_ticket.gid.clone(),
+            board_ticket.key.clone(),
+            Some("toothpaste"),
+        );
+        assert_eq!(
+            route,
+            NavRoute::Board {
+                ticket_key: Some("TP-200".to_string()),
+                ticket_gid: Some("t-200".to_string()),
+                project_id: None,
+            }
+        );
+        assert!(!clear_filter);
     }
 }
