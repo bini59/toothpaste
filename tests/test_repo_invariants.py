@@ -717,6 +717,147 @@ def check_compose_data_volume(compose_text: str) -> list[str]:
     return errors
 
 
+REQUIRED_DEPENDABOT_ECOSYSTEMS: tuple[tuple[str, str], ...] = (
+    ("npm", "/web"),
+    ("cargo", "/desktop"),
+    ("github-actions", "/"),
+    ("docker", "/docker"),
+)
+
+
+def check_dependabot_config(dependabot_yml: str) -> list[str]:
+    """Ensure .github/dependabot.yml configures weekly updates with PR limits for all ecosystems."""
+    lines = [_strip_yaml_comment(ln).rstrip() for ln in dependabot_yml.splitlines()]
+    lines = [ln for ln in lines if ln.strip()]
+
+    version: str | None = None
+    in_updates = False
+    updates: list[dict[str, str]] = []
+    cur: dict[str, str] | None = None
+    updates_item_indent: int | None = None
+    in_schedule = False
+    schedule_indent: int | None = None
+
+    for raw in lines:
+        indent = len(raw) - len(raw.lstrip(" "))
+        stripped = raw.strip()
+        if indent == 0:
+            in_schedule = False
+            schedule_indent = None
+            cur = None
+            updates_item_indent = None
+            if stripped.startswith("version:"):
+                version = _unquote_yaml(stripped.split(":", 1)[1])
+                in_updates = False
+            elif stripped == "updates:":
+                in_updates = True
+            else:
+                in_updates = False
+            continue
+
+        if not in_updates:
+            continue
+
+        if stripped.startswith("- ") and (updates_item_indent is None or indent == updates_item_indent):
+            in_schedule = False
+            schedule_indent = None
+            cur = {}
+            updates.append(cur)
+            updates_item_indent = indent
+            rest = stripped[2:].strip()
+            if ":" in rest:
+                k, v = rest.split(":", 1)
+                cur[k.strip()] = _unquote_yaml(v)
+            continue
+
+        if cur is None or updates_item_indent is None:
+            continue
+
+        if in_schedule and schedule_indent is not None and indent > schedule_indent:
+            if ":" in stripped:
+                k, v = stripped.split(":", 1)
+                cur[f"schedule.{k.strip()}"] = _unquote_yaml(v)
+            continue
+
+        in_schedule = False
+        schedule_indent = None
+        if indent > updates_item_indent and ":" in stripped:
+            k, v = stripped.split(":", 1)
+            key = k.strip()
+            val = _unquote_yaml(v)
+            if key == "schedule" and not val:
+                in_schedule = True
+                schedule_indent = indent
+            else:
+                cur[key] = val
+
+    errors: list[str] = []
+    if version != "2":
+        errors.append(f".github/dependabot.yml: version must be 2, got {version!r}")
+
+    by_key: dict[tuple[str, str], dict[str, str]] = {}
+    for entry in updates:
+        eco = entry.get("package-ecosystem", "")
+        directory = entry.get("directory", "")
+        if (eco, directory) in by_key:
+            errors.append(f".github/dependabot.yml: duplicate entry for ({eco!r}, {directory!r})")
+        by_key[(eco, directory)] = entry
+
+    for eco, directory in REQUIRED_DEPENDABOT_ECOSYSTEMS:
+        entry = by_key.get((eco, directory))
+        if entry is None:
+            errors.append(f".github/dependabot.yml: missing entry for package-ecosystem={eco!r} directory={directory!r}")
+            continue
+        if entry.get("schedule.interval") != "weekly":
+            errors.append(
+                f".github/dependabot.yml: ({eco}, {directory}) schedule.interval must be 'weekly', got {entry.get('schedule.interval')!r}"
+            )
+        if entry.get("target-branch") != "staging":
+            errors.append(
+                f".github/dependabot.yml: ({eco}, {directory}) target-branch must be 'staging', got {entry.get('target-branch')!r}"
+            )
+        limit_raw = entry.get("open-pull-requests-limit", "")
+        if not limit_raw.isdigit() or int(limit_raw) <= 0:
+            errors.append(
+                f".github/dependabot.yml: ({eco}, {directory}) open-pull-requests-limit must be a positive integer, got {limit_raw!r}"
+            )
+    return errors
+
+
+def check_dockerfile_hardening(dockerfile_text: str) -> list[str]:
+    """Ensure docker/Dockerfile keeps toolchains non-world-writable and pins/verifies supply-chain inputs."""
+    errors: list[str] = []
+    active_lines = [ln for ln in dockerfile_text.splitlines() if not ln.lstrip().startswith("#")]
+    active = "\n".join(active_lines)
+
+    if re.search(r"chmod\b[^\n]*(?:a\+r?wX?|[ao]\+w|777)[^\n]*/usr/local/(?:rustup|cargo)", active):
+        errors.append("docker/Dockerfile: /usr/local/rustup and /usr/local/cargo must not be world-writable")
+    if not re.search(r"chmod\s+-R\s+(?:go-w,a\+rX|a\+rX,go-w)\s+/usr/local/rustup\s+/usr/local/cargo", active):
+        errors.append("docker/Dockerfile: must set read-only non-world-writable permissions on /usr/local/rustup and /usr/local/cargo")
+    if "sh.rustup.rs" in active:
+        errors.append("docker/Dockerfile: must not execute unverified sh.rustup.rs installer script")
+    if "static.rust-lang.org/rustup/archive/" not in active or "sha256sum -c -" not in active:
+        errors.append("docker/Dockerfile: must download rustup-init from official archive and verify SHA-256")
+
+    for arg_name in (
+        "RUSTUP_VERSION",
+        "RUSTUP_INIT_SHA256_AMD64",
+        "RUSTUP_INIT_SHA256_ARM64",
+        "CLAUDE_CODE_VERSION",
+        "CODEX_VERSION",
+    ):
+        if not re.search(rf"^ARG\s+{arg_name}=\S+", active, re.MULTILINE):
+            errors.append(f"docker/Dockerfile: missing pinned default ARG {arg_name}=<value>")
+
+    if '"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"' not in active:
+        errors.append("docker/Dockerfile: @anthropic-ai/claude-code must be pinned with CLAUDE_CODE_VERSION ARG")
+    if '"@openai/codex@${CODEX_VERSION}"' not in active:
+        errors.append("docker/Dockerfile: @openai/codex must be pinned with CODEX_VERSION ARG")
+    if not re.search(r"^USER\s+node\s*$", active, re.MULTILINE):
+        errors.append("docker/Dockerfile: must run as non-root USER node")
+    return errors
+
+
 def check_fixed_port_bindings(rel_path: str, source: str) -> list[str]:
     tree = ast.parse(source, rel_path)
     errors: list[str] = []
@@ -3019,6 +3160,23 @@ class RepoInvariantsTest(unittest.TestCase):
             "  tp-home:\n"
         )
         self.assertTrue(check_compose_data_volume(missing_top))
+
+    def test_dependabot_config_and_negative_self_test(self):
+        dependabot = (ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+        self.assertEqual(check_dependabot_config(dependabot), [])
+        self.assertTrue(check_dependabot_config(dependabot.replace('interval: "weekly"', 'interval: "daily"', 1)))
+        self.assertTrue(check_dependabot_config(dependabot.replace('directory: "/desktop"', 'directory: "/other"', 1)))
+        self.assertTrue(check_dependabot_config(dependabot.replace("open-pull-requests-limit: 5", "open-pull-requests-limit: 0", 1)))
+        self.assertTrue(check_dependabot_config(dependabot.replace('target-branch: "staging"', 'target-branch: "main"', 1)))
+
+    def test_dockerfile_hardening_and_negative_self_test(self):
+        dockerfile = (ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
+        self.assertEqual(check_dockerfile_hardening(dockerfile), [])
+        self.assertTrue(check_dockerfile_hardening(dockerfile.replace("chmod -R go-w,a+rX /usr/local/rustup /usr/local/cargo", "chmod -R a+rwX /usr/local/rustup")))
+        self.assertTrue(check_dockerfile_hardening(dockerfile.replace("static.rust-lang.org/rustup/archive/", "sh.rustup.rs/")))
+        self.assertTrue(check_dockerfile_hardening(dockerfile.replace("sha256sum -c -", "true")))
+        self.assertTrue(check_dockerfile_hardening(dockerfile.replace('"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"', "@anthropic-ai/claude-code")))
+        self.assertTrue(check_dockerfile_hardening(dockerfile.replace('"@openai/codex@${CODEX_VERSION}"', "@openai/codex")))
 
     def test_test_hygiene_invariants(self):
         without_rowid_tables = discover_without_rowid_tables(TICKET_PILOT_DIR)

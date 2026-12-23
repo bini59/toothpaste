@@ -320,17 +320,21 @@ class DockerfileContractTest(unittest.TestCase):
     def test_runtime_layers_separate_deps_from_source_and_preserve_contract(self):
         apt_pos = self.dockerfile.index("--mount=type=cache,target=/var/cache/apt,sharing=locked")
         lists_pos = self.dockerfile.index("--mount=type=cache,target=/var/lib/apt/lists,sharing=locked")
-        npm_pos = self.dockerfile.index("@anthropic-ai/claude-code @openai/codex")
+        npm_pos = self.dockerfile.index('"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"')
+        codex_pos = self.dockerfile.index('"@openai/codex@${CODEX_VERSION}"')
         uid_pos = self.dockerfile.index("ARG TP_UID=1000")
         copy_pos = self.dockerfile.index("COPY --chown=node:node . /opt/tp")
         ver_pos = self.dockerfile.index("ARG TP_RELEASE_VERSION")
         self.assertLess(apt_pos, lists_pos)
         self.assertLess(lists_pos, npm_pos)
-        self.assertLess(npm_pos, uid_pos)
+        self.assertLess(npm_pos, codex_pos)
+        self.assertLess(codex_pos, uid_pos)
         self.assertLess(uid_pos, copy_pos)
         self.assertLess(copy_pos, ver_pos)
 
         for required in (
+            "ARG CLAUDE_CODE_VERSION=",
+            "ARG CODEX_VERSION=",
             "ARG TP_UID=1000",
             "ARG TP_GID=1000",
             "ARG TP_HOME=/home/node",
@@ -352,10 +356,13 @@ class DockerfileContractTest(unittest.TestCase):
 
     def test_rust_toolchain_and_gpui_deps_contract(self):
         lists_pos = self.dockerfile.index("--mount=type=cache,target=/var/lib/apt/lists,sharing=locked")
-        rustup_pos = self.dockerfile.index("https://sh.rustup.rs")
+        rustup_pos = self.dockerfile.index("https://static.rust-lang.org/rustup/archive/")
         uid_pos = self.dockerfile.index("ARG TP_UID=1000")
         self.assertLess(lists_pos, rustup_pos)
         self.assertLess(rustup_pos, uid_pos)
+
+        self.assertNotIn("sh.rustup.rs", self.dockerfile)
+        self.assertNotIn("a+rwX", self.dockerfile)
 
         for required in (
             "build-essential",
@@ -375,9 +382,15 @@ class DockerfileContractTest(unittest.TestCase):
             "libfreetype-dev",
             "libsecret-1-dev",
             "libdbus-1-dev",
-            "--default-toolchain stable",
+            "ARG RUSTUP_VERSION=",
+            "ARG RUSTUP_INIT_SHA256_AMD64=",
+            "ARG RUSTUP_INIT_SHA256_ARM64=",
+            "ARG RUST_TOOLCHAIN=stable",
+            "sha256sum -c -",
+            '--default-toolchain "${RUST_TOOLCHAIN}"',
             "--component clippy",
             "--component rustfmt",
+            "chmod -R go-w,a+rX /usr/local/rustup /usr/local/cargo",
             "RUSTUP_HOME=/usr/local/rustup",
             "CARGO_HOME=/home/node/.cargo",
             ".cargo",
@@ -387,7 +400,15 @@ class DockerfileContractTest(unittest.TestCase):
 
         for wf in ("staging-ci.yml", "test.yml"):
             text = (ROOT / ".github" / "workflows" / wf).read_text(encoding="utf-8")
-            for cmd in ("rustc --version", "cargo --version", "cargo clippy --version", "rustfmt --version"):
+            for cmd in (
+                "claude --version",
+                "codex --version",
+                "rustc --version",
+                "cargo --version",
+                "cargo clippy --version",
+                "rustfmt --version",
+                'test ! -w "$RUSTUP_HOME"',
+            ):
                 self.assertIn(cmd, text, f"{wf} missing {cmd}")
 
     def test_bundled_skills_included_in_docker_build_context(self):
