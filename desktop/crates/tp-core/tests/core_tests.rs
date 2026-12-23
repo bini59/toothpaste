@@ -4914,28 +4914,66 @@ fn tray_badge_summary_and_profile_store_tray_notification_preferences() {
     assert_eq!(summary.badge_text.as_deref(), Some("7"));
     assert_eq!(summary.tooltip, "toothpaste — 긴급 2 · 조치 1 · 채팅 4");
 
-    // ProfileStore persistence for minimize_to_tray & native_notifications_enabled (defaults true)
+    // ProfileStore persistence for minimize_to_tray, always_show_tray_icon & native_notifications_enabled (defaults true)
     let cfg = Arc::new(MemoryConfigBackend::new());
     let toks = Arc::new(MemoryTokenStore::new());
     let store = ProfileStore::open(cfg.clone(), toks.clone()).expect("open");
     assert!(store.minimize_to_tray());
+    assert!(store.always_show_tray_icon());
     assert!(store.native_notifications_enabled());
+    // Toggling minimize_to_tray independently keeps always_show_tray_icon intact across reload.
     assert!(!store.set_minimize_to_tray(false).expect("set tray"));
+    assert!(store.always_show_tray_icon());
     assert!(
         !store
             .set_native_notifications_enabled(false)
             .expect("set notif")
     );
 
-    let reloaded = ProfileStore::open(cfg, toks).expect("reload");
+    let reloaded = ProfileStore::open(cfg.clone(), toks.clone()).expect("reload");
     assert!(!reloaded.minimize_to_tray());
+    assert!(reloaded.always_show_tray_icon());
     assert!(!reloaded.native_notifications_enabled());
+    assert!(
+        !reloaded
+            .set_always_show_tray_icon(false)
+            .expect("set always show tray false")
+    );
     assert!(reloaded.set_minimize_to_tray(true).expect("restore tray"));
     assert!(
         reloaded
             .set_native_notifications_enabled(true)
             .expect("restore notif")
     );
+
+    let reloaded_again = ProfileStore::open(cfg, toks).expect("reload again");
+    assert!(reloaded_again.minimize_to_tray());
+    assert!(!reloaded_again.always_show_tray_icon());
+    assert!(
+        reloaded_again
+            .set_always_show_tray_icon(true)
+            .expect("restore always show tray")
+    );
+
+    // Legacy config without always_show_tray_icon preserves minimize_to_tray=false compatibility.
+    use tp_core::ConfigBackend as _;
+    let legacy_cfg = Arc::new(MemoryConfigBackend::new());
+    legacy_cfg
+        .save(r#"{"version":1,"profiles":[],"minimize_to_tray":false}"#)
+        .expect("save legacy");
+    let legacy_store =
+        ProfileStore::open(legacy_cfg.clone(), Arc::new(MemoryTokenStore::new())).expect("open legacy");
+    assert!(!legacy_store.minimize_to_tray());
+    assert!(!legacy_store.always_show_tray_icon());
+    assert!(
+        legacy_store
+            .set_always_show_tray_icon(true)
+            .expect("enable always show independently")
+    );
+    let legacy_reloaded =
+        ProfileStore::open(legacy_cfg, Arc::new(MemoryTokenStore::new())).expect("reload legacy");
+    assert!(!legacy_reloaded.minimize_to_tray());
+    assert!(legacy_reloaded.always_show_tray_icon());
 }
 
 #[tokio::test]

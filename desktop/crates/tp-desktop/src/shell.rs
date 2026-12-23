@@ -59,7 +59,9 @@ use crate::switcher::{
 };
 use crate::theme::{ThemePreference, TpTheme, apply_tp_theme, profile_color_tokens};
 use crate::tickets_view::{TicketsViewState, render_tickets_view};
-use crate::tray::{TrayAction, TrayController};
+use crate::tray::{
+    TrayAction, TrayController, TrayRouteTarget, build_tray_menu_model, effective_tray_visible,
+};
 use crate::ui::{PillTone, pill_badge, server_color_badge, text_secondary_size};
 use crate::usage_card::{UsageCardState, render_usage_card_section};
 use crate::webview_preview::{
@@ -1071,7 +1073,9 @@ pub struct DesktopShell {
     pub(crate) theme_preference: ThemePreference,
     pub(crate) ui_scale_percent: u16,
     pub(crate) minimize_to_tray: bool,
+    pub(crate) always_show_tray_icon: bool,
     pub(crate) native_notifications_enabled: bool,
+    window_hidden_to_tray: bool,
     allow_close_quit: bool,
     last_menu_state: Option<AppMenuState>,
     notification_tracker: NativeNotificationTracker,
@@ -1149,6 +1153,7 @@ impl DesktopShell {
             Arc::new(ProfileStore::open_native().unwrap_or_else(|_| ProfileStore::in_memory()));
         let ui_scale_percent = store.ui_scale_percent();
         let minimize_to_tray = store.minimize_to_tray();
+        let always_show_tray_icon = store.always_show_tray_icon();
         let native_notifications_enabled = store.native_notifications_enabled();
         apply_tp_theme(ThemePreference::System, ui_scale_percent, Some(window), cx);
         let focus_handle = cx.focus_handle();
@@ -1269,17 +1274,29 @@ impl DesktopShell {
         {
             let entity = cx.entity().downgrade();
             window.on_window_should_close(cx, move |window, cx| {
-                let (allow_close_quit, minimize_to_tray) = entity
-                    .read_with(cx, |shell, _| (shell.allow_close_quit, shell.minimize_to_tray))
-                    .unwrap_or((true, false));
-                apply_window_close_policy(allow_close_quit, minimize_to_tray, window, cx)
+                entity
+                    .update(cx, |shell, cx| shell.close_or_hide_main_window(window, cx))
+                    .unwrap_or_else(|_| apply_window_close_policy(true, false, window, cx))
             });
         }
 
         let mut notification_tracker = NativeNotificationTracker::new();
         let _ = notification_tracker.ingest_snapshot(&initial_snapshot, false);
-        let mut tray_controller = TrayController::new(minimize_to_tray, event_tx.clone());
-        tray_controller.update_badge(&summarize_tray_badge(&initial_snapshot));
+        let initial_tray_visible =
+            effective_tray_visible(always_show_tray_icon, minimize_to_tray, false);
+        let initial_badge = summarize_tray_badge(&initial_snapshot);
+        let mut tray_controller = TrayController::new(initial_tray_visible, event_tx.clone());
+        tray_controller.update_badge(&initial_badge);
+        let initial_profiles = store.profiles();
+        let initial_menu = build_tray_menu_model(
+            None,
+            &initial_badge,
+            &[],
+            &[],
+            &initial_profiles,
+            active_profile_id.as_deref(),
+        );
+        tray_controller.update_menu(&initial_menu);
 
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1673,6 +1690,12 @@ impl DesktopShell {
                 cx.notify();
             }
         }));
+        subscriptions.push(cx.observe_window_activation(window, |this, window, _cx| {
+            if window.is_window_active() && this.window_hidden_to_tray {
+                this.window_hidden_to_tray = false;
+                this.sync_tray_visibility();
+            }
+        }));
         subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
             window.focus(&this.focus_handle, cx);
         }));
@@ -1717,7 +1740,9 @@ impl DesktopShell {
             theme_preference: ThemePreference::System,
             ui_scale_percent,
             minimize_to_tray,
+            always_show_tray_icon,
             native_notifications_enabled,
+            window_hidden_to_tray: false,
             allow_close_quit: false,
             last_menu_state: None,
             notification_tracker,
@@ -1796,8 +1821,16 @@ impl DesktopShell {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        apply_window_close_policy(self.allow_close_quit, self.minimize_to_tray, window, cx);
+    ) -> bool {
+        if should_keep_in_tray_on_close(
+            self.allow_close_quit,
+            self.minimize_to_tray,
+            TrayController::is_supported(),
+        ) {
+            self.window_hidden_to_tray = true;
+            self.sync_tray_visibility();
+        }
+        apply_window_close_policy(self.allow_close_quit, self.minimize_to_tray, window, cx)
     }
 
     pub(crate) fn close_webview_preview(&self, cx: &mut App) {
@@ -1826,6 +1859,7 @@ impl DesktopShell {
                 MultiInboxProfileInput::new(profile, token)
             })
             .collect();
+        self.sync_tray_menu();
     }
 
     pub(crate) fn active_profile(&self) -> Option<ServerProfile> {
@@ -1857,6 +1891,7 @@ impl DesktopShell {
                 let tray_summary = summarize_tray_badge(&snap);
                 self.tray_controller.update_badge(&tray_summary);
                 self.inbox_snapshot = snap;
+                self.sync_tray_menu();
                 cx.notify();
             }
             ShellAsyncEvent::ClearCopiedCodeBlock(generation) => {
@@ -1866,12 +1901,68 @@ impl DesktopShell {
             }
             ShellAsyncEvent::TrayAction(action) => match action {
                 TrayAction::Open => {
-                    cx.activate(true);
-                    window.activate_window();
+                    self.activate_main_window(window, cx);
+                }
+                TrayAction::ToggleWindow => {
+                    let should_activate = self.window_hidden_to_tray
+                        || (cfg!(target_os = "macos") && !window.is_window_active());
+                    if should_activate {
+                        self.activate_main_window(window, cx);
+                    } else {
+                        self.hide_main_window(window, cx);
+                    }
+                }
+                TrayAction::Navigate(target) => {
+                    self.activate_main_window(window, cx);
+                    match target {
+                        TrayRouteTarget::GlobalChat => self.set_route(
+                            NavRoute::GlobalChat {
+                                conversation_id: None,
+                            },
+                            cx,
+                        ),
+                        TrayRouteTarget::Inbox => self.set_route(NavRoute::Inbox, cx),
+                        TrayRouteTarget::Board => self.set_route(
+                            NavRoute::Board {
+                                ticket_key: None,
+                                ticket_gid: None,
+                                project_id: None,
+                            },
+                            cx,
+                        ),
+                        TrayRouteTarget::Blocked => self.open_blocked_ticket(None, None, cx),
+                        TrayRouteTarget::Milestones => self.set_route(
+                            NavRoute::Milestones {
+                                milestone_gid: None,
+                            },
+                            cx,
+                        ),
+                        TrayRouteTarget::Release => self.set_route(NavRoute::Release, cx),
+                        TrayRouteTarget::Office => self.open_office(cx),
+                        TrayRouteTarget::Settings => self.open_settings(cx),
+                    }
+                }
+                TrayAction::OpenProject(project_id) => {
+                    self.activate_main_window(window, cx);
+                    self.open_project(project_id, ProjectTab::Chat, None, cx);
+                }
+                TrayAction::SwitchProfile(profile_id) => {
+                    self.select_profile(&profile_id, window, cx);
+                    if !self.sync_tray_menu() {
+                        // Clicking an already-checked CheckMenuItem toggles its native checkmark;
+                        // force-reapply the menu so the active profile stays checked.
+                        self.tray_controller.force_refresh_menu();
+                    }
+                }
+                TrayAction::RefreshNow => {
+                    self.refresh_scoped_inbox(cx);
+                    self.refresh_board_state(cx);
+                    if self.active_profile_id.is_some() {
+                        self.load_projects(None, None, false, cx);
+                    }
                 }
                 TrayAction::CheckUpdate => {
-                    cx.activate(true);
-                    window.activate_window();
+                    self.activate_main_window(window, cx);
                     self.open_global_settings_section(GlobalSettingsSection::Advanced, cx);
                     self.check_for_app_update(cx);
                 }
@@ -1881,8 +1972,7 @@ impl DesktopShell {
                 }
             },
             ShellAsyncEvent::NativeNotificationClicked(tag) => {
-                cx.activate(true);
-                window.activate_window();
+                self.activate_main_window(window, cx);
                 if let Some(target) = self.notification_tracker.resolve_click_target(&tag) {
                     self.open_inbox_item(target, window, cx);
                 }
@@ -1915,6 +2005,7 @@ impl DesktopShell {
                         self.dashboard_state = Some(*state);
                         self.active_status_error = None;
                         self.sync_dev_server_poll();
+                        self.sync_tray_menu();
                         if self
                             .usage_state
                             .should_refresh(self.active_profile_id.as_deref())
@@ -2109,6 +2200,7 @@ impl DesktopShell {
                 }
                 if let Some(next_state) = state {
                     self.dashboard_state = Some(*next_state);
+                    self.sync_tray_menu();
                 }
                 cx.notify();
             }
@@ -2153,6 +2245,7 @@ impl DesktopShell {
                 {
                     self.reload_selected_blocked_history(cx);
                 }
+                self.sync_tray_menu();
                 cx.notify();
             }
             ShellAsyncEvent::ChatConversationsLoaded {
@@ -2995,6 +3088,7 @@ impl DesktopShell {
                         });
                         if let Some(st) = next_state {
                             self.dashboard_state = Some(*st);
+                            self.sync_tray_menu();
                         }
                     }
                     Err(CoreError::OtherSubtasksInProgress {
@@ -3036,6 +3130,7 @@ impl DesktopShell {
                 }
                 if let Some(st) = state {
                     self.dashboard_state = Some(*st);
+                    self.sync_tray_menu();
                 }
                 if self.milestones_state.active_dev_port_gid.as_deref() == Some(gid.as_str()) {
                     self.milestones_state.active_dev_port_gid = None;
@@ -3092,6 +3187,7 @@ impl DesktopShell {
                         }
                         if let Some(st) = next_state {
                             self.dashboard_state = Some(*st);
+                            self.sync_tray_menu();
                         }
                         self.sync_dev_server_poll();
                     }
@@ -3131,6 +3227,7 @@ impl DesktopShell {
                 }
                 if let Some(st) = state {
                     self.dashboard_state = Some(*st);
+                    self.sync_tray_menu();
                 }
                 self.sync_dev_server_poll();
                 cx.notify();
@@ -3141,6 +3238,7 @@ impl DesktopShell {
                 }
                 self.dashboard_state = Some(*state);
                 self.sync_dev_server_poll();
+                self.sync_tray_menu();
                 cx.notify();
             }
             ShellAsyncEvent::ReleaseActionDone {
@@ -3165,6 +3263,7 @@ impl DesktopShell {
                 }
                 if let Some(st) = state {
                     self.dashboard_state = Some(*st);
+                    self.sync_tray_menu();
                 }
                 cx.notify();
             }
@@ -3219,6 +3318,7 @@ impl DesktopShell {
                 self.blocked_state.action_error = error;
                 if let Some(st) = state {
                     self.dashboard_state = Some(*st);
+                    self.sync_tray_menu();
                 }
                 self.reload_selected_blocked_history(cx);
                 cx.notify();
@@ -5108,6 +5208,7 @@ impl DesktopShell {
         self.switch_active_session_to(profile_id, deleted_profile_id, window, cx);
         self.route = sanitize_route_for_profile_switch(&self.route, reset_scoped_route_params);
         self.sync_dev_server_poll();
+        self.sync_tray_menu();
         if profile_id.is_some() {
             self.load_projects(None, None, false, cx);
             if self.usage_state.should_refresh(profile_id) {
@@ -5161,6 +5262,7 @@ impl DesktopShell {
             return;
         };
         if self.store.toggle_starred_project(&profile_id, project_id).is_ok() {
+            self.sync_tray_menu();
             cx.notify();
         }
     }
@@ -5417,10 +5519,69 @@ impl DesktopShell {
         self.set_ui_scale(DEFAULT_UI_SCALE_PERCENT, window, cx);
     }
 
+    fn sync_tray_visibility(&mut self) {
+        let visible = effective_tray_visible(
+            self.always_show_tray_icon,
+            self.minimize_to_tray,
+            self.window_hidden_to_tray,
+        );
+        self.tray_controller.set_visible(visible);
+    }
+
+    fn sync_tray_menu(&mut self) -> bool {
+        let badge = summarize_tray_badge(&self.inbox_snapshot);
+        let starred_ids = self
+            .active_profile_id
+            .as_deref()
+            .map(|id| self.store.starred_projects(id))
+            .unwrap_or_default();
+        let profiles = self.store.profiles();
+        let model = build_tray_menu_model(
+            self.dashboard_state.as_ref(),
+            &badge,
+            &self.chat_state.projects,
+            &starred_ids,
+            &profiles,
+            self.active_profile_id.as_deref(),
+        );
+        self.tray_controller.update_menu(&model)
+    }
+
+    fn activate_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window_hidden_to_tray = false;
+        self.sync_tray_visibility();
+        cx.activate(true);
+        window.activate_window();
+    }
+
+    fn hide_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window_hidden_to_tray = true;
+        self.sync_tray_visibility();
+        #[cfg(target_os = "macos")]
+        {
+            let _ = window;
+            cx.hide();
+        }
+        #[cfg(target_os = "windows")]
+        window.minimize_window();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = (window, cx);
+    }
+
     pub(crate) fn set_minimize_to_tray(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let saved = self.store.set_minimize_to_tray(enabled).unwrap_or(enabled);
         self.minimize_to_tray = saved;
-        self.tray_controller.set_visible(saved);
+        self.sync_tray_visibility();
+        cx.notify();
+    }
+
+    pub(crate) fn set_always_show_tray_icon(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let saved = self
+            .store
+            .set_always_show_tray_icon(enabled)
+            .unwrap_or(enabled);
+        self.always_show_tray_icon = saved;
+        self.sync_tray_visibility();
         cx.notify();
     }
 
