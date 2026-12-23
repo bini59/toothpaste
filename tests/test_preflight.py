@@ -259,7 +259,7 @@ class CiAndDockerContractTests(unittest.TestCase):
         self.assertIn('pip install --disable-pip-version-check "ruff==${RUFF_VER}"', dockerfile)
         self.assertIn('npm install -g --no-audit --no-fund "pyright@${PYRIGHT_VER}"', dockerfile)
         self.assertIn("ln -sf /opt/py-dev/bin/ruff /usr/local/bin/ruff", dockerfile)
-        self.assertIn("chmod -R a+rX /opt/py-dev", dockerfile)
+        self.assertIn("chmod -R go-w,a+rX /opt/py-dev", dockerfile)
         self.assertIn("ruff --version", dockerfile)
         self.assertIn("pyright --version", dockerfile)
         self.assertNotIn("/home/node/.cache/pyright-python", dockerfile)
