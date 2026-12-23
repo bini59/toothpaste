@@ -1846,21 +1846,10 @@ fn render_ticket_deploys_section(
         );
     }
 
-    let hist_all_confirm = render_section_all_confirm_box(
-        "hist-all-ask",
-        "hist-all-confirm",
-        dashboard,
-        rules,
-        rel_state,
-        palette,
-        cx,
-    );
-
     v_flex()
         .w_full()
         .gap_3()
         .child(header)
-        .when_some(hist_all_confirm, |col, el| col.child(el))
         .child(list)
         .into_any_element()
 }

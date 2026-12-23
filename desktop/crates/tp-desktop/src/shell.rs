@@ -10027,14 +10027,7 @@ impl DesktopShell {
                             }
                     );
                     if on_tickets_table {
-                        self.set_route(
-                            NavRoute::Board {
-                                ticket_key: Some(ticket_key),
-                                ticket_gid: Some(ticket_gid),
-                                project_id: None,
-                            },
-                            cx,
-                        );
+                        self.navigate_to_ticket_card_view(ticket_gid, ticket_key, cx);
                     } else if let Some(rp) = review_pr {
                         self.open_board_review_modal(
                             ticket_key,
@@ -10047,14 +10040,7 @@ impl DesktopShell {
                     } else if !ticket_url.trim().is_empty() {
                         cx.open_url(&ticket_url);
                     } else {
-                        self.set_route(
-                            NavRoute::Board {
-                                ticket_key: Some(ticket_key),
-                                ticket_gid: Some(ticket_gid),
-                                project_id: None,
-                            },
-                            cx,
-                        );
+                        self.navigate_to_ticket_card_view(ticket_gid, ticket_key, cx);
                     }
                 }
             }
@@ -10074,14 +10060,7 @@ impl DesktopShell {
                             ..
                         }
                 ) {
-                    self.set_route(
-                        NavRoute::Board {
-                            ticket_key: Some(ticket_key),
-                            ticket_gid: Some(ticket_gid),
-                            project_id: None,
-                        },
-                        cx,
-                    );
+                    self.navigate_to_ticket_card_view(ticket_gid, ticket_key, cx);
                 } else {
                     cx.notify();
                 }
@@ -10107,14 +10086,7 @@ impl DesktopShell {
                             ..
                         }
                 ) {
-                    self.set_route(
-                        NavRoute::Board {
-                            ticket_key: Some(ticket_key),
-                            ticket_gid: Some(ticket_gid),
-                            project_id: None,
-                        },
-                        cx,
-                    );
+                    self.navigate_to_ticket_card_view(ticket_gid, ticket_key, cx);
                 } else {
                     cx.notify();
                 }
@@ -10211,6 +10183,28 @@ impl DesktopShell {
                 }
             }
         }
+    }
+
+    fn navigate_to_ticket_card_view(
+        &mut self,
+        ticket_gid: String,
+        ticket_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        let ticket = self
+            .dashboard_state
+            .as_ref()
+            .and_then(|d| d.tickets.iter().find(|t| t.gid == ticket_gid));
+        let (route, clear_filter) = resolve_ticket_card_navigation(
+            ticket,
+            ticket_gid,
+            ticket_key,
+            self.board_state.project_filter.as_deref(),
+        );
+        if clear_filter {
+            self.board_state.project_filter = None;
+        }
+        self.set_route(route, cx);
     }
 
     // ------------------------------------------------------------ Automations Actions
@@ -14349,6 +14343,39 @@ pub(crate) fn write_temp_attachment_file(name: &str, bytes: &[u8]) -> Result<Pat
     Ok(path)
 }
 
+fn resolve_ticket_card_navigation(
+    ticket: Option<&tp_core::Ticket>,
+    ticket_gid: String,
+    ticket_key: String,
+    current_board_project_filter: Option<&str>,
+) -> (NavRoute, bool) {
+    if let Some(t) = ticket
+        && let Some(parent_gid) = t.parent_gid.as_deref().filter(|s| !s.is_empty())
+        && (!tp_core::on_board(t)
+            || (tp_core::is_milestone_ticket(&t.gid)
+                && matches!(t.stage.as_str(), "collecting" | "ms_hold")))
+    {
+        return (
+            NavRoute::Milestones {
+                milestone_gid: Some(parent_gid.to_string()),
+            },
+            false,
+        );
+    }
+
+    let clear_filter = current_board_project_filter.is_some_and(|filter| {
+        ticket.and_then(|t| t.project_name.as_deref()) != Some(filter)
+    });
+    (
+        NavRoute::Board {
+            ticket_key: Some(ticket_key),
+            ticket_gid: Some(ticket_gid),
+            project_id: None,
+        },
+        clear_filter,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15651,5 +15678,94 @@ mod tests {
                 conversation_id: None
             }
         );
+    }
+
+    #[test]
+    fn resolve_ticket_card_navigation_handles_milestone_subtasks_and_board_filter() {
+        let mut subtask: tp_core::Ticket = serde_json::from_value(serde_json::json!({
+            "gid": "sub-1",
+            "key": "TP-101",
+            "name": "하위 작업",
+            "stage": "reviewed",
+            "in_milestone": 1,
+            "parent_gid": "ms-parent-1",
+            "project_name": "toothpaste"
+        }))
+        .expect("subtask json");
+        let (route, clear_filter) = resolve_ticket_card_navigation(
+            Some(&subtask),
+            subtask.gid.clone(),
+            subtask.key.clone(),
+            Some("other-proj"),
+        );
+        assert_eq!(
+            route,
+            NavRoute::Milestones {
+                milestone_gid: Some("ms-parent-1".to_string()),
+            }
+        );
+        assert!(!clear_filter);
+
+        // Milestone PR ticket grouped as a milestone card on the board (collecting/ms_hold)
+        // also renders its individual ticket card on the milestone detail screen.
+        subtask.gid = "ms:ms-parent-1:bini59/toothpaste".to_string();
+        subtask.in_milestone = Some(0);
+        subtask.stage = "collecting".to_string();
+        assert!(tp_core::on_board(&subtask));
+        let (route, clear_filter) = resolve_ticket_card_navigation(
+            Some(&subtask),
+            subtask.gid.clone(),
+            subtask.key.clone(),
+            Some("other-proj"),
+        );
+        assert_eq!(
+            route,
+            NavRoute::Milestones {
+                milestone_gid: Some("ms-parent-1".to_string()),
+            }
+        );
+        assert!(!clear_filter);
+
+        // Normal board ticket with a mismatched project filter clears the filter.
+        let board_ticket: tp_core::Ticket = serde_json::from_value(serde_json::json!({
+            "gid": "t-200",
+            "key": "TP-200",
+            "name": "보드 티켓",
+            "stage": "reviewed",
+            "project_name": "toothpaste"
+        }))
+        .expect("board ticket json");
+        let (route, clear_filter) = resolve_ticket_card_navigation(
+            Some(&board_ticket),
+            board_ticket.gid.clone(),
+            board_ticket.key.clone(),
+            Some("other-proj"),
+        );
+        assert_eq!(
+            route,
+            NavRoute::Board {
+                ticket_key: Some("TP-200".to_string()),
+                ticket_gid: Some("t-200".to_string()),
+                project_id: None,
+            }
+        );
+        assert!(clear_filter);
+
+        // Matching project filter is preserved.
+        let (route, clear_filter) = resolve_ticket_card_navigation(
+            Some(&board_ticket),
+            board_ticket.gid.clone(),
+            board_ticket.key.clone(),
+            Some("toothpaste"),
+        );
+        assert_eq!(
+            route,
+            NavRoute::Board {
+                ticket_key: Some("TP-200".to_string()),
+                ticket_gid: Some("t-200".to_string()),
+                project_id: None,
+            }
+        );
+        assert!(!clear_filter);
     }
 }
