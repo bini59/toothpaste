@@ -89,6 +89,7 @@ impl DesktopShell {
             Some(window),
             cx,
         );
+        self.sync_app_menus(cx);
         cx.notify();
     }
 
