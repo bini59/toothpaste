@@ -875,6 +875,7 @@ pub fn render_image_viewer_modal(
                                 .label("다운로드")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.save_bytes_with_prompt(
+                                        target,
                                         dl_name.clone(),
                                         dl_bytes.clone(),
                                         cx,

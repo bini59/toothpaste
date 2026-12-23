@@ -801,14 +801,17 @@ pub(crate) enum ShellAsyncEvent {
     },
     ChatAttachmentNotice {
         profile_id: String,
+        target: ImageViewerTarget,
         notice: String,
     },
     ChatAttachmentError {
         profile_id: String,
+        target: ImageViewerTarget,
         error: String,
     },
     ChatAttachmentExternalOpenReady {
         profile_id: String,
+        target: ImageViewerTarget,
         result: Result<PathBuf, String>,
     },
     RoutinesLoaded {
@@ -3675,21 +3678,43 @@ impl DesktopShell {
                 }
                 cx.notify();
             }
-            ShellAsyncEvent::ChatAttachmentNotice { profile_id, notice } => {
+            ShellAsyncEvent::ChatAttachmentNotice {
+                profile_id,
+                target,
+                notice,
+            } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                     return;
                 }
-                self.chat_state.attachment_notice = Some(notice);
+                set_attachment_notice_for_target(
+                    target,
+                    notice,
+                    &mut self.chat_state,
+                    &mut self.global_chat_state,
+                );
                 cx.notify();
             }
-            ShellAsyncEvent::ChatAttachmentError { profile_id, error } => {
+            ShellAsyncEvent::ChatAttachmentError {
+                profile_id,
+                target,
+                error,
+            } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                     return;
                 }
-                self.chat_state.send_error = Some(error);
+                set_attachment_error_for_target(
+                    target,
+                    error,
+                    &mut self.chat_state,
+                    &mut self.global_chat_state,
+                );
                 cx.notify();
             }
-            ShellAsyncEvent::ChatAttachmentExternalOpenReady { profile_id, result } => {
+            ShellAsyncEvent::ChatAttachmentExternalOpenReady {
+                profile_id,
+                target,
+                result,
+            } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                     return;
                 }
@@ -3698,7 +3723,12 @@ impl DesktopShell {
                         cx.open_with_system(&path);
                     }
                     Err(err) => {
-                        self.chat_state.send_error = Some(err);
+                        set_attachment_error_for_target(
+                            target,
+                            err,
+                            &mut self.chat_state,
+                            &mut self.global_chat_state,
+                        );
                         cx.notify();
                     }
                 }
@@ -9949,12 +9979,14 @@ impl DesktopShell {
                         Ok(()) => {
                             let _ = tx.send(ShellAsyncEvent::ChatAttachmentNotice {
                                 profile_id,
+                                target: ImageViewerTarget::ProjectChat,
                                 notice: format!("저장됨: {}", dest_path.display()),
                             });
                         }
                         Err(err) => {
                             let _ = tx.send(ShellAsyncEvent::ChatAttachmentError {
                                 profile_id,
+                                target: ImageViewerTarget::ProjectChat,
                                 error: format!("파일 저장 실패: {err}"),
                             });
                         }
@@ -9962,6 +9994,7 @@ impl DesktopShell {
                     Err(err) => {
                         let _ = tx.send(ShellAsyncEvent::ChatAttachmentError {
                             profile_id,
+                            target: ImageViewerTarget::ProjectChat,
                             error: format!("파일 다운로드 실패: {err}"),
                         });
                     }
@@ -9973,6 +10006,7 @@ impl DesktopShell {
 
     pub(crate) fn save_bytes_with_prompt(
         &mut self,
+        target: ImageViewerTarget,
         name: String,
         bytes: Vec<u8>,
         cx: &mut Context<Self>,
@@ -9991,12 +10025,14 @@ impl DesktopShell {
                 Ok(()) => {
                     let _ = tx.send(ShellAsyncEvent::ChatAttachmentNotice {
                         profile_id,
+                        target,
                         notice: format!("저장됨: {}", dest_path.display()),
                     });
                 }
                 Err(err) => {
                     let _ = tx.send(ShellAsyncEvent::ChatAttachmentError {
                         profile_id,
+                        target,
                         error: format!("파일 저장 실패: {err}"),
                     });
                 }
@@ -10091,53 +10127,58 @@ impl DesktopShell {
         self.open_context_menu(position, items, window, cx);
     }
 
-    fn cached_attachment_bytes(&self, url: &str) -> Option<&[u8]> {
-        if let Some(CachedAttachmentImage::Ready { bytes, .. }) =
-            self.chat_state.cached_images.get(url)
-        {
-            return Some(bytes.as_slice());
-        }
-        self.chat_state.image_viewer.as_ref().and_then(|viewer| {
-            viewer
-                .items
-                .iter()
-                .find(|entry| entry.url == url)
-                .map(|entry| entry.bytes.as_slice())
-        })
+    fn active_chat_attachment_target(&self) -> ImageViewerTarget {
+        resolve_chat_attachment_target(
+            self.chat_state.image_viewer.is_some(),
+            self.global_chat_state.image_viewer.is_some(),
+            &self.route,
+        )
     }
 
-    pub(crate) fn copy_chat_image_to_clipboard(&mut self, url: &str, cx: &mut Context<Self>) {
-        let image = match self.chat_state.cached_images.get(url) {
-            Some(CachedAttachmentImage::Ready { image, .. }) => Some(image.clone()),
-            _ => match self.chat_state.cached_svg_previews.get(url) {
-                Some(CachedSvgPreview::Ready { image, .. }) => Some(image.clone()),
-                _ => self.chat_state.image_viewer.as_ref().and_then(|viewer| {
-                    viewer
-                        .items
-                        .iter()
-                        .find(|entry| entry.url == url)
-                        .map(|entry| entry.image.clone())
-                }),
-            },
-        };
-        if let Some(image) = image {
+    fn cached_attachment_bytes(&self, target: ImageViewerTarget, url: &str) -> Option<&[u8]> {
+        cached_attachment_bytes_for_target(target, url, &self.chat_state, &self.global_chat_state)
+    }
+
+    pub(crate) fn copy_chat_image_to_clipboard(
+        &mut self,
+        target: ImageViewerTarget,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(image) = cached_attachment_image_for_target(
+            target,
+            url,
+            &self.chat_state,
+            &self.global_chat_state,
+        ) {
             cx.write_to_clipboard(ClipboardItem::new_image(image.as_ref()));
-            self.chat_state.attachment_notice = Some("사진을 클립보드에 복사했어요.".to_string());
+            set_attachment_notice_for_target(
+                target,
+                "사진을 클립보드에 복사했어요.".to_string(),
+                &mut self.chat_state,
+                &mut self.global_chat_state,
+            );
             cx.notify();
         }
     }
 
     pub(crate) fn open_chat_attachment_external(
         &mut self,
+        target: ImageViewerTarget,
         url: String,
         name: String,
         cx: &mut Context<Self>,
     ) {
-        if let Some(bytes) = self.cached_attachment_bytes(&url) {
+        if let Some(bytes) = self.cached_attachment_bytes(target, &url) {
             match write_temp_attachment_file(&name, bytes) {
                 Ok(path) => cx.open_with_system(&path),
                 Err(err) => {
-                    self.chat_state.send_error = Some(err);
+                    set_attachment_error_for_target(
+                        target,
+                        err,
+                        &mut self.chat_state,
+                        &mut self.global_chat_state,
+                    );
                     cx.notify();
                 }
             }
@@ -10160,6 +10201,7 @@ impl DesktopShell {
             };
             let _ = tx.send(ShellAsyncEvent::ChatAttachmentExternalOpenReady {
                 profile_id,
+                target,
                 result,
             });
         });
@@ -10175,39 +10217,26 @@ impl DesktopShell {
             ContextMenuAction::CopyText { text, notice } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 if let Some(msg) = notice {
-                    match &self.route {
-                        NavRoute::Board { .. }
-                        | NavRoute::Project {
-                            tab: ProjectTab::Board,
-                            ..
-                        } => {
+                    match copy_text_notice_slot(&self.route) {
+                        Some(CopyTextNoticeSlot::Board) => {
                             self.board_state.action_notice = Some(msg);
                         }
-                        NavRoute::Tickets
-                        | NavRoute::Project {
-                            tab: ProjectTab::Tickets,
-                            ..
-                        } => {
+                        Some(CopyTextNoticeSlot::Tickets) => {
                             self.tickets_state.action_notice = Some(msg);
                         }
-                        NavRoute::Milestones { .. }
-                        | NavRoute::Project {
-                            tab: ProjectTab::Milestones,
-                            ..
-                        } => {
+                        Some(CopyTextNoticeSlot::Milestones) => {
                             self.milestones_state.action_notice = Some(msg);
                         }
-                        NavRoute::Release => {
+                        Some(CopyTextNoticeSlot::Release) => {
                             self.release_state.action_notice = Some(msg);
                         }
-                        NavRoute::GlobalChat { .. }
-                        | NavRoute::Project {
-                            tab: ProjectTab::Chat,
-                            ..
-                        } => {
+                        Some(CopyTextNoticeSlot::GlobalChat) => {
+                            self.global_chat_state.attachment_notice = Some(msg);
+                        }
+                        Some(CopyTextNoticeSlot::ProjectChat) => {
                             self.chat_state.attachment_notice = Some(msg);
                         }
-                        _ => {}
+                        None => {}
                     }
                     cx.notify();
                 }
@@ -10228,21 +10257,38 @@ impl DesktopShell {
                 self.open_btw_panel(window, cx);
             }
             ContextMenuAction::OpenImageViewer { url } => {
-                self.open_chat_image_viewer(&url, window, cx);
+                match self.active_chat_attachment_target() {
+                    ImageViewerTarget::ProjectChat => {
+                        self.open_chat_image_viewer(&url, window, cx);
+                    }
+                    ImageViewerTarget::GlobalChat => {
+                        self.open_global_chat_image_viewer(&url, window, cx);
+                    }
+                }
             }
             ContextMenuAction::CopyImageToClipboard { url } => {
-                self.copy_chat_image_to_clipboard(&url, cx);
+                let target = self.active_chat_attachment_target();
+                self.copy_chat_image_to_clipboard(target, &url, cx);
             }
             ContextMenuAction::DownloadAttachment { url, name } => {
-                if let Some(bytes) = self.cached_attachment_bytes(&url) {
+                let target = self.active_chat_attachment_target();
+                if let Some(bytes) = self.cached_attachment_bytes(target, &url) {
                     let bytes = bytes.to_vec();
-                    self.save_bytes_with_prompt(name, bytes, cx);
+                    self.save_bytes_with_prompt(target, name, bytes, cx);
                 } else if !url.trim().is_empty() {
-                    self.download_chat_attachment(url, name, cx);
+                    match target {
+                        ImageViewerTarget::ProjectChat => {
+                            self.download_chat_attachment(url, name, cx);
+                        }
+                        ImageViewerTarget::GlobalChat => {
+                            self.download_global_chat_attachment(url, name, cx);
+                        }
+                    }
                 }
             }
             ContextMenuAction::OpenAttachmentExternal { url, name } => {
-                self.open_chat_attachment_external(url, name, cx);
+                let target = self.active_chat_attachment_target();
+                self.open_chat_attachment_external(target, url, name, cx);
             }
             ContextMenuAction::OpenArtifactFullView {
                 url,
@@ -10448,11 +10494,20 @@ impl DesktopShell {
                 }
             }
             ContextMenuAction::TextInputPaste(target) => {
-                if target == TextInputTarget::ChatComposer
+                if let Some(paste_target) = composer_image_paste_target(&target)
                     && let Some(item) = cx.read_from_clipboard()
-                    && self.handle_chat_clipboard_image_paste(&item, cx)
                 {
-                    return;
+                    let handled = match paste_target {
+                        ImageViewerTarget::ProjectChat => {
+                            self.handle_chat_clipboard_image_paste(&item, cx)
+                        }
+                        ImageViewerTarget::GlobalChat => {
+                            self.handle_global_chat_clipboard_image_paste(&item, cx)
+                        }
+                    };
+                    if handled {
+                        return;
+                    }
                 }
                 if let Some((_, focus_handle)) = self.text_input_capabilities_and_focus(&target, cx)
                 {
@@ -14699,6 +14754,148 @@ pub(crate) fn write_temp_attachment_file(name: &str, bytes: &[u8]) -> Result<Pat
     Ok(path)
 }
 
+fn resolve_chat_attachment_target(
+    project_viewer_open: bool,
+    global_viewer_open: bool,
+    route: &NavRoute,
+) -> ImageViewerTarget {
+    if project_viewer_open {
+        ImageViewerTarget::ProjectChat
+    } else if global_viewer_open || matches!(route, NavRoute::GlobalChat { .. }) {
+        ImageViewerTarget::GlobalChat
+    } else {
+        ImageViewerTarget::ProjectChat
+    }
+}
+
+fn cached_attachment_bytes_for_target<'a>(
+    target: ImageViewerTarget,
+    url: &str,
+    chat_state: &'a ChatViewState,
+    global_chat_state: &'a GlobalChatViewState,
+) -> Option<&'a [u8]> {
+    let (cached_images, viewer) = match target {
+        ImageViewerTarget::ProjectChat => {
+            (&chat_state.cached_images, chat_state.image_viewer.as_ref())
+        }
+        ImageViewerTarget::GlobalChat => (
+            &global_chat_state.cached_images,
+            global_chat_state.image_viewer.as_ref(),
+        ),
+    };
+    if let Some(CachedAttachmentImage::Ready { bytes, .. }) = cached_images.get(url) {
+        return Some(bytes.as_slice());
+    }
+    viewer.and_then(|v| {
+        v.items
+            .iter()
+            .find(|entry| entry.url == url)
+            .map(|entry| entry.bytes.as_slice())
+    })
+}
+
+fn cached_attachment_image_for_target(
+    target: ImageViewerTarget,
+    url: &str,
+    chat_state: &ChatViewState,
+    global_chat_state: &GlobalChatViewState,
+) -> Option<Arc<Image>> {
+    match target {
+        ImageViewerTarget::ProjectChat => match chat_state.cached_images.get(url) {
+            Some(CachedAttachmentImage::Ready { image, .. }) => Some(image.clone()),
+            _ => match chat_state.cached_svg_previews.get(url) {
+                Some(CachedSvgPreview::Ready { image, .. }) => Some(image.clone()),
+                _ => chat_state.image_viewer.as_ref().and_then(|viewer| {
+                    viewer
+                        .items
+                        .iter()
+                        .find(|entry| entry.url == url)
+                        .map(|entry| entry.image.clone())
+                }),
+            },
+        },
+        ImageViewerTarget::GlobalChat => match global_chat_state.cached_images.get(url) {
+            Some(CachedAttachmentImage::Ready { image, .. }) => Some(image.clone()),
+            _ => global_chat_state.image_viewer.as_ref().and_then(|viewer| {
+                viewer
+                    .items
+                    .iter()
+                    .find(|entry| entry.url == url)
+                    .map(|entry| entry.image.clone())
+            }),
+        },
+    }
+}
+
+fn set_attachment_notice_for_target(
+    target: ImageViewerTarget,
+    notice: String,
+    chat_state: &mut ChatViewState,
+    global_chat_state: &mut GlobalChatViewState,
+) {
+    match target {
+        ImageViewerTarget::ProjectChat => chat_state.attachment_notice = Some(notice),
+        ImageViewerTarget::GlobalChat => global_chat_state.attachment_notice = Some(notice),
+    }
+}
+
+fn set_attachment_error_for_target(
+    target: ImageViewerTarget,
+    error: String,
+    chat_state: &mut ChatViewState,
+    global_chat_state: &mut GlobalChatViewState,
+) {
+    match target {
+        ImageViewerTarget::ProjectChat => chat_state.send_error = Some(error),
+        ImageViewerTarget::GlobalChat => global_chat_state.action_error = Some(error),
+    }
+}
+
+fn composer_image_paste_target(target: &TextInputTarget) -> Option<ImageViewerTarget> {
+    match target {
+        TextInputTarget::ChatComposer => Some(ImageViewerTarget::ProjectChat),
+        TextInputTarget::GlobalChatComposer => Some(ImageViewerTarget::GlobalChat),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyTextNoticeSlot {
+    Board,
+    Tickets,
+    Milestones,
+    Release,
+    GlobalChat,
+    ProjectChat,
+}
+
+fn copy_text_notice_slot(route: &NavRoute) -> Option<CopyTextNoticeSlot> {
+    match route {
+        NavRoute::Board { .. }
+        | NavRoute::Project {
+            tab: ProjectTab::Board,
+            ..
+        } => Some(CopyTextNoticeSlot::Board),
+        NavRoute::Tickets
+        | NavRoute::Project {
+            tab: ProjectTab::Tickets,
+            ..
+        } => Some(CopyTextNoticeSlot::Tickets),
+        NavRoute::Milestones { .. }
+        | NavRoute::Project {
+            tab: ProjectTab::Milestones,
+            ..
+        } => Some(CopyTextNoticeSlot::Milestones),
+        NavRoute::Release => Some(CopyTextNoticeSlot::Release),
+        NavRoute::GlobalChat { .. } => Some(CopyTextNoticeSlot::GlobalChat),
+        NavRoute::Project {
+            tab: ProjectTab::Chat,
+            ..
+        } => Some(CopyTextNoticeSlot::ProjectChat),
+        _ => None,
+    }
+}
+
 fn resolve_ticket_card_navigation(
     ticket: Option<&tp_core::Ticket>,
     ticket_gid: String,
@@ -16123,5 +16320,177 @@ mod tests {
             }
         );
         assert!(!clear_filter);
+    }
+
+    #[test]
+    fn global_chat_attachment_and_context_menu_routing_targets_global_state() {
+        let project_route = NavRoute::Project {
+            project_id: "p1".to_string(),
+            tab: ProjectTab::Chat,
+            conversation_id: None,
+        };
+        let global_route = NavRoute::GlobalChat {
+            conversation_id: Some("gc-1".to_string()),
+        };
+
+        assert_eq!(
+            resolve_chat_attachment_target(false, true, &project_route),
+            ImageViewerTarget::GlobalChat
+        );
+        assert_eq!(
+            resolve_chat_attachment_target(false, false, &global_route),
+            ImageViewerTarget::GlobalChat
+        );
+        assert_eq!(
+            resolve_chat_attachment_target(true, true, &global_route),
+            ImageViewerTarget::ProjectChat
+        );
+        assert_eq!(
+            resolve_chat_attachment_target(false, false, &project_route),
+            ImageViewerTarget::ProjectChat
+        );
+
+        let mut chat_state = ChatViewState::default();
+        let mut global_chat_state = GlobalChatViewState::default();
+
+        let proj_bytes = b"project-png".to_vec();
+        let proj_img = Arc::new(Image::from_bytes(ImageFormat::Png, proj_bytes.clone()));
+        chat_state.cached_images.insert(
+            "/shared.png".to_string(),
+            CachedAttachmentImage::Ready {
+                image: proj_img.clone(),
+                bytes: proj_bytes.clone(),
+            },
+        );
+
+        let global_bytes = b"global-png".to_vec();
+        let global_img = Arc::new(Image::from_bytes(ImageFormat::Png, global_bytes.clone()));
+        global_chat_state.cached_images.insert(
+            "/shared.png".to_string(),
+            CachedAttachmentImage::Ready {
+                image: global_img.clone(),
+                bytes: global_bytes.clone(),
+            },
+        );
+        let viewer_bytes = b"global-viewer-only".to_vec();
+        let viewer_img = Arc::new(Image::from_bytes(ImageFormat::Png, viewer_bytes.clone()));
+        global_chat_state.image_viewer = Some(ImageViewerModal::new(
+            vec![ImageViewerEntry::new(
+                "/viewer-only.png".to_string(),
+                "viewer-only.png".to_string(),
+                viewer_img.clone(),
+                viewer_bytes.clone(),
+            )],
+            0,
+        ));
+
+        assert_eq!(
+            cached_attachment_bytes_for_target(
+                ImageViewerTarget::GlobalChat,
+                "/shared.png",
+                &chat_state,
+                &global_chat_state,
+            ),
+            Some(global_bytes.as_slice())
+        );
+        assert_eq!(
+            cached_attachment_bytes_for_target(
+                ImageViewerTarget::ProjectChat,
+                "/shared.png",
+                &chat_state,
+                &global_chat_state,
+            ),
+            Some(proj_bytes.as_slice())
+        );
+        assert_eq!(
+            cached_attachment_bytes_for_target(
+                ImageViewerTarget::GlobalChat,
+                "/viewer-only.png",
+                &chat_state,
+                &global_chat_state,
+            ),
+            Some(viewer_bytes.as_slice())
+        );
+        assert_eq!(
+            cached_attachment_bytes_for_target(
+                ImageViewerTarget::ProjectChat,
+                "/viewer-only.png",
+                &chat_state,
+                &global_chat_state,
+            ),
+            None
+        );
+
+        let got_global_img = cached_attachment_image_for_target(
+            ImageViewerTarget::GlobalChat,
+            "/shared.png",
+            &chat_state,
+            &global_chat_state,
+        )
+        .expect("global image");
+        assert_eq!(got_global_img.bytes, global_bytes);
+
+        let got_viewer_img = cached_attachment_image_for_target(
+            ImageViewerTarget::GlobalChat,
+            "/viewer-only.png",
+            &chat_state,
+            &global_chat_state,
+        )
+        .expect("global viewer image");
+        assert_eq!(got_viewer_img.bytes, viewer_bytes);
+        assert!(
+            cached_attachment_image_for_target(
+                ImageViewerTarget::ProjectChat,
+                "/viewer-only.png",
+                &chat_state,
+                &global_chat_state,
+            )
+            .is_none()
+        );
+
+        set_attachment_notice_for_target(
+            ImageViewerTarget::GlobalChat,
+            "저장됨".to_string(),
+            &mut chat_state,
+            &mut global_chat_state,
+        );
+        assert_eq!(
+            global_chat_state.attachment_notice.as_deref(),
+            Some("저장됨")
+        );
+        assert!(chat_state.attachment_notice.is_none());
+
+        set_attachment_error_for_target(
+            ImageViewerTarget::GlobalChat,
+            "열기 실패".to_string(),
+            &mut chat_state,
+            &mut global_chat_state,
+        );
+        assert_eq!(
+            global_chat_state.action_error.as_deref(),
+            Some("열기 실패")
+        );
+        assert!(chat_state.send_error.is_none());
+
+        assert_eq!(
+            copy_text_notice_slot(&global_route),
+            Some(CopyTextNoticeSlot::GlobalChat)
+        );
+        assert_eq!(
+            copy_text_notice_slot(&project_route),
+            Some(CopyTextNoticeSlot::ProjectChat)
+        );
+        assert_eq!(
+            composer_image_paste_target(&TextInputTarget::GlobalChatComposer),
+            Some(ImageViewerTarget::GlobalChat)
+        );
+        assert_eq!(
+            composer_image_paste_target(&TextInputTarget::ChatComposer),
+            Some(ImageViewerTarget::ProjectChat)
+        );
+        assert_eq!(
+            composer_image_paste_target(&TextInputTarget::GlobalChatRename),
+            None
+        );
     }
 }
