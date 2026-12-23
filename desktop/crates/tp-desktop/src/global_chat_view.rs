@@ -1304,6 +1304,7 @@ impl DesktopShell {
     pub(crate) fn open_global_chat_image_viewer(
         &mut self,
         target_url: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut items = Vec::new();
@@ -1318,20 +1319,18 @@ impl DesktopShell {
                         if att.url == target_url {
                             target_idx = items.len();
                         }
-                        items.push(ImageViewerEntry {
-                            name: att.name.clone(),
-                            image: image.clone(),
-                            bytes: bytes.clone(),
-                        });
+                        items.push(ImageViewerEntry::new(
+                            att.name.clone(),
+                            image.clone(),
+                            bytes.clone(),
+                        ));
                     }
                 }
             }
         }
         if !items.is_empty() {
-            self.global_chat_state.image_viewer = Some(ImageViewerModal {
-                items,
-                index: target_idx,
-            });
+            self.global_chat_state.image_viewer = Some(ImageViewerModal::new(items, target_idx));
+            window.focus(&self.focus_handle, cx);
             cx.notify();
         }
     }
@@ -2776,8 +2775,8 @@ fn render_global_message_attachments(
                         .bg(palette.surface)
                         .overflow_hidden()
                         .hover(|s| s.border_color(palette.primary))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_global_chat_image_viewer(&open_url, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_global_chat_image_viewer(&open_url, window, cx);
                         }))
                         .child(
                             img(image.clone())

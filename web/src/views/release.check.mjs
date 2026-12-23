@@ -144,6 +144,73 @@ test("releaseHelpers compute SemVer previews and Release view renders bump badge
     assert.match(html, /GitHub Release/);
     assert.match(html, />minor</);
     assert.match(html, />major</);
+
+    const diffState = {
+      ...state,
+      staging_diffs: [
+        {
+          repo: "tp",
+          github: "bini59/toothpaste",
+          prod_branch: "main",
+          staging_branch: "staging",
+          staging_head: "abc1234",
+          ahead: 3,
+          hotfixes: 1,
+          via_ahead: null,
+          pipeline: "green",
+          verdict: "ready",
+          oldest_at: "2026-12-15T05:00:00Z",
+          items_json: JSON.stringify([
+            { sha: "1111111", kind: "ticket", key: "TP-1", title: "첫 번째 항목", url: "https://example.com/1", number: 101, live: false },
+          ]),
+          error: null,
+          checked_at: "2026-12-16T00:00:00Z",
+          note_md: "SECRET_HOLD_MEMO_BODY",
+          note_level: "hold",
+          note_head: "abc1234",
+          note_at: "2026-12-16T00:00:00Z",
+        },
+        {
+          repo: "api",
+          github: "example/api",
+          prod_branch: "main",
+          staging_branch: "staging",
+          staging_head: "def5678",
+          ahead: 1,
+          hotfixes: 0,
+          via_ahead: null,
+          pipeline: null,
+          verdict: "ready",
+          oldest_at: null,
+          items_json: "[]",
+          error: null,
+          checked_at: "2026-12-16T00:00:00Z",
+          note_md: "STALE_CHECK_MEMO_BODY",
+          note_level: "check",
+          note_head: "old9999",
+          note_at: "2026-12-15T23:00:00Z",
+        },
+      ],
+    };
+
+    const diffHtml = renderToStaticMarkup(
+      createElement(Release, {
+        s: diffState,
+        onHold: () => {},
+        onDeploy: () => {},
+        onCancelDeploy: () => {},
+      }),
+    );
+    assert.match(diffHtml, /<th[^>]*>레포<\/th>/);
+    assert.match(diffHtml, /<th[^>]*>변경 요약<\/th>/);
+    assert.match(diffHtml, /AI: 보류/);
+    assert.match(diffHtml, /AI 메모는 이전 staging 기준/);
+    assert.match(diffHtml, /main\.\.\.staging/);
+    assert.match(diffHtml, /staging 전체 → prod/);
+    assert.match(diffHtml, /aria-expanded="false"/);
+    assert.doesNotMatch(diffHtml, /SECRET_HOLD_MEMO_BODY/);
+    assert.doesNotMatch(diffHtml, /STALE_CHECK_MEMO_BODY/);
+    assert.doesNotMatch(diffHtml, /첫 번째 항목/);
   } finally {
     await vite.close();
   }

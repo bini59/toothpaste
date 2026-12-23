@@ -11,9 +11,9 @@ use crate::board_view::{
 use crate::chat_view::{
     ArtifactPreviewLoadingTarget, CachedArtifactSource, CachedAttachmentImage, CachedSvgPreview,
     ChatViewState, ConversationsLoadedAction, ImageViewerEntry, ImageViewerModal,
-    ImageViewerTarget, MainComposerBtwAction, ProjectsLoadedAction,
-    image_format_from_mime_or_name, render_chat_archive_modal, render_chat_memory_modal,
-    render_chat_search_modal, render_chat_view, render_image_viewer_modal_for,
+    MainComposerBtwAction, ProjectsLoadedAction, image_format_from_mime_or_name,
+    render_chat_archive_modal, render_chat_memory_modal, render_chat_search_modal,
+    render_chat_view,
 };
 use crate::command_palette::{
     CommandPaletteState, current_palette_results, render_command_palette,
@@ -29,6 +29,11 @@ use crate::global_chat_view::{
     GlobalChatViewState, render_global_chat_archive_modal, render_global_chat_view,
 };
 use crate::help_view::{HelpViewState, render_help_view};
+use crate::image_viewer::{
+    IMAGE_VIEWER_COPY_FEEDBACK_SECS, ImageViewerKeyAction, ImageViewerTarget, ViewerPoint,
+    ViewerSize, pinch_zoom, prepare_clipboard_image_png, render_image_viewer_modal,
+    resolve_image_viewer_key_action, wheel_zoom,
+};
 use crate::inbox_view::{InboxViewState, render_inbox_view};
 use crate::milestones_view::{
     MilestonesViewState, OtherSubtasksConflictModal, render_milestones_view,
@@ -542,6 +547,10 @@ impl CopiedCodeBlockState {
 pub(crate) enum ShellAsyncEvent {
     InboxSnapshot(MultiInboxSnapshot),
     ClearCopiedCodeBlock(u64),
+    ClearImageViewerCopyFeedback {
+        target: ImageViewerTarget,
+        generation: u64,
+    },
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     TrayAction(TrayAction),
     NativeNotificationClicked(String),
@@ -1820,6 +1829,13 @@ impl DesktopShell {
             }
             ShellAsyncEvent::ClearCopiedCodeBlock(generation) => {
                 if self.copied_code_block.clear_if_generation(generation) {
+                    cx.notify();
+                }
+            }
+            ShellAsyncEvent::ClearImageViewerCopyFeedback { target, generation } => {
+                if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
+                    && modal.clear_copy_if_generation(generation)
+                {
                     cx.notify();
                 }
             }
@@ -9031,7 +9047,12 @@ impl DesktopShell {
         cx.notify();
     }
 
-    pub(crate) fn open_chat_image_viewer(&mut self, target_url: &str, cx: &mut Context<Self>) {
+    pub(crate) fn open_chat_image_viewer(
+        &mut self,
+        target_url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut items = Vec::new();
         let mut target_idx = 0usize;
         if let Some(thread) = &self.chat_state.thread {
@@ -9044,21 +9065,251 @@ impl DesktopShell {
                         if att.url == target_url {
                             target_idx = items.len();
                         }
-                        items.push(ImageViewerEntry {
-                            name: att.name.clone(),
-                            image: image.clone(),
-                            bytes: bytes.clone(),
-                        });
+                        items.push(ImageViewerEntry::new(
+                            att.name.clone(),
+                            image.clone(),
+                            bytes.clone(),
+                        ));
                     }
                 }
             }
         }
         if !items.is_empty() {
-            self.chat_state.image_viewer = Some(ImageViewerModal {
-                items,
-                index: target_idx,
-            });
+            self.chat_state.image_viewer = Some(ImageViewerModal::new(items, target_idx));
+            window.focus(&self.focus_handle, cx);
             cx.notify();
+        }
+    }
+
+    fn image_viewer_slot_mut(
+        &mut self,
+        target: ImageViewerTarget,
+    ) -> &mut Option<ImageViewerModal> {
+        match target {
+            ImageViewerTarget::ProjectChat => &mut self.chat_state.image_viewer,
+            ImageViewerTarget::GlobalChat => &mut self.global_chat_state.image_viewer,
+        }
+    }
+
+    pub(crate) fn image_viewer_ref(
+        &self,
+        target: ImageViewerTarget,
+    ) -> Option<&ImageViewerModal> {
+        match target {
+            ImageViewerTarget::ProjectChat => self.chat_state.image_viewer.as_ref(),
+            ImageViewerTarget::GlobalChat => self.global_chat_state.image_viewer.as_ref(),
+        }
+    }
+
+    pub(crate) fn close_image_viewer(
+        &mut self,
+        target: ImageViewerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        *self.image_viewer_slot_mut(target) = None;
+        cx.notify();
+    }
+
+    pub(crate) fn step_image_viewer_index(
+        &mut self,
+        target: ImageViewerTarget,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
+            && modal.step_index(delta)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reset_image_viewer_zoom(
+        &mut self,
+        target: ImageViewerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            modal.reset_view();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn zoom_image_viewer_step(
+        &mut self,
+        target: ImageViewerTarget,
+        direction: i32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = window.viewport_size();
+        let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            let stage = modal.effective_stage_size(fallback);
+            if modal.zoom_step(direction, stage) {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn zoom_image_viewer_wheel(
+        &mut self,
+        target: ImageViewerTarget,
+        delta_y: f32,
+        window_pos: ViewerPoint,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = window.viewport_size();
+        let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            let stage = modal.effective_stage_size(fallback);
+            let fit = modal.fit_scale_for_stage(stage);
+            let cur = modal.effective_scale(fit);
+            let next = wheel_zoom(cur, delta_y, fit);
+            let pointer = modal.pointer_from_stage_center(window_pos);
+            if modal.zoom_to_scale_around(next, window_pos, pointer, stage) {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn zoom_image_viewer_pinch(
+        &mut self,
+        target: ImageViewerTarget,
+        pinch_delta: f32,
+        window_pos: ViewerPoint,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = window.viewport_size();
+        let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            let stage = modal.effective_stage_size(fallback);
+            let fit = modal.fit_scale_for_stage(stage);
+            let cur = modal.effective_scale(fit);
+            let next = pinch_zoom(cur, pinch_delta, fit);
+            let pointer = modal.pointer_from_stage_center(window_pos);
+            if modal.zoom_to_scale_around(next, window_pos, pointer, stage) {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn toggle_image_viewer_double_click(
+        &mut self,
+        target: ImageViewerTarget,
+        window_pos: ViewerPoint,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = window.viewport_size();
+        let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            let stage = modal.effective_stage_size(fallback);
+            let pointer = modal.pointer_from_stage_center(window_pos);
+            modal.toggle_double_click_zoom(window_pos, pointer, stage);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn begin_image_viewer_drag(
+        &mut self,
+        target: ImageViewerTarget,
+        window_pos: ViewerPoint,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = window.viewport_size();
+        let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            let stage = modal.effective_stage_size(fallback);
+            if modal.begin_drag(window_pos, stage) {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn move_image_viewer_drag(
+        &mut self,
+        target: ImageViewerTarget,
+        window_pos: ViewerPoint,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = window.viewport_size();
+        let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            let stage = modal.effective_stage_size(fallback);
+            if modal.move_drag(window_pos, stage) {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn end_image_viewer_drag(
+        &mut self,
+        target: ImageViewerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
+            && modal.end_drag()
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn copy_image_viewer_current(
+        &mut self,
+        target: ImageViewerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.image_viewer_slot_mut(target).as_mut() else {
+            return;
+        };
+        let Some(entry) = modal.current_entry() else {
+            modal.set_copy_error("복사할 이미지가 없어요".to_string());
+            cx.notify();
+            return;
+        };
+        match prepare_clipboard_image_png(entry.image.format, &entry.bytes) {
+            Ok(png_bytes) => {
+                let clip_image = Image::from_bytes(ImageFormat::Png, png_bytes);
+                cx.write_to_clipboard(ClipboardItem::new_image(&clip_image));
+                let generation = modal.mark_copied();
+                let tx = self.event_tx.clone();
+                self.runtime.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(
+                        IMAGE_VIEWER_COPY_FEEDBACK_SECS,
+                    ))
+                    .await;
+                    let _ = tx.send(ShellAsyncEvent::ClearImageViewerCopyFeedback {
+                        target,
+                        generation,
+                    });
+                });
+            }
+            Err(err) => {
+                modal.set_copy_error(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_image_viewer_key_action(
+        &mut self,
+        target: ImageViewerTarget,
+        action: ImageViewerKeyAction,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ImageViewerKeyAction::Close => self.close_image_viewer(target, cx),
+            ImageViewerKeyAction::PrevImage => self.step_image_viewer_index(target, -1, cx),
+            ImageViewerKeyAction::NextImage => self.step_image_viewer_index(target, 1, cx),
+            ImageViewerKeyAction::ZoomIn => self.zoom_image_viewer_step(target, 1, window, cx),
+            ImageViewerKeyAction::ZoomOut => self.zoom_image_viewer_step(target, -1, window, cx),
+            ImageViewerKeyAction::ZoomReset => self.reset_image_viewer_zoom(target, cx),
+            ImageViewerKeyAction::CopyImage => self.copy_image_viewer_current(target, cx),
         }
     }
 
@@ -11369,14 +11620,21 @@ impl Render for DesktopShell {
             .image_viewer
             .as_ref()
             .map(|modal| {
-                render_image_viewer_modal_for(modal, ImageViewerTarget::ProjectChat, &palette, cx)
+                render_image_viewer_modal(
+                    modal,
+                    ImageViewerTarget::ProjectChat,
+                    &palette,
+                    window,
+                    cx,
+                )
             })
             .or_else(|| {
                 self.global_chat_state.image_viewer.as_ref().map(|modal| {
-                    render_image_viewer_modal_for(
+                    render_image_viewer_modal(
                         modal,
                         ImageViewerTarget::GlobalChat,
                         &palette,
+                        window,
                         cx,
                     )
                 })
@@ -11446,6 +11704,40 @@ impl Render for DesktopShell {
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.onboard_modal.is_none()
+                    && this.modal.is_none()
+                    && !this.palette_state.open
+                    && !this.more_menu_open
+                    && !this.switcher_open
+                    && !this.chat_state.memory_modal.open
+                    && !this.chat_state.search_modal.open
+                    && !this.chat_state.archive_modal_open
+                    && !this.global_chat_state.archive_modal_open
+                    && let Some((target, modal)) = this
+                        .chat_state
+                        .image_viewer
+                        .as_ref()
+                        .map(|m| (ImageViewerTarget::ProjectChat, m))
+                        .or_else(|| {
+                            this.global_chat_state
+                                .image_viewer
+                                .as_ref()
+                                .map(|m| (ImageViewerTarget::GlobalChat, m))
+                        })
+                    && let Some(action) = resolve_image_viewer_key_action(
+                        ev.keystroke.key.as_str(),
+                        ev.keystroke.modifiers.control,
+                        ev.keystroke.modifiers.alt,
+                        ev.keystroke.modifiers.shift,
+                        ev.keystroke.modifiers.platform,
+                        cfg!(target_os = "macos"),
+                        modal.items.len(),
+                    )
+                {
+                    this.handle_image_viewer_key_action(target, action, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if ev.keystroke.key.as_str() == "escape" {
                     if this.onboard_modal.is_some() {
                         this.close_onboard_modal(window, cx);
