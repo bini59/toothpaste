@@ -2,8 +2,8 @@ use crate::board_view::{filter_chip, render_ticket_card, tone_to_pill};
 use crate::shell::{DesktopShell, NavRoute};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
-    PillTone, format_relative_time, pill_badge, server_color_badge, text_badge_size,
-    text_secondary_size,
+    HorizontalScrollRow, PillTone, format_relative_time, pill_badge, server_color_badge,
+    text_badge_size, text_secondary_size,
 };
 use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -675,13 +675,9 @@ fn render_milestone_detail(
     });
 
     // 5-column subtask board
-    let mut columns_row = h_flex()
-        .id("ms-subtasks-board-scroll")
-        .w_full()
-        .items_start()
-        .gap_3()
-        .pb_3()
-        .overflow_x_scrollbar();
+    let mut columns_row = HorizontalScrollRow::new("ms-subtasks-board-scroll")
+        .gap(rems(0.75))
+        .pb(rems(0.75));
 
     for (col_idx, col) in MILESTONE_COLUMNS.iter().enumerate() {
         let items = m.subtasks_for_column(col_idx);

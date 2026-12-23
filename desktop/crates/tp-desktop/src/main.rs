@@ -12,6 +12,7 @@ mod compat_banner;
 mod gardener_view;
 mod global_chat_view;
 mod help_view;
+mod image_viewer;
 mod inbox_view;
 mod milestones_view;
 mod model_eval_view;
