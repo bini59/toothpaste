@@ -4,7 +4,7 @@
 # No secrets in the image: GitHub / Asana tokens go to the data volume from the dashboard, agent logins to the home volume.
 
 # web/dist (architecture-independent static assets; release.yml overrides web-dist via --build-context)
-FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS web
+FROM --platform=$BUILDPLATFORM node:26-bookworm-slim AS web
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm \
@@ -15,7 +15,7 @@ RUN npm run build
 FROM scratch AS web-dist
 COPY --from=web /web/dist /
 
-FROM node:24-bookworm-slim
+FROM node:26-bookworm-slim
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     set -eux; \
