@@ -399,25 +399,22 @@ export function useGlobalChat(routeConvId: string) {
   }, [mainId, reloadList, reloadMain, reloadThread]);
 
   const renameArchive = useCallback(
-    async (id: string, title: string): Promise<boolean> => {
+    async (id: string, title: string): Promise<string | null> => {
       const clean = title.trim();
-      if (!clean) return false;
-      setActionError("");
+      if (!clean) return null;
       try {
         await renameGlobalChat(id, clean);
         await reloadList();
-        return true;
+        return null;
       } catch (e) {
-        setActionError((e as Error).message);
-        return false;
+        return (e as Error).message || "대화 이름을 바꾸지 못했어요.";
       }
     },
     [reloadList],
   );
 
   const removeArchive = useCallback(
-    async (id: string): Promise<boolean> => {
-      setActionError("");
+    async (id: string): Promise<string | null> => {
       try {
         await deleteGlobalChat(id);
         setConversations((cur) => (cur ? cur.filter((c) => c.id !== id) : cur));
@@ -425,10 +422,9 @@ export function useGlobalChat(routeConvId: string) {
           setArchiveConvId(null);
         }
         await reloadList();
-        return true;
+        return null;
       } catch (e) {
-        setActionError((e as Error).message);
-        return false;
+        return (e as Error).message || "대화를 삭제하지 못했어요.";
       }
     },
     [archiveConvId, reloadList, setConversations],

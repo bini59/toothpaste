@@ -18,6 +18,7 @@ test("globalChat helpers, project-draft parsing, navigation #chat, and SSR rende
     const helpers = await vite.ssrLoadModule("/src/views/globalChat/helpers.ts");
     const { GlobalChatMessage } = await vite.ssrLoadModule("/src/views/globalChat/GlobalChatMessage.tsx");
     const { GlobalChatAgentBar } = await vite.ssrLoadModule("/src/views/globalChat/GlobalChatAgentBar.tsx");
+    const { GlobalChatArchiveDrawer } = await vite.ssrLoadModule("/src/views/globalChat/GlobalChatArchiveDrawer.tsx");
     const { createQueryClient } = await vite.ssrLoadModule("/src/app/query.ts");
 
     // 1. Navigation & command palette include #chat
@@ -221,6 +222,46 @@ test("globalChat helpers, project-draft parsing, navigation #chat, and SSR rende
       null,
     );
 
+    // Reset boundary stops backward draft extraction so old drafts do not resurrect
+    const resetMsg = {
+      id: 3,
+      conversation_id: "gc_1",
+      role: "reset",
+      text: "새 주제",
+      ts: "2026-12-21T00:01:00Z",
+      agent: null,
+      failed: false,
+      finished_at: "2026-12-21T00:01:00Z",
+    };
+    assert.equal(
+      helpers.resolveGlobalDraft(null, [...updated.messages, resetMsg]),
+      null,
+    );
+    const afterResetDraftText = [
+      "```project-draft",
+      JSON.stringify({ id: "after-reset", name: "After Reset", source: "none", repos: [] }),
+      "```",
+    ].join("\n");
+    const afterResetMsg = {
+      id: 4,
+      conversation_id: "gc_1",
+      role: "assistant",
+      text: afterResetDraftText,
+      ts: "2026-12-21T00:02:00Z",
+      agent: "claude",
+      failed: false,
+      finished_at: "2026-12-21T00:02:05Z",
+    };
+    assert.equal(
+      helpers.resolveGlobalDraft(null, [...updated.messages, resetMsg, afterResetMsg])?.id,
+      "after-reset",
+    );
+    // Server draft still wins when explicitly present after reset
+    assert.equal(
+      helpers.resolveGlobalDraft(draftObj, [...updated.messages, resetMsg])?.id,
+      "demo-app",
+    );
+
     // 8. SSR rendering of GlobalChatMessage draft card & GlobalChatAgentBar
     qc = createQueryClient();
     const { canonicalDraftKey } = await vite.ssrLoadModule("/src/views/onboardDraft.ts");
@@ -420,6 +461,38 @@ test("globalChat helpers, project-draft parsing, navigation #chat, and SSR rende
       /className="hidden lg:inline-flex"[\s\S]*?aria-pressed=\{showDesktopDraftPanel\}[\s\S]*?onClick=\{handleToggleDraftPanel\}[\s\S]*?프로젝트 초안/,
       "desktop header draft toggle button must be hidden on mobile so tablist handles switching and unread badge",
     );
+
+    // 15. GlobalChatArchiveDrawer SSR renders list, empty state, and error alert support
+    const drawerEmptyHtml = renderToStaticMarkup(
+      createElement(GlobalChatArchiveDrawer, {
+        open: false,
+        archives: [],
+        selectedId: null,
+        onSelect: () => {},
+        onRename: async () => null,
+        onDelete: async () => null,
+        onClose: () => {},
+      }),
+    );
+    assert.match(drawerEmptyHtml, /aria-label="이전 대화 아카이브"/);
+    assert.match(drawerEmptyHtml, /보관된 이전 대화가 없어요/);
+
+    const drawerListHtml = renderToStaticMarkup(
+      createElement(GlobalChatArchiveDrawer, {
+        open: false,
+        archives: [{ ...arch1, preview: "이전 질문 내용" }],
+        selectedId: null,
+        onSelect: () => {},
+        onRename: async () => null,
+        onDelete: async () => null,
+        onClose: () => {},
+      }),
+    );
+    assert.match(drawerListHtml, /Arch 1/);
+    assert.match(drawerListHtml, /이전 질문 내용/);
+
+    const drawerSrc = readFileSync(new URL("./GlobalChatArchiveDrawer.tsx", import.meta.url), "utf8");
+    assert.match(drawerSrc, /role="alert"[\s\S]*?actionError/, "archive drawer must render rename/delete errors inside the modal");
   } finally {
     qc?.clear();
     await vite.close();

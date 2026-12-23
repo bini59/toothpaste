@@ -356,6 +356,7 @@ export function resolveGlobalDraft(
   }
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i];
+    if (m?.role === "reset") break;
     if (m?.role !== "assistant" || m.failed || !m.text) continue;
     const extracted = extractLatestProjectDraft(m.text);
     if (extracted) return extracted;

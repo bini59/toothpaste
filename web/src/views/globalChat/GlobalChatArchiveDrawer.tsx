@@ -31,8 +31,8 @@ function ArchiveListItem({
 }: {
   conv: GlobalChatConversation;
   onSelect: () => void;
-  onRename: (title: string) => Promise<boolean>;
-  onDelete: () => Promise<boolean>;
+  onRename: (title: string) => Promise<string | null>;
+  onDelete: () => Promise<string | null>;
 }) {
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState(conv.title);
@@ -47,8 +47,8 @@ function ArchiveListItem({
     }
     setSaving(true);
     try {
-      const ok = await onRename(trimmed);
-      if (ok) setEditing(false);
+      const err = await onRename(trimmed);
+      if (!err) setEditing(false);
     } finally {
       setSaving(false);
     }
@@ -148,8 +148,8 @@ export interface GlobalChatArchiveDrawerProps {
   archives: GlobalChatConversation[];
   selectedId: string | null;
   onSelect: (id: string | null) => void;
-  onRename: (id: string, title: string) => Promise<boolean>;
-  onDelete: (id: string) => Promise<boolean>;
+  onRename: (id: string, title: string) => Promise<string | null>;
+  onDelete: (id: string) => Promise<string | null>;
   onClose: () => void;
 }
 
@@ -171,7 +171,26 @@ export function GlobalChatArchiveDrawer({
   const [thread, setThread] = useState<GlobalChatThread | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [viewer, setViewer] = useState<{ images: ViewerImage[]; index: number } | null>(null);
+
+  useEffect(() => {
+    if (!open) setActionError("");
+  }, [open]);
+
+  const handleRename = async (id: string, title: string): Promise<string | null> => {
+    setActionError("");
+    const err = await onRename(id, title);
+    if (err) setActionError(err);
+    return err;
+  };
+
+  const handleDelete = async (id: string): Promise<string | null> => {
+    setActionError("");
+    const err = await onDelete(id);
+    if (err) setActionError(err);
+    return err;
+  };
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
@@ -320,6 +339,11 @@ export function GlobalChatArchiveDrawer({
                   onChange={(e) => setFilter(e.target.value)}
                 />
               </div>
+              {actionError && (
+                <p role="alert" className="mt-2 text-xs text-danger-700">
+                  {actionError}
+                </p>
+              )}
             </div>
             <nav aria-label="이전 대화 목록" className="min-h-0 flex-1 overflow-y-auto p-2">
               {archives.length === 0 ? (
@@ -335,8 +359,8 @@ export function GlobalChatArchiveDrawer({
                         key={c.id}
                         conv={c}
                         onSelect={() => onSelect(c.id)}
-                        onRename={(title) => onRename(c.id, title)}
-                        onDelete={() => onDelete(c.id)}
+                        onRename={(title) => handleRename(c.id, title)}
+                        onDelete={() => handleDelete(c.id)}
                       />
                     ))}
                   </section>
