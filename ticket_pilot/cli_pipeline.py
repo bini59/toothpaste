@@ -14,7 +14,7 @@ from . import chat as CH
 from . import checks as K
 from . import config as G
 from . import deploy as D
-from . import dispatch, notion, runner, ticket_sync
+from . import dispatch, global_chat, notion, runner, ticket_sync
 from . import metrics_usage as MU
 from . import milestone as MS
 from . import pipeline as P
@@ -115,6 +115,18 @@ def cmd_chat_search(a: Namespace) -> None:
         print(f"  {r['snippet']}")
 
 
+def cmd_chat_attach(a: Namespace) -> None:
+    ident = os.environ.get("TP_CHAT_ID", "")
+    if ident.startswith("gc_"):
+        try:
+            count = global_chat.attach(db(), a.paths)
+        except global_chat.GlobalChatError as err:
+            raise SystemExit(str(err)) from None
+    else:
+        count = CH.attach(a.paths)
+    print(f"답변에 파일 {count}개를 첨부했어요")
+
+
 def register(sp: Subparsers) -> None:
     sp.add_parser("sync").set_defaults(fn=log_errors(lambda a: ticket_sync.sync()))
     d = sp.add_parser("dispatch")
@@ -138,7 +150,7 @@ def register(sp: Subparsers) -> None:
     chat_sp = chat.add_subparsers(dest="op", required=True)
     attach = chat_sp.add_parser("attach", help="현재 답변에 파일 첨부")
     attach.add_argument("paths", nargs="+", type=Path, metavar="PATH")
-    attach.set_defaults(fn=action(lambda a: print(f"답변에 파일 {CH.attach(a.paths)}개를 첨부했어요")))
+    attach.set_defaults(fn=action(cmd_chat_attach))
     search = chat_sp.add_parser("search", help="프로젝트 과거 채팅 기록 검색 (읽기 전용)")
     search.add_argument("query", help="검색어")
     search.add_argument("--project", help="프로젝트 id (생략 시 현재 채팅 프로젝트 또는 전체)")

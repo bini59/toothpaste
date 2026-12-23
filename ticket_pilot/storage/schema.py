@@ -28,7 +28,7 @@ from ..domain import (
     sql_check_in,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # TP-91 project tables (also what _migrate_projects recreates). project_map: derived from config_projects (load_map);
 # project_gid links tickets to repos: Asana gid or notion:<tp project id>, otherwise NULL.
@@ -487,17 +487,19 @@ CREATE TABLE IF NOT EXISTS global_chat_conversations (
   tool TEXT,
   draft_json TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  is_main INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS global_chat_messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   conversation_id TEXT NOT NULL REFERENCES global_chat_conversations(id) ON DELETE CASCADE,
-  role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'reset')),
   text TEXT,
   ts TEXT NOT NULL,
   handle TEXT,
   failed INTEGER NOT NULL DEFAULT 0,
-  finished_at TEXT
+  finished_at TEXT,
+  attachments TEXT
 );
 CREATE INDEX IF NOT EXISTS global_chat_messages_conv ON global_chat_messages(conversation_id, id);
 """

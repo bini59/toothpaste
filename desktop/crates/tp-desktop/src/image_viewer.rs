@@ -75,6 +75,12 @@ pub enum ImageCopyFeedback {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageViewerTarget {
+    ProjectChat,
+    GlobalChat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageViewerKeyAction {
     Close,
     PrevImage,
@@ -647,6 +653,7 @@ fn scroll_delta_to_gpui_y(delta: ScrollDelta, line_height: Pixels) -> f32 {
 
 pub fn render_image_viewer_modal(
     modal: &ImageViewerModal,
+    target: ImageViewerTarget,
     palette: &TpPalette,
     window: &Window,
     cx: &mut Context<DesktopShell>,
@@ -782,8 +789,8 @@ pub fn render_image_viewer_modal(
                                     .label("이전")
                                     .tooltip("이전 이미지 (←)")
                                     .disabled(idx == 0)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.step_image_viewer_index(-1, cx);
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.step_image_viewer_index(target, -1, cx);
                                     })),
                             )
                             .child(
@@ -793,8 +800,8 @@ pub fn render_image_viewer_modal(
                                     .label("다음")
                                     .tooltip("다음 이미지 (→)")
                                     .disabled(idx + 1 >= total)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.step_image_viewer_index(1, cx);
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.step_image_viewer_index(target, 1, cx);
                                     })),
                             )
                         })
@@ -805,8 +812,8 @@ pub fn render_image_viewer_modal(
                                 .label("-")
                                 .tooltip("축소 (-)")
                                 .disabled(!can_zoom_out)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.zoom_image_viewer_step(-1, window, cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.zoom_image_viewer_step(target, -1, window, cx);
                                 })),
                         )
                         .child(
@@ -816,8 +823,8 @@ pub fn render_image_viewer_modal(
                                 .label(format!("{zoom_pct}%"))
                                 .tooltip("화면 맞춤 (0)")
                                 .disabled(!is_manual)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reset_image_viewer_zoom(cx);
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reset_image_viewer_zoom(target, cx);
                                 })),
                         )
                         .child(
@@ -827,8 +834,8 @@ pub fn render_image_viewer_modal(
                                 .label("+")
                                 .tooltip("확대 (+)")
                                 .disabled(!can_zoom_in)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.zoom_image_viewer_step(1, window, cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.zoom_image_viewer_step(target, 1, window, cx);
                                 })),
                         )
                         .child(
@@ -838,8 +845,8 @@ pub fn render_image_viewer_modal(
                                 .label("맞춤")
                                 .tooltip("화면 맞춤 (0)")
                                 .disabled(!is_manual)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reset_image_viewer_zoom(cx);
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reset_image_viewer_zoom(target, cx);
                                 })),
                         )
                         .child(
@@ -857,8 +864,8 @@ pub fn render_image_viewer_modal(
                                 .when(copy_error.is_some(), |btn| {
                                     btn.text_color(palette.danger.s700)
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.copy_image_viewer_current(cx);
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_image_viewer_current(target, cx);
                                 })),
                         )
                         .child(
@@ -868,6 +875,7 @@ pub fn render_image_viewer_modal(
                                 .label("다운로드")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.save_bytes_with_prompt(
+                                        target,
                                         dl_name.clone(),
                                         dl_bytes.clone(),
                                         cx,
@@ -880,9 +888,8 @@ pub fn render_image_viewer_modal(
                                 .small()
                                 .icon(IconName::Close)
                                 .tooltip("닫기 (Esc)")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.chat_state.image_viewer = None;
-                                    cx.notify();
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_image_viewer(target, cx);
                                 })),
                         ),
                 ),
@@ -915,26 +922,26 @@ pub fn render_image_viewer_modal(
                 .bg(palette.background)
                 .overflow_hidden()
                 .cursor(stage_cursor)
-                .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                .on_scroll(cx.listener(move |this, ev: &ScrollEvent, window, cx| {
                     let dy = scroll_delta_to_gpui_y(ev.delta, window.line_height());
                     let pos = ViewerPoint::new(f32::from(ev.position.x), f32::from(ev.position.y));
-                    this.zoom_image_viewer_wheel(dy, pos, window, cx);
+                    this.zoom_image_viewer_wheel(target, dy, pos, window, cx);
                     cx.stop_propagation();
                 }))
-                .on_pinch(cx.listener(|this, ev: &PinchEvent, window, cx| {
+                .on_pinch(cx.listener(move |this, ev: &PinchEvent, window, cx| {
                     let pos = ViewerPoint::new(f32::from(ev.position.x), f32::from(ev.position.y));
-                    this.zoom_image_viewer_pinch(ev.delta, pos, window, cx);
+                    this.zoom_image_viewer_pinch(target, ev.delta, pos, window, cx);
                     cx.stop_propagation();
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                         let pos =
                             ViewerPoint::new(f32::from(ev.position.x), f32::from(ev.position.y));
                         if ev.click_count >= 2 {
-                            this.toggle_image_viewer_double_click(pos, window, cx);
+                            this.toggle_image_viewer_double_click(target, pos, window, cx);
                         } else {
-                            this.begin_image_viewer_drag(pos, window, cx);
+                            this.begin_image_viewer_drag(target, pos, window, cx);
                         }
                         cx.stop_propagation();
                     }),
@@ -964,37 +971,34 @@ pub fn render_image_viewer_modal(
         .justify_center()
         .p_5()
         .bg(hsla(0.0, 0.0, 0.0, 0.65))
-        .on_mouse_move(cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, window, cx| {
+        .on_mouse_move(cx.listener(move |this, ev: &gpui_kit::MouseMoveEvent, window, cx| {
             if ev.pressed_button != Some(MouseButton::Left) {
-                this.end_image_viewer_drag(cx);
+                this.end_image_viewer_drag(target, cx);
                 return;
             }
             let pos = ViewerPoint::new(f32::from(ev.position.x), f32::from(ev.position.y));
-            this.move_image_viewer_drag(pos, window, cx);
+            this.move_image_viewer_drag(target, pos, window, cx);
         }))
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.end_image_viewer_drag(cx);
+            cx.listener(move |this, _, _, cx| {
+                this.end_image_viewer_drag(target, cx);
             }),
         )
         .on_mouse_up_out(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.end_image_viewer_drag(cx);
+            cx.listener(move |this, _, _, cx| {
+                this.end_image_viewer_drag(target, cx);
             }),
         )
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
+            cx.listener(move |this, _, _, cx| {
                 let dragging = this
-                    .chat_state
-                    .image_viewer
-                    .as_ref()
+                    .image_viewer_ref(target)
                     .is_some_and(|v| v.drag.is_some());
                 if !dragging {
-                    this.chat_state.image_viewer = None;
-                    cx.notify();
+                    this.close_image_viewer(target, cx);
                 }
             }),
         )

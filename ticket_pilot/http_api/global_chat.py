@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import closing
 from typing import Any, cast
+from urllib.parse import quote
 
 from .. import global_chat as GC
 from .. import lan as L
@@ -86,6 +88,67 @@ def get_conversations(req: Any) -> Any:
             return {"conversations": GC.list_chats(con)}
 
     return _respond(req, read)
+
+
+def get_main(req: Any) -> Any:
+    def read() -> dict[str, Any]:
+        with closing(db()) as con:
+            chat = GC.main_chat(con)
+            return {"chat": chat, "conversation": chat, "draft": chat["draft"]}
+
+    return _respond(req, read)
+
+
+def get_file(req: Any) -> Any:
+    """Serve a global chat attachment inside DATA/global-chat-uploads/<cid>/ with safe headers."""
+    q = req.query()
+    f = GC.file_path((q.get("id") or [""])[0], (q.get("name") or [""])[0])
+    if not f:
+        return req._send(404, {"error": "not found"})
+    try:
+        data = f.read_bytes()
+    except OSError:
+        return req._send(404, {"error": "not found"})
+    ctype = mimetypes.guess_type(f.name)[0] or ""
+    inline = ctype in GC.IMAGES or ctype in ("application/pdf", "text/plain")
+    req.send_response(200)
+    req.send_header(
+        "Content-Type",
+        (ctype + "; charset=utf-8" if ctype == "text/plain" else ctype) if inline else "application/octet-stream",
+    )
+    req.send_header(
+        "Content-Disposition",
+        f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(f.name.split('-', 1)[-1])}",
+    )
+    req.send_header("X-Content-Type-Options", "nosniff")
+    if getattr(req, "_file_token_auth", False):
+        req.send_header("Cache-Control", "private, no-store")
+        req.send_header("Referrer-Policy", "no-referrer")
+    else:
+        req.send_header("Cache-Control", "private, max-age=86400")
+    req.end_headers()
+    return req.wfile.write(data)
+
+
+def post_file_token(req: Any, body: object) -> Any:
+    if not isinstance(body, dict):
+        return req._send(400, {"error": "잘못된 요청이에요"})
+    body_d = cast(dict[str, Any], body)
+    ident = str(body_d.get("id") or "")
+    name = str(body_d.get("name") or "")
+    if not GC.file_path(ident, name):
+        return req._send(404, {"error": "not found"})
+    issued = L.issue_file_token(
+        ident,
+        name,
+        sid=None if req.local else req._session_token(),
+        scope="global-chat",
+    )
+    url = (
+        f"/api/global-chat/file?id={quote(ident, safe='')}"
+        f"&name={quote(name, safe='')}&ft={quote(str(issued['token']), safe='')}"
+    )
+    return req._send(200, {**issued, "url": url})
 
 
 def get_messages(req: Any) -> Any:
@@ -273,11 +336,27 @@ def post_send(req: Any, body: object) -> Any:
         data = _require_dict(body)
         chat_id = _body_str(data, "id", fallback="chat_id", message="전역 대화 ID를 입력해 주세요")
         text = data.get("text")
-        if not isinstance(text, str):
+        if text is None:
+            text = ""
+        elif not isinstance(text, str):
             raise GC.GlobalChatError(f"메시지는 1~{GC.MAX_TEXT}자로 입력해 주세요")
+        files = data.get("files")
+        if files is not None and not isinstance(files, list):
+            raise GC.GlobalChatError("files는 목록이어야 해요")
         with closing(db()) as con:
-            res = GC.send(con, chat_id, text)
+            res = GC.send(con, chat_id, text, files=cast(list[dict[str, Any]] | None, files or None))
             return {"ok": True, **res}
+
+    return _respond(req, write)
+
+
+def post_reset(req: Any, body: object) -> Any:
+    def write() -> dict[str, Any]:
+        data = _require_dict(body)
+        chat_id = _body_str(data, "id", fallback="chat_id", message="전역 대화 ID를 입력해 주세요")
+        reason = _body_opt_str(data, "reason")
+        with closing(db()) as con:
+            return GC.reset_chat(con, chat_id, reason=reason)
 
     return _respond(req, write)
 

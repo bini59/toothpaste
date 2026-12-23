@@ -163,15 +163,16 @@ pub use notifications::{
 };
 pub use global_chat::{
     GLOBAL_CHAT_EXAMPLES, GLOBAL_CHAT_MAX_TEXT, GlobalChatChatResponse, GlobalChatConversation,
-    GlobalChatConversationsResponse, GlobalChatDeleteResponse, GlobalChatMessage,
-    GlobalChatMessagesResponse, GlobalChatNewResponse, GlobalChatSendResponse,
-    GlobalChatStreamDone, GlobalChatStreamEvent, GlobalChatStreamReady, ParsedGlobalChatMarkdown,
-    ParsedProjectDraftBlock, ProjectDraft, ProjectDraftCreateRepo, ProjectDraftRepo,
-    ProjectDraftSummary, apply_done_to_global_thread, apply_global_stream_event_to_live_turn,
-    canonical_draft_key, extract_latest_project_draft, parse_project_draft_blocks,
-    parse_project_draft_object, resolve_deleted_global_conversation_fallback,
-    resolve_draft_create_repo_spec, resolve_global_draft, summarize_project_draft,
-    upsert_global_conversation,
+    GlobalChatConversationsResponse, GlobalChatDeleteResponse, GlobalChatMainResponse,
+    GlobalChatMessage, GlobalChatMessagesResponse, GlobalChatNewResponse,
+    GlobalChatResetResponse, GlobalChatSendResponse, GlobalChatStreamDone, GlobalChatStreamEvent,
+    GlobalChatStreamReady, ParsedGlobalChatMarkdown, ParsedProjectDraftBlock, ProjectDraft,
+    ProjectDraftCreateRepo, ProjectDraftRepo, ProjectDraftSummary, apply_done_to_global_thread,
+    apply_global_stream_event_to_live_turn, archived_global_conversations, canonical_draft_key,
+    extract_latest_project_draft, filter_archived_global_conversations, main_global_conversation,
+    parse_global_chat_file_params, parse_project_draft_blocks, parse_project_draft_object,
+    resolve_deleted_global_conversation_fallback, resolve_draft_create_repo_spec,
+    resolve_global_draft, summarize_project_draft, upsert_global_conversation,
 };
 pub use onboard::{
     ConfigUpdateItem, MAX_CREATE_REPO_DESCRIPTION_LEN, MAX_CREATE_REPO_NAME_LEN,

@@ -1,11 +1,12 @@
 import type { ProjectDraft } from "../../types";
-import type { ChatBusy, ChatMessage } from "../chat/types";
+import type { ChatAttachment, ChatBusy, ChatMessage } from "../chat/types";
 
 export interface GlobalChatConversation {
   id: string;
   title: string;
   tool: string | null;
   draft: ProjectDraft | null;
+  is_main?: boolean;
   running: boolean;
   created_at: string;
   updated_at: string;
@@ -15,12 +16,13 @@ export interface GlobalChatConversation {
 export interface GlobalChatMessage {
   id: number;
   conversation_id: string;
-  role: "user" | "assistant";
+  role: "user" | "assistant" | "reset";
   text: string | null;
   ts: string;
   agent: string | null;
   failed: boolean;
   finished_at: string | null;
+  attachments?: ChatAttachment[];
 }
 
 export interface GlobalChatThread {
@@ -49,6 +51,6 @@ export function toChatMessage(m: GlobalChatMessage): ChatMessage {
     failed: m.failed,
     finished_at: m.finished_at,
     agent: m.agent,
-    attachments: [],
+    attachments: m.attachments ?? [],
   };
 }

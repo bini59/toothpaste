@@ -208,11 +208,18 @@ class H(BaseHTTPRequestHandler):
             set_actor(self.actor)
             if self.login or path in routes.PUBLIC_PATHS or not path.startswith("/api/"):
                 return True
-            if self.command == "GET" and path == "/api/chat/file":
+            if self.command == "GET" and path in ("/api/chat/file", "/api/global-chat/file"):
                 q = self.query()
                 ft = (q.get("ft") or [""])[0]
                 if ft:
-                    login = L.check_file_token(ft, (q.get("id") or [""])[0], (q.get("name") or [""])[0], L.org())
+                    scope = "global-chat" if path == "/api/global-chat/file" else "chat"
+                    login = L.check_file_token(
+                        ft,
+                        (q.get("id") or [""])[0],
+                        (q.get("name") or [""])[0],
+                        L.org(),
+                        scope=scope,
+                    )
                     if login is not None:
                         self.login = self.actor = login
                         self.admin = L.is_admin(login)
@@ -360,7 +367,13 @@ class H(BaseHTTPRequestHandler):
             if not self._responded:
                 return self._send(500, {"error": str(e)})
             return None
-        if self.path.split("?", 1)[0] not in ("/api/view", "/api/chat/file-token", "/api/push/subscribe", "/api/push/unsubscribe"):
+        if self.path.split("?", 1)[0] not in (
+            "/api/view",
+            "/api/chat/file-token",
+            "/api/global-chat/file-token",
+            "/api/push/subscribe",
+            "/api/push/unsubscribe",
+        ):
             stream.notify(self.server)
         return out
 

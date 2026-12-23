@@ -16,7 +16,8 @@ use crate::gardener::{
 };
 use crate::global_chat::{
     GlobalChatChatResponse, GlobalChatConversationsResponse, GlobalChatDeleteResponse,
-    GlobalChatMessagesResponse, GlobalChatNewResponse, GlobalChatSendResponse,
+    GlobalChatMainResponse, GlobalChatMessagesResponse, GlobalChatNewResponse,
+    GlobalChatResetResponse, GlobalChatSendResponse,
 };
 use crate::model_eval::{
     ModelEvalDays, ModelEvalLiveResponse, ModelEvalRole, ModelEvalRunDetail,
@@ -956,6 +957,10 @@ impl TpClient {
         self.get_json("/api/global-chat/conversations").await
     }
 
+    pub async fn fetch_global_chat_main(&self) -> Result<GlobalChatMainResponse, CoreError> {
+        self.get_json("/api/global-chat/main").await
+    }
+
     pub async fn fetch_global_chat_messages(
         &self,
         conversation_id: &str,
@@ -980,11 +985,61 @@ impl TpClient {
         conversation_id: &str,
         text: &str,
     ) -> Result<GlobalChatSendResponse, CoreError> {
+        self.send_global_chat_message_with_files(conversation_id, text, &[])
+            .await
+    }
+
+    pub async fn send_global_chat_message_with_files(
+        &self,
+        conversation_id: &str,
+        text: &str,
+        files: &[ChatSendFile],
+    ) -> Result<GlobalChatSendResponse, CoreError> {
+        let mut body = json!({ "id": conversation_id, "text": text });
+        if !files.is_empty() {
+            body["files"] = serde_json::to_value(files)?;
+        }
+        self.post_json("/api/global-chat/send", &body).await
+    }
+
+    pub async fn reset_global_chat(
+        &self,
+        conversation_id: &str,
+        reason: Option<&str>,
+    ) -> Result<GlobalChatResetResponse, CoreError> {
+        let mut body = json!({ "id": conversation_id });
+        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            body["reason"] = Value::String(r.to_string());
+        }
+        self.post_json("/api/global-chat/reset", &body).await
+    }
+
+    pub async fn issue_global_chat_file_token(
+        &self,
+        conversation_id: &str,
+        name: &str,
+    ) -> Result<FileTokenResponse, CoreError> {
         self.post_json(
-            "/api/global-chat/send",
-            &json!({ "id": conversation_id, "text": text }),
+            "/api/global-chat/file-token",
+            &json!({ "id": conversation_id, "name": name }),
         )
         .await
+    }
+
+    pub fn global_chat_file_path(conversation_id: &str, name: &str) -> Result<String, CoreError> {
+        format_query_path(
+            "/api/global-chat/file",
+            &[("id", conversation_id), ("name", name)],
+        )
+    }
+
+    pub fn global_chat_file_url(
+        &self,
+        conversation_id: &str,
+        name: &str,
+    ) -> Result<String, CoreError> {
+        let path = Self::global_chat_file_path(conversation_id, name)?;
+        Ok(self.resolve_url(&path))
     }
 
     pub async fn stop_global_chat(

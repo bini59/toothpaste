@@ -14,7 +14,7 @@ use crate::chat_view::{
     ChatViewState, ConversationsLoadedAction, ImageViewerEntry, ImageViewerModal,
     MainComposerBtwAction, ProjectsLoadedAction, image_format_from_mime_or_name,
     render_chat_archive_modal, render_chat_memory_modal, render_chat_search_modal,
-    render_chat_view, render_image_viewer_modal,
+    render_chat_view,
 };
 use crate::command_palette::{
     CommandPaletteState, current_palette_results, render_command_palette,
@@ -31,11 +31,14 @@ use crate::gardener_view::{
     FindingFilter, GardenerTab, GardenerViewState, RepoErrorState, create_gardener_dismiss_input,
     render_gardener_view,
 };
-use crate::global_chat_view::{GlobalChatViewState, render_global_chat_view};
+use crate::global_chat_view::{
+    GlobalChatViewState, render_global_chat_archive_modal, render_global_chat_view,
+};
 use crate::help_view::{HelpViewState, render_help_view};
 use crate::image_viewer::{
-    IMAGE_VIEWER_COPY_FEEDBACK_SECS, ImageViewerKeyAction, ViewerPoint, ViewerSize,
-    prepare_clipboard_image_png, resolve_image_viewer_key_action, wheel_zoom, pinch_zoom,
+    IMAGE_VIEWER_COPY_FEEDBACK_SECS, ImageViewerKeyAction, ImageViewerTarget, ViewerPoint,
+    ViewerSize, pinch_zoom, prepare_clipboard_image_png, render_image_viewer_modal,
+    resolve_image_viewer_key_action, wheel_zoom,
 };
 use crate::inbox_view::{InboxViewState, render_inbox_view};
 use crate::milestones_view::{
@@ -555,7 +558,10 @@ impl CopiedCodeBlockState {
 pub(crate) enum ShellAsyncEvent {
     InboxSnapshot(MultiInboxSnapshot),
     ClearCopiedCodeBlock(u64),
-    ClearImageViewerCopyFeedback(u64),
+    ClearImageViewerCopyFeedback {
+        target: ImageViewerTarget,
+        generation: u64,
+    },
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     TrayAction(TrayAction),
     NativeNotificationClicked(String),
@@ -795,14 +801,17 @@ pub(crate) enum ShellAsyncEvent {
     },
     ChatAttachmentNotice {
         profile_id: String,
+        target: ImageViewerTarget,
         notice: String,
     },
     ChatAttachmentError {
         profile_id: String,
+        target: ImageViewerTarget,
         error: String,
     },
     ChatAttachmentExternalOpenReady {
         profile_id: String,
+        target: ImageViewerTarget,
         result: Result<PathBuf, String>,
     },
     RoutinesLoaded {
@@ -1109,6 +1118,7 @@ pub struct DesktopShell {
     pub(crate) chat_rename_input: Entity<InputState>,
     pub(crate) global_chat_composer_input: Entity<TextareaState>,
     pub(crate) global_chat_rename_input: Entity<InputState>,
+    pub(crate) global_chat_archive_search_input: Entity<InputState>,
     pub(crate) chat_search_input: Entity<InputState>,
     pub(crate) chat_memory_input: Entity<TextareaState>,
     pub(crate) chat_fts_search_input: Entity<InputState>,
@@ -1364,6 +1374,8 @@ impl DesktopShell {
                 .placeholder("아카이브 제목 · 내용 필터")
                 .context_menu(false)
         });
+        let global_chat_archive_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("아카이브 제목 · 내용 필터"));
         let chat_memory_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("프로젝트의 핵심 결정사항, 아키텍처, 자주 참고할 규칙을 입력하세요 (최대 4,000자)…")
@@ -1557,6 +1569,16 @@ impl DesktopShell {
             |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.commit_global_chat_rename(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &global_chat_archive_search_input,
+            |this, entity, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.global_chat_state.archive_search_query =
+                        entity.read(cx).value().to_string();
+                    cx.notify();
                 }
             },
         ));
@@ -1775,6 +1797,7 @@ impl DesktopShell {
             chat_rename_input,
             global_chat_composer_input,
             global_chat_rename_input,
+            global_chat_archive_search_input,
             chat_search_input,
             chat_memory_input,
             chat_fts_search_input,
@@ -1904,8 +1927,8 @@ impl DesktopShell {
                     cx.notify();
                 }
             }
-            ShellAsyncEvent::ClearImageViewerCopyFeedback(generation) => {
-                if let Some(modal) = self.chat_state.image_viewer.as_mut()
+            ShellAsyncEvent::ClearImageViewerCopyFeedback { target, generation } => {
+                if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
                     && modal.clear_copy_if_generation(generation)
                 {
                     cx.notify();
@@ -3655,21 +3678,43 @@ impl DesktopShell {
                 }
                 cx.notify();
             }
-            ShellAsyncEvent::ChatAttachmentNotice { profile_id, notice } => {
+            ShellAsyncEvent::ChatAttachmentNotice {
+                profile_id,
+                target,
+                notice,
+            } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                     return;
                 }
-                self.chat_state.attachment_notice = Some(notice);
+                set_attachment_notice_for_target(
+                    target,
+                    notice,
+                    &mut self.chat_state,
+                    &mut self.global_chat_state,
+                );
                 cx.notify();
             }
-            ShellAsyncEvent::ChatAttachmentError { profile_id, error } => {
+            ShellAsyncEvent::ChatAttachmentError {
+                profile_id,
+                target,
+                error,
+            } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                     return;
                 }
-                self.chat_state.send_error = Some(error);
+                set_attachment_error_for_target(
+                    target,
+                    error,
+                    &mut self.chat_state,
+                    &mut self.global_chat_state,
+                );
                 cx.notify();
             }
-            ShellAsyncEvent::ChatAttachmentExternalOpenReady { profile_id, result } => {
+            ShellAsyncEvent::ChatAttachmentExternalOpenReady {
+                profile_id,
+                target,
+                result,
+            } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                     return;
                 }
@@ -3678,7 +3723,12 @@ impl DesktopShell {
                         cx.open_with_system(&path);
                     }
                     Err(err) => {
-                        self.chat_state.send_error = Some(err);
+                        set_attachment_error_for_target(
+                            target,
+                            err,
+                            &mut self.chat_state,
+                            &mut self.global_chat_state,
+                        );
                         cx.notify();
                     }
                 }
@@ -4926,6 +4976,8 @@ impl DesktopShell {
         self.global_chat_composer_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.global_chat_rename_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.global_chat_archive_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.chat_fts_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -9069,13 +9121,17 @@ impl DesktopShell {
         .detach();
     }
 
+    pub(crate) fn has_blocking_shell_overlay(&self) -> bool {
+        self.palette_state.open
+            || self.switcher_open
+            || self.more_menu_open
+            || self.modal.is_some()
+            || self.compat_modal_open
+    }
+
     fn can_handle_chat_clipboard_paste(&self) -> bool {
         matches!(self.route, NavRoute::Project { tab: ProjectTab::Chat, .. })
-            && !self.palette_state.open
-            && !self.switcher_open
-            && !self.more_menu_open
-            && self.modal.is_none()
-            && !self.compat_modal_open
+            && !self.has_blocking_shell_overlay()
             && self.chat_state.can_accept_file_drop()
     }
 
@@ -9133,6 +9189,16 @@ impl DesktopShell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.can_handle_global_chat_clipboard_paste() {
+            let Some(item) = cx.read_from_clipboard() else {
+                cx.propagate();
+                return;
+            };
+            if !self.handle_global_chat_clipboard_image_paste(&item, cx) {
+                cx.propagate();
+            }
+            return;
+        }
         if !self.can_handle_chat_clipboard_paste() {
             cx.propagate();
             return;
@@ -9352,16 +9418,54 @@ impl DesktopShell {
         }
     }
 
-    pub(crate) fn step_image_viewer_index(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if let Some(modal) = self.chat_state.image_viewer.as_mut()
+    fn image_viewer_slot_mut(
+        &mut self,
+        target: ImageViewerTarget,
+    ) -> &mut Option<ImageViewerModal> {
+        match target {
+            ImageViewerTarget::ProjectChat => &mut self.chat_state.image_viewer,
+            ImageViewerTarget::GlobalChat => &mut self.global_chat_state.image_viewer,
+        }
+    }
+
+    pub(crate) fn image_viewer_ref(
+        &self,
+        target: ImageViewerTarget,
+    ) -> Option<&ImageViewerModal> {
+        match target {
+            ImageViewerTarget::ProjectChat => self.chat_state.image_viewer.as_ref(),
+            ImageViewerTarget::GlobalChat => self.global_chat_state.image_viewer.as_ref(),
+        }
+    }
+
+    pub(crate) fn close_image_viewer(
+        &mut self,
+        target: ImageViewerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        *self.image_viewer_slot_mut(target) = None;
+        cx.notify();
+    }
+
+    pub(crate) fn step_image_viewer_index(
+        &mut self,
+        target: ImageViewerTarget,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
             && modal.step_index(delta)
         {
             cx.notify();
         }
     }
 
-    pub(crate) fn reset_image_viewer_zoom(&mut self, cx: &mut Context<Self>) {
-        if let Some(modal) = self.chat_state.image_viewer.as_mut() {
+    pub(crate) fn reset_image_viewer_zoom(
+        &mut self,
+        target: ImageViewerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
             modal.reset_view();
             cx.notify();
         }
@@ -9369,13 +9473,14 @@ impl DesktopShell {
 
     pub(crate) fn zoom_image_viewer_step(
         &mut self,
+        target: ImageViewerTarget,
         direction: i32,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         let vp = window.viewport_size();
         let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
-        if let Some(modal) = self.chat_state.image_viewer.as_mut() {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
             let stage = modal.effective_stage_size(fallback);
             if modal.zoom_step(direction, stage) {
                 cx.notify();
@@ -9385,6 +9490,7 @@ impl DesktopShell {
 
     pub(crate) fn zoom_image_viewer_wheel(
         &mut self,
+        target: ImageViewerTarget,
         delta_y: f32,
         window_pos: ViewerPoint,
         window: &Window,
@@ -9392,7 +9498,7 @@ impl DesktopShell {
     ) {
         let vp = window.viewport_size();
         let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
-        if let Some(modal) = self.chat_state.image_viewer.as_mut() {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
             let stage = modal.effective_stage_size(fallback);
             let fit = modal.fit_scale_for_stage(stage);
             let cur = modal.effective_scale(fit);
@@ -9406,6 +9512,7 @@ impl DesktopShell {
 
     pub(crate) fn zoom_image_viewer_pinch(
         &mut self,
+        target: ImageViewerTarget,
         pinch_delta: f32,
         window_pos: ViewerPoint,
         window: &Window,
@@ -9413,7 +9520,7 @@ impl DesktopShell {
     ) {
         let vp = window.viewport_size();
         let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
-        if let Some(modal) = self.chat_state.image_viewer.as_mut() {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
             let stage = modal.effective_stage_size(fallback);
             let fit = modal.fit_scale_for_stage(stage);
             let cur = modal.effective_scale(fit);
@@ -9427,13 +9534,14 @@ impl DesktopShell {
 
     pub(crate) fn toggle_image_viewer_double_click(
         &mut self,
+        target: ImageViewerTarget,
         window_pos: ViewerPoint,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         let vp = window.viewport_size();
         let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
-        if let Some(modal) = self.chat_state.image_viewer.as_mut() {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
             let stage = modal.effective_stage_size(fallback);
             let pointer = modal.pointer_from_stage_center(window_pos);
             modal.toggle_double_click_zoom(window_pos, pointer, stage);
@@ -9443,13 +9551,14 @@ impl DesktopShell {
 
     pub(crate) fn begin_image_viewer_drag(
         &mut self,
+        target: ImageViewerTarget,
         window_pos: ViewerPoint,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         let vp = window.viewport_size();
         let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
-        if let Some(modal) = self.chat_state.image_viewer.as_mut() {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
             let stage = modal.effective_stage_size(fallback);
             if modal.begin_drag(window_pos, stage) {
                 cx.notify();
@@ -9459,13 +9568,14 @@ impl DesktopShell {
 
     pub(crate) fn move_image_viewer_drag(
         &mut self,
+        target: ImageViewerTarget,
         window_pos: ViewerPoint,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         let vp = window.viewport_size();
         let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
-        if let Some(modal) = self.chat_state.image_viewer.as_mut() {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
             let stage = modal.effective_stage_size(fallback);
             if modal.move_drag(window_pos, stage) {
                 cx.notify();
@@ -9473,16 +9583,24 @@ impl DesktopShell {
         }
     }
 
-    pub(crate) fn end_image_viewer_drag(&mut self, cx: &mut Context<Self>) {
-        if let Some(modal) = self.chat_state.image_viewer.as_mut()
+    pub(crate) fn end_image_viewer_drag(
+        &mut self,
+        target: ImageViewerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
             && modal.end_drag()
         {
             cx.notify();
         }
     }
 
-    pub(crate) fn copy_image_viewer_current(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = self.chat_state.image_viewer.as_mut() else {
+    pub(crate) fn copy_image_viewer_current(
+        &mut self,
+        target: ImageViewerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.image_viewer_slot_mut(target).as_mut() else {
             return;
         };
         let Some(entry) = modal.current_entry() else {
@@ -9501,7 +9619,10 @@ impl DesktopShell {
                         IMAGE_VIEWER_COPY_FEEDBACK_SECS,
                     ))
                     .await;
-                    let _ = tx.send(ShellAsyncEvent::ClearImageViewerCopyFeedback(generation));
+                    let _ = tx.send(ShellAsyncEvent::ClearImageViewerCopyFeedback {
+                        target,
+                        generation,
+                    });
                 });
             }
             Err(err) => {
@@ -9513,21 +9634,19 @@ impl DesktopShell {
 
     pub(crate) fn handle_image_viewer_key_action(
         &mut self,
+        target: ImageViewerTarget,
         action: ImageViewerKeyAction,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         match action {
-            ImageViewerKeyAction::Close => {
-                self.chat_state.image_viewer = None;
-                cx.notify();
-            }
-            ImageViewerKeyAction::PrevImage => self.step_image_viewer_index(-1, cx),
-            ImageViewerKeyAction::NextImage => self.step_image_viewer_index(1, cx),
-            ImageViewerKeyAction::ZoomIn => self.zoom_image_viewer_step(1, window, cx),
-            ImageViewerKeyAction::ZoomOut => self.zoom_image_viewer_step(-1, window, cx),
-            ImageViewerKeyAction::ZoomReset => self.reset_image_viewer_zoom(cx),
-            ImageViewerKeyAction::CopyImage => self.copy_image_viewer_current(cx),
+            ImageViewerKeyAction::Close => self.close_image_viewer(target, cx),
+            ImageViewerKeyAction::PrevImage => self.step_image_viewer_index(target, -1, cx),
+            ImageViewerKeyAction::NextImage => self.step_image_viewer_index(target, 1, cx),
+            ImageViewerKeyAction::ZoomIn => self.zoom_image_viewer_step(target, 1, window, cx),
+            ImageViewerKeyAction::ZoomOut => self.zoom_image_viewer_step(target, -1, window, cx),
+            ImageViewerKeyAction::ZoomReset => self.reset_image_viewer_zoom(target, cx),
+            ImageViewerKeyAction::CopyImage => self.copy_image_viewer_current(target, cx),
         }
     }
 
@@ -9860,12 +9979,14 @@ impl DesktopShell {
                         Ok(()) => {
                             let _ = tx.send(ShellAsyncEvent::ChatAttachmentNotice {
                                 profile_id,
+                                target: ImageViewerTarget::ProjectChat,
                                 notice: format!("저장됨: {}", dest_path.display()),
                             });
                         }
                         Err(err) => {
                             let _ = tx.send(ShellAsyncEvent::ChatAttachmentError {
                                 profile_id,
+                                target: ImageViewerTarget::ProjectChat,
                                 error: format!("파일 저장 실패: {err}"),
                             });
                         }
@@ -9873,6 +9994,7 @@ impl DesktopShell {
                     Err(err) => {
                         let _ = tx.send(ShellAsyncEvent::ChatAttachmentError {
                             profile_id,
+                            target: ImageViewerTarget::ProjectChat,
                             error: format!("파일 다운로드 실패: {err}"),
                         });
                     }
@@ -9884,6 +10006,7 @@ impl DesktopShell {
 
     pub(crate) fn save_bytes_with_prompt(
         &mut self,
+        target: ImageViewerTarget,
         name: String,
         bytes: Vec<u8>,
         cx: &mut Context<Self>,
@@ -9902,12 +10025,14 @@ impl DesktopShell {
                 Ok(()) => {
                     let _ = tx.send(ShellAsyncEvent::ChatAttachmentNotice {
                         profile_id,
+                        target,
                         notice: format!("저장됨: {}", dest_path.display()),
                     });
                 }
                 Err(err) => {
                     let _ = tx.send(ShellAsyncEvent::ChatAttachmentError {
                         profile_id,
+                        target,
                         error: format!("파일 저장 실패: {err}"),
                     });
                 }
@@ -10002,53 +10127,58 @@ impl DesktopShell {
         self.open_context_menu(position, items, window, cx);
     }
 
-    fn cached_attachment_bytes(&self, url: &str) -> Option<&[u8]> {
-        if let Some(CachedAttachmentImage::Ready { bytes, .. }) =
-            self.chat_state.cached_images.get(url)
-        {
-            return Some(bytes.as_slice());
-        }
-        self.chat_state.image_viewer.as_ref().and_then(|viewer| {
-            viewer
-                .items
-                .iter()
-                .find(|entry| entry.url == url)
-                .map(|entry| entry.bytes.as_slice())
-        })
+    fn active_chat_attachment_target(&self) -> ImageViewerTarget {
+        resolve_chat_attachment_target(
+            self.chat_state.image_viewer.is_some(),
+            self.global_chat_state.image_viewer.is_some(),
+            &self.route,
+        )
     }
 
-    pub(crate) fn copy_chat_image_to_clipboard(&mut self, url: &str, cx: &mut Context<Self>) {
-        let image = match self.chat_state.cached_images.get(url) {
-            Some(CachedAttachmentImage::Ready { image, .. }) => Some(image.clone()),
-            _ => match self.chat_state.cached_svg_previews.get(url) {
-                Some(CachedSvgPreview::Ready { image, .. }) => Some(image.clone()),
-                _ => self.chat_state.image_viewer.as_ref().and_then(|viewer| {
-                    viewer
-                        .items
-                        .iter()
-                        .find(|entry| entry.url == url)
-                        .map(|entry| entry.image.clone())
-                }),
-            },
-        };
-        if let Some(image) = image {
+    fn cached_attachment_bytes(&self, target: ImageViewerTarget, url: &str) -> Option<&[u8]> {
+        cached_attachment_bytes_for_target(target, url, &self.chat_state, &self.global_chat_state)
+    }
+
+    pub(crate) fn copy_chat_image_to_clipboard(
+        &mut self,
+        target: ImageViewerTarget,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(image) = cached_attachment_image_for_target(
+            target,
+            url,
+            &self.chat_state,
+            &self.global_chat_state,
+        ) {
             cx.write_to_clipboard(ClipboardItem::new_image(image.as_ref()));
-            self.chat_state.attachment_notice = Some("사진을 클립보드에 복사했어요.".to_string());
+            set_attachment_notice_for_target(
+                target,
+                "사진을 클립보드에 복사했어요.".to_string(),
+                &mut self.chat_state,
+                &mut self.global_chat_state,
+            );
             cx.notify();
         }
     }
 
     pub(crate) fn open_chat_attachment_external(
         &mut self,
+        target: ImageViewerTarget,
         url: String,
         name: String,
         cx: &mut Context<Self>,
     ) {
-        if let Some(bytes) = self.cached_attachment_bytes(&url) {
+        if let Some(bytes) = self.cached_attachment_bytes(target, &url) {
             match write_temp_attachment_file(&name, bytes) {
                 Ok(path) => cx.open_with_system(&path),
                 Err(err) => {
-                    self.chat_state.send_error = Some(err);
+                    set_attachment_error_for_target(
+                        target,
+                        err,
+                        &mut self.chat_state,
+                        &mut self.global_chat_state,
+                    );
                     cx.notify();
                 }
             }
@@ -10071,6 +10201,7 @@ impl DesktopShell {
             };
             let _ = tx.send(ShellAsyncEvent::ChatAttachmentExternalOpenReady {
                 profile_id,
+                target,
                 result,
             });
         });
@@ -10086,39 +10217,26 @@ impl DesktopShell {
             ContextMenuAction::CopyText { text, notice } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 if let Some(msg) = notice {
-                    match &self.route {
-                        NavRoute::Board { .. }
-                        | NavRoute::Project {
-                            tab: ProjectTab::Board,
-                            ..
-                        } => {
+                    match copy_text_notice_slot(&self.route) {
+                        Some(CopyTextNoticeSlot::Board) => {
                             self.board_state.action_notice = Some(msg);
                         }
-                        NavRoute::Tickets
-                        | NavRoute::Project {
-                            tab: ProjectTab::Tickets,
-                            ..
-                        } => {
+                        Some(CopyTextNoticeSlot::Tickets) => {
                             self.tickets_state.action_notice = Some(msg);
                         }
-                        NavRoute::Milestones { .. }
-                        | NavRoute::Project {
-                            tab: ProjectTab::Milestones,
-                            ..
-                        } => {
+                        Some(CopyTextNoticeSlot::Milestones) => {
                             self.milestones_state.action_notice = Some(msg);
                         }
-                        NavRoute::Release => {
+                        Some(CopyTextNoticeSlot::Release) => {
                             self.release_state.action_notice = Some(msg);
                         }
-                        NavRoute::GlobalChat { .. }
-                        | NavRoute::Project {
-                            tab: ProjectTab::Chat,
-                            ..
-                        } => {
+                        Some(CopyTextNoticeSlot::GlobalChat) => {
+                            self.global_chat_state.attachment_notice = Some(msg);
+                        }
+                        Some(CopyTextNoticeSlot::ProjectChat) => {
                             self.chat_state.attachment_notice = Some(msg);
                         }
-                        _ => {}
+                        None => {}
                     }
                     cx.notify();
                 }
@@ -10139,21 +10257,38 @@ impl DesktopShell {
                 self.open_btw_panel(window, cx);
             }
             ContextMenuAction::OpenImageViewer { url } => {
-                self.open_chat_image_viewer(&url, window, cx);
+                match self.active_chat_attachment_target() {
+                    ImageViewerTarget::ProjectChat => {
+                        self.open_chat_image_viewer(&url, window, cx);
+                    }
+                    ImageViewerTarget::GlobalChat => {
+                        self.open_global_chat_image_viewer(&url, window, cx);
+                    }
+                }
             }
             ContextMenuAction::CopyImageToClipboard { url } => {
-                self.copy_chat_image_to_clipboard(&url, cx);
+                let target = self.active_chat_attachment_target();
+                self.copy_chat_image_to_clipboard(target, &url, cx);
             }
             ContextMenuAction::DownloadAttachment { url, name } => {
-                if let Some(bytes) = self.cached_attachment_bytes(&url) {
+                let target = self.active_chat_attachment_target();
+                if let Some(bytes) = self.cached_attachment_bytes(target, &url) {
                     let bytes = bytes.to_vec();
-                    self.save_bytes_with_prompt(name, bytes, cx);
+                    self.save_bytes_with_prompt(target, name, bytes, cx);
                 } else if !url.trim().is_empty() {
-                    self.download_chat_attachment(url, name, cx);
+                    match target {
+                        ImageViewerTarget::ProjectChat => {
+                            self.download_chat_attachment(url, name, cx);
+                        }
+                        ImageViewerTarget::GlobalChat => {
+                            self.download_global_chat_attachment(url, name, cx);
+                        }
+                    }
                 }
             }
             ContextMenuAction::OpenAttachmentExternal { url, name } => {
-                self.open_chat_attachment_external(url, name, cx);
+                let target = self.active_chat_attachment_target();
+                self.open_chat_attachment_external(target, url, name, cx);
             }
             ContextMenuAction::OpenArtifactFullView {
                 url,
@@ -10186,9 +10321,11 @@ impl DesktopShell {
                 conversation_id,
                 current_title,
             } => {
+                self.select_global_chat_conversation(conversation_id.clone(), cx);
                 self.start_global_chat_rename(conversation_id, current_title, window, cx);
             }
             ContextMenuAction::DeleteGlobalChat { conversation_id } => {
+                self.select_global_chat_conversation(conversation_id.clone(), cx);
                 self.global_chat_state.renaming_id = None;
                 self.global_chat_state.confirm_delete_id = Some(conversation_id);
                 cx.notify();
@@ -10357,11 +10494,20 @@ impl DesktopShell {
                 }
             }
             ContextMenuAction::TextInputPaste(target) => {
-                if target == TextInputTarget::ChatComposer
+                if let Some(paste_target) = composer_image_paste_target(&target)
                     && let Some(item) = cx.read_from_clipboard()
-                    && self.handle_chat_clipboard_image_paste(&item, cx)
                 {
-                    return;
+                    let handled = match paste_target {
+                        ImageViewerTarget::ProjectChat => {
+                            self.handle_chat_clipboard_image_paste(&item, cx)
+                        }
+                        ImageViewerTarget::GlobalChat => {
+                            self.handle_global_chat_clipboard_image_paste(&item, cx)
+                        }
+                    };
+                    if handled {
+                        return;
+                    }
                 }
                 if let Some((_, focus_handle)) = self.text_input_capabilities_and_focus(&target, cx)
                 {
@@ -12322,7 +12468,26 @@ impl Render for DesktopShell {
             .chat_state
             .image_viewer
             .as_ref()
-            .map(|modal| render_image_viewer_modal(modal, &palette, window, cx));
+            .map(|modal| {
+                render_image_viewer_modal(
+                    modal,
+                    ImageViewerTarget::ProjectChat,
+                    &palette,
+                    window,
+                    cx,
+                )
+            })
+            .or_else(|| {
+                self.global_chat_state.image_viewer.as_ref().map(|modal| {
+                    render_image_viewer_modal(
+                        modal,
+                        ImageViewerTarget::GlobalChat,
+                        &palette,
+                        window,
+                        cx,
+                    )
+                })
+            });
 
         let chat_memory_overlay = self.chat_state.memory_modal.open.then(|| {
             render_chat_memory_modal(&self.chat_state, &self.chat_memory_input, &palette, cx)
@@ -12337,6 +12502,15 @@ impl Render for DesktopShell {
                 &self.chat_state,
                 &self.chat_search_input,
                 &self.chat_rename_input,
+                &palette,
+                cx,
+            )
+        });
+
+        let global_chat_archive_overlay = self.global_chat_state.archive_modal_open.then(|| {
+            render_global_chat_archive_modal(
+                &self.global_chat_state,
+                &self.global_chat_archive_search_input,
                 &palette,
                 cx,
             )
@@ -12410,7 +12584,18 @@ impl Render for DesktopShell {
                     && !this.chat_state.memory_modal.open
                     && !this.chat_state.search_modal.open
                     && !this.chat_state.archive_modal_open
-                    && let Some(modal) = this.chat_state.image_viewer.as_ref()
+                    && !this.global_chat_state.archive_modal_open
+                    && let Some((target, modal)) = this
+                        .chat_state
+                        .image_viewer
+                        .as_ref()
+                        .map(|m| (ImageViewerTarget::ProjectChat, m))
+                        .or_else(|| {
+                            this.global_chat_state
+                                .image_viewer
+                                .as_ref()
+                                .map(|m| (ImageViewerTarget::GlobalChat, m))
+                        })
                     && let Some(action) = resolve_image_viewer_key_action(
                         ev.keystroke.key.as_str(),
                         ev.keystroke.modifiers.control,
@@ -12421,7 +12606,7 @@ impl Render for DesktopShell {
                         modal.items.len(),
                     )
                 {
-                    this.handle_image_viewer_key_action(action, window, cx);
+                    this.handle_image_viewer_key_action(target, action, window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -12439,6 +12624,10 @@ impl Render for DesktopShell {
                         this.chat_state.image_viewer = None;
                         cx.notify();
                         cx.stop_propagation();
+                    } else if this.global_chat_state.image_viewer.is_some() {
+                        this.global_chat_state.image_viewer = None;
+                        cx.notify();
+                        cx.stop_propagation();
                     } else if this.chat_state.memory_modal.open {
                         this.close_chat_memory_modal(cx);
                         cx.stop_propagation();
@@ -12447,6 +12636,10 @@ impl Render for DesktopShell {
                         cx.stop_propagation();
                     } else if this.chat_state.archive_modal_open {
                         this.close_chat_archive_modal(cx);
+                        cx.stop_propagation();
+                    } else if this.global_chat_state.archive_modal_open {
+                        this.global_chat_state.archive_modal_open = false;
+                        cx.notify();
                         cx.stop_propagation();
                     } else if this.chat_state.btw.open {
                         this.close_btw_panel(window, cx);
@@ -12514,6 +12707,7 @@ impl Render for DesktopShell {
                             .when_some(chat_memory_overlay, |body, ov| body.child(ov))
                             .when_some(chat_search_overlay, |body, ov| body.child(ov))
                             .when_some(chat_archive_overlay, |body, ov| body.child(ov))
+                            .when_some(global_chat_archive_overlay, |body, ov| body.child(ov))
                             .when_some(modal_overlay, |body, ov| body.child(ov))
                             .when_some(palette_overlay, |body, ov| body.child(ov)),
                     ),
@@ -14560,6 +14754,148 @@ pub(crate) fn write_temp_attachment_file(name: &str, bytes: &[u8]) -> Result<Pat
     Ok(path)
 }
 
+fn resolve_chat_attachment_target(
+    project_viewer_open: bool,
+    global_viewer_open: bool,
+    route: &NavRoute,
+) -> ImageViewerTarget {
+    if project_viewer_open {
+        ImageViewerTarget::ProjectChat
+    } else if global_viewer_open || matches!(route, NavRoute::GlobalChat { .. }) {
+        ImageViewerTarget::GlobalChat
+    } else {
+        ImageViewerTarget::ProjectChat
+    }
+}
+
+fn cached_attachment_bytes_for_target<'a>(
+    target: ImageViewerTarget,
+    url: &str,
+    chat_state: &'a ChatViewState,
+    global_chat_state: &'a GlobalChatViewState,
+) -> Option<&'a [u8]> {
+    let (cached_images, viewer) = match target {
+        ImageViewerTarget::ProjectChat => {
+            (&chat_state.cached_images, chat_state.image_viewer.as_ref())
+        }
+        ImageViewerTarget::GlobalChat => (
+            &global_chat_state.cached_images,
+            global_chat_state.image_viewer.as_ref(),
+        ),
+    };
+    if let Some(CachedAttachmentImage::Ready { bytes, .. }) = cached_images.get(url) {
+        return Some(bytes.as_slice());
+    }
+    viewer.and_then(|v| {
+        v.items
+            .iter()
+            .find(|entry| entry.url == url)
+            .map(|entry| entry.bytes.as_slice())
+    })
+}
+
+fn cached_attachment_image_for_target(
+    target: ImageViewerTarget,
+    url: &str,
+    chat_state: &ChatViewState,
+    global_chat_state: &GlobalChatViewState,
+) -> Option<Arc<Image>> {
+    match target {
+        ImageViewerTarget::ProjectChat => match chat_state.cached_images.get(url) {
+            Some(CachedAttachmentImage::Ready { image, .. }) => Some(image.clone()),
+            _ => match chat_state.cached_svg_previews.get(url) {
+                Some(CachedSvgPreview::Ready { image, .. }) => Some(image.clone()),
+                _ => chat_state.image_viewer.as_ref().and_then(|viewer| {
+                    viewer
+                        .items
+                        .iter()
+                        .find(|entry| entry.url == url)
+                        .map(|entry| entry.image.clone())
+                }),
+            },
+        },
+        ImageViewerTarget::GlobalChat => match global_chat_state.cached_images.get(url) {
+            Some(CachedAttachmentImage::Ready { image, .. }) => Some(image.clone()),
+            _ => global_chat_state.image_viewer.as_ref().and_then(|viewer| {
+                viewer
+                    .items
+                    .iter()
+                    .find(|entry| entry.url == url)
+                    .map(|entry| entry.image.clone())
+            }),
+        },
+    }
+}
+
+fn set_attachment_notice_for_target(
+    target: ImageViewerTarget,
+    notice: String,
+    chat_state: &mut ChatViewState,
+    global_chat_state: &mut GlobalChatViewState,
+) {
+    match target {
+        ImageViewerTarget::ProjectChat => chat_state.attachment_notice = Some(notice),
+        ImageViewerTarget::GlobalChat => global_chat_state.attachment_notice = Some(notice),
+    }
+}
+
+fn set_attachment_error_for_target(
+    target: ImageViewerTarget,
+    error: String,
+    chat_state: &mut ChatViewState,
+    global_chat_state: &mut GlobalChatViewState,
+) {
+    match target {
+        ImageViewerTarget::ProjectChat => chat_state.send_error = Some(error),
+        ImageViewerTarget::GlobalChat => global_chat_state.action_error = Some(error),
+    }
+}
+
+fn composer_image_paste_target(target: &TextInputTarget) -> Option<ImageViewerTarget> {
+    match target {
+        TextInputTarget::ChatComposer => Some(ImageViewerTarget::ProjectChat),
+        TextInputTarget::GlobalChatComposer => Some(ImageViewerTarget::GlobalChat),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyTextNoticeSlot {
+    Board,
+    Tickets,
+    Milestones,
+    Release,
+    GlobalChat,
+    ProjectChat,
+}
+
+fn copy_text_notice_slot(route: &NavRoute) -> Option<CopyTextNoticeSlot> {
+    match route {
+        NavRoute::Board { .. }
+        | NavRoute::Project {
+            tab: ProjectTab::Board,
+            ..
+        } => Some(CopyTextNoticeSlot::Board),
+        NavRoute::Tickets
+        | NavRoute::Project {
+            tab: ProjectTab::Tickets,
+            ..
+        } => Some(CopyTextNoticeSlot::Tickets),
+        NavRoute::Milestones { .. }
+        | NavRoute::Project {
+            tab: ProjectTab::Milestones,
+            ..
+        } => Some(CopyTextNoticeSlot::Milestones),
+        NavRoute::Release => Some(CopyTextNoticeSlot::Release),
+        NavRoute::GlobalChat { .. } => Some(CopyTextNoticeSlot::GlobalChat),
+        NavRoute::Project {
+            tab: ProjectTab::Chat,
+            ..
+        } => Some(CopyTextNoticeSlot::ProjectChat),
+        _ => None,
+    }
+}
+
 fn resolve_ticket_card_navigation(
     ticket: Option<&tp_core::Ticket>,
     ticket_gid: String,
@@ -15984,5 +16320,177 @@ mod tests {
             }
         );
         assert!(!clear_filter);
+    }
+
+    #[test]
+    fn global_chat_attachment_and_context_menu_routing_targets_global_state() {
+        let project_route = NavRoute::Project {
+            project_id: "p1".to_string(),
+            tab: ProjectTab::Chat,
+            conversation_id: None,
+        };
+        let global_route = NavRoute::GlobalChat {
+            conversation_id: Some("gc-1".to_string()),
+        };
+
+        assert_eq!(
+            resolve_chat_attachment_target(false, true, &project_route),
+            ImageViewerTarget::GlobalChat
+        );
+        assert_eq!(
+            resolve_chat_attachment_target(false, false, &global_route),
+            ImageViewerTarget::GlobalChat
+        );
+        assert_eq!(
+            resolve_chat_attachment_target(true, true, &global_route),
+            ImageViewerTarget::ProjectChat
+        );
+        assert_eq!(
+            resolve_chat_attachment_target(false, false, &project_route),
+            ImageViewerTarget::ProjectChat
+        );
+
+        let mut chat_state = ChatViewState::default();
+        let mut global_chat_state = GlobalChatViewState::default();
+
+        let proj_bytes = b"project-png".to_vec();
+        let proj_img = Arc::new(Image::from_bytes(ImageFormat::Png, proj_bytes.clone()));
+        chat_state.cached_images.insert(
+            "/shared.png".to_string(),
+            CachedAttachmentImage::Ready {
+                image: proj_img.clone(),
+                bytes: proj_bytes.clone(),
+            },
+        );
+
+        let global_bytes = b"global-png".to_vec();
+        let global_img = Arc::new(Image::from_bytes(ImageFormat::Png, global_bytes.clone()));
+        global_chat_state.cached_images.insert(
+            "/shared.png".to_string(),
+            CachedAttachmentImage::Ready {
+                image: global_img.clone(),
+                bytes: global_bytes.clone(),
+            },
+        );
+        let viewer_bytes = b"global-viewer-only".to_vec();
+        let viewer_img = Arc::new(Image::from_bytes(ImageFormat::Png, viewer_bytes.clone()));
+        global_chat_state.image_viewer = Some(ImageViewerModal::new(
+            vec![ImageViewerEntry::new(
+                "/viewer-only.png".to_string(),
+                "viewer-only.png".to_string(),
+                viewer_img.clone(),
+                viewer_bytes.clone(),
+            )],
+            0,
+        ));
+
+        assert_eq!(
+            cached_attachment_bytes_for_target(
+                ImageViewerTarget::GlobalChat,
+                "/shared.png",
+                &chat_state,
+                &global_chat_state,
+            ),
+            Some(global_bytes.as_slice())
+        );
+        assert_eq!(
+            cached_attachment_bytes_for_target(
+                ImageViewerTarget::ProjectChat,
+                "/shared.png",
+                &chat_state,
+                &global_chat_state,
+            ),
+            Some(proj_bytes.as_slice())
+        );
+        assert_eq!(
+            cached_attachment_bytes_for_target(
+                ImageViewerTarget::GlobalChat,
+                "/viewer-only.png",
+                &chat_state,
+                &global_chat_state,
+            ),
+            Some(viewer_bytes.as_slice())
+        );
+        assert_eq!(
+            cached_attachment_bytes_for_target(
+                ImageViewerTarget::ProjectChat,
+                "/viewer-only.png",
+                &chat_state,
+                &global_chat_state,
+            ),
+            None
+        );
+
+        let got_global_img = cached_attachment_image_for_target(
+            ImageViewerTarget::GlobalChat,
+            "/shared.png",
+            &chat_state,
+            &global_chat_state,
+        )
+        .expect("global image");
+        assert_eq!(got_global_img.bytes, global_bytes);
+
+        let got_viewer_img = cached_attachment_image_for_target(
+            ImageViewerTarget::GlobalChat,
+            "/viewer-only.png",
+            &chat_state,
+            &global_chat_state,
+        )
+        .expect("global viewer image");
+        assert_eq!(got_viewer_img.bytes, viewer_bytes);
+        assert!(
+            cached_attachment_image_for_target(
+                ImageViewerTarget::ProjectChat,
+                "/viewer-only.png",
+                &chat_state,
+                &global_chat_state,
+            )
+            .is_none()
+        );
+
+        set_attachment_notice_for_target(
+            ImageViewerTarget::GlobalChat,
+            "저장됨".to_string(),
+            &mut chat_state,
+            &mut global_chat_state,
+        );
+        assert_eq!(
+            global_chat_state.attachment_notice.as_deref(),
+            Some("저장됨")
+        );
+        assert!(chat_state.attachment_notice.is_none());
+
+        set_attachment_error_for_target(
+            ImageViewerTarget::GlobalChat,
+            "열기 실패".to_string(),
+            &mut chat_state,
+            &mut global_chat_state,
+        );
+        assert_eq!(
+            global_chat_state.action_error.as_deref(),
+            Some("열기 실패")
+        );
+        assert!(chat_state.send_error.is_none());
+
+        assert_eq!(
+            copy_text_notice_slot(&global_route),
+            Some(CopyTextNoticeSlot::GlobalChat)
+        );
+        assert_eq!(
+            copy_text_notice_slot(&project_route),
+            Some(CopyTextNoticeSlot::ProjectChat)
+        );
+        assert_eq!(
+            composer_image_paste_target(&TextInputTarget::GlobalChatComposer),
+            Some(ImageViewerTarget::GlobalChat)
+        );
+        assert_eq!(
+            composer_image_paste_target(&TextInputTarget::ChatComposer),
+            Some(ImageViewerTarget::ProjectChat)
+        );
+        assert_eq!(
+            composer_image_paste_target(&TextInputTarget::GlobalChatRename),
+            None
+        );
     }
 }
