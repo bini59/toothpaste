@@ -124,7 +124,7 @@ jobs:
           TP_RELEASE_VERSION: ${{ steps.version.outputs.tag }}
         run: npm ci --no-audit --no-fund && npm run build
       - name: upload web/dist artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: web-dist
           path: web/dist
@@ -198,7 +198,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/digests"
           printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digests/$ARCH"
       - name: upload image digest
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: digests-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/${{ matrix.arch }}
@@ -288,7 +288,7 @@ jobs:
             --expected-version "$VERSION" \
             --expected-arch arm64
       - name: upload macOS desktop DMG and tarball artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: desktop-macos-arm64-dmg
           path: |
@@ -404,7 +404,7 @@ jobs:
             -ExpectedVersion "$env:VERSION" `
             -ExpectedSubsystem gui
       - name: upload Windows desktop package artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: desktop-windows-x64-packages
           path: |

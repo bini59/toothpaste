@@ -55,7 +55,7 @@ jobs:
           for r in reports:
               print(f"| `{r['target']}` | {r['total_run']}/{r['total_discovered']} | {r['killed']} | {r['survived']} | {r['timeout']} | {r['score_pct']:.1f}% | {r['duration_s']:.1f}s |")
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && hashFiles('mutation-report.json') != ''
         with:
           name: mutation-report
