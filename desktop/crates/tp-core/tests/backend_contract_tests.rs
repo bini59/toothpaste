@@ -380,6 +380,21 @@ async fn tp_client_matches_real_python_http_handlers() {
     assert!(created_gc.ok);
     assert_eq!(created_gc.id, created_gc.chat.id);
     assert_eq!(created_gc.chat.title, "Contract Global Chat");
+    assert!(created_gc.chat.is_main);
+
+    let main_gc = client
+        .fetch_global_chat_main()
+        .await
+        .expect("fetch_global_chat_main");
+    assert_eq!(main_gc.chat.id, created_gc.id);
+    assert!(main_gc.chat.is_main);
+
+    let reset_gc = client
+        .reset_global_chat(&created_gc.id, Some("새 주제 계약 테스트"))
+        .await
+        .expect("reset_global_chat");
+    assert!(reset_gc.ok);
+    assert_eq!(reset_gc.id, created_gc.id);
 
     let list_gc = client
         .fetch_global_chat_conversations()
@@ -387,13 +402,23 @@ async fn tp_client_matches_real_python_http_handlers() {
         .expect("fetch_global_chat_conversations after create");
     assert_eq!(list_gc.conversations.len(), 1);
     assert_eq!(list_gc.conversations[0].id, created_gc.id);
+    assert!(list_gc.conversations[0].is_main);
 
     let thread_gc = client
         .fetch_global_chat_messages(&created_gc.id)
         .await
         .expect("fetch_global_chat_messages");
     assert_eq!(thread_gc.chat.id, created_gc.id);
-    assert!(thread_gc.messages.is_empty());
+    assert_eq!(thread_gc.messages.len(), 1);
+    assert_eq!(thread_gc.messages[0].role, "reset");
+
+    let missing_ft = client
+        .issue_global_chat_file_token(&created_gc.id, "missing.png")
+        .await;
+    assert!(
+        matches!(missing_ft, Err(tp_core::CoreError::Api { status: 404, .. })),
+        "expected 404 for missing global chat file token, got: {missing_ft:?}"
+    );
 
     let renamed_gc = client
         .rename_global_chat(&created_gc.id, "Renamed Contract Chat")

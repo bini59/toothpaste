@@ -11,9 +11,9 @@ use crate::board_view::{
 use crate::chat_view::{
     ArtifactPreviewLoadingTarget, CachedArtifactSource, CachedAttachmentImage, CachedSvgPreview,
     ChatViewState, ConversationsLoadedAction, ImageViewerEntry, ImageViewerModal,
-    MainComposerBtwAction, ProjectsLoadedAction, image_format_from_mime_or_name,
-    render_chat_archive_modal, render_chat_memory_modal, render_chat_search_modal,
-    render_chat_view, render_image_viewer_modal,
+    ImageViewerTarget, MainComposerBtwAction, ProjectsLoadedAction,
+    image_format_from_mime_or_name, render_chat_archive_modal, render_chat_memory_modal,
+    render_chat_search_modal, render_chat_view, render_image_viewer_modal_for,
 };
 use crate::command_palette::{
     CommandPaletteState, current_palette_results, render_command_palette,
@@ -25,7 +25,9 @@ use crate::gardener_view::{
     FindingFilter, GardenerTab, GardenerViewState, RepoErrorState, create_gardener_dismiss_input,
     render_gardener_view,
 };
-use crate::global_chat_view::{GlobalChatViewState, render_global_chat_view};
+use crate::global_chat_view::{
+    GlobalChatViewState, render_global_chat_archive_modal, render_global_chat_view,
+};
 use crate::help_view::{HelpViewState, render_help_view};
 use crate::inbox_view::{InboxViewState, render_inbox_view};
 use crate::milestones_view::{
@@ -1085,6 +1087,7 @@ pub struct DesktopShell {
     pub(crate) chat_rename_input: Entity<InputState>,
     pub(crate) global_chat_composer_input: Entity<TextareaState>,
     pub(crate) global_chat_rename_input: Entity<InputState>,
+    pub(crate) global_chat_archive_search_input: Entity<InputState>,
     pub(crate) chat_search_input: Entity<InputState>,
     pub(crate) chat_memory_input: Entity<TextareaState>,
     pub(crate) chat_fts_search_input: Entity<InputState>,
@@ -1325,6 +1328,8 @@ impl DesktopShell {
         });
         let global_chat_rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("대화 제목"));
+        let global_chat_archive_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("아카이브 제목 · 내용 필터"));
         let chat_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("아카이브 제목 · 내용 필터"));
         let chat_memory_input = cx.new(|cx| {
@@ -1506,6 +1511,16 @@ impl DesktopShell {
             |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.commit_global_chat_rename(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &global_chat_archive_search_input,
+            |this, entity, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.global_chat_state.archive_search_query =
+                        entity.read(cx).value().to_string();
+                    cx.notify();
                 }
             },
         ));
@@ -1714,6 +1729,7 @@ impl DesktopShell {
             chat_rename_input,
             global_chat_composer_input,
             global_chat_rename_input,
+            global_chat_archive_search_input,
             chat_search_input,
             chat_memory_input,
             chat_fts_search_input,
@@ -4740,6 +4756,8 @@ impl DesktopShell {
         self.global_chat_composer_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.global_chat_rename_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.global_chat_archive_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.chat_fts_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -8751,13 +8769,17 @@ impl DesktopShell {
         .detach();
     }
 
+    pub(crate) fn has_blocking_shell_overlay(&self) -> bool {
+        self.palette_state.open
+            || self.switcher_open
+            || self.more_menu_open
+            || self.modal.is_some()
+            || self.compat_modal_open
+    }
+
     fn can_handle_chat_clipboard_paste(&self) -> bool {
         matches!(self.route, NavRoute::Project { tab: ProjectTab::Chat, .. })
-            && !self.palette_state.open
-            && !self.switcher_open
-            && !self.more_menu_open
-            && self.modal.is_none()
-            && !self.compat_modal_open
+            && !self.has_blocking_shell_overlay()
             && self.chat_state.can_accept_file_drop()
     }
 
@@ -8815,6 +8837,16 @@ impl DesktopShell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.can_handle_global_chat_clipboard_paste() {
+            let Some(item) = cx.read_from_clipboard() else {
+                cx.propagate();
+                return;
+            };
+            if !self.handle_global_chat_clipboard_image_paste(&item, cx) {
+                cx.propagate();
+            }
+            return;
+        }
         if !self.can_handle_chat_clipboard_paste() {
             cx.propagate();
             return;
@@ -11336,7 +11368,19 @@ impl Render for DesktopShell {
             .chat_state
             .image_viewer
             .as_ref()
-            .map(|modal| render_image_viewer_modal(modal, &palette, cx));
+            .map(|modal| {
+                render_image_viewer_modal_for(modal, ImageViewerTarget::ProjectChat, &palette, cx)
+            })
+            .or_else(|| {
+                self.global_chat_state.image_viewer.as_ref().map(|modal| {
+                    render_image_viewer_modal_for(
+                        modal,
+                        ImageViewerTarget::GlobalChat,
+                        &palette,
+                        cx,
+                    )
+                })
+            });
 
         let chat_memory_overlay = self.chat_state.memory_modal.open.then(|| {
             render_chat_memory_modal(&self.chat_state, &self.chat_memory_input, &palette, cx)
@@ -11348,6 +11392,15 @@ impl Render for DesktopShell {
 
         let chat_archive_overlay = self.chat_state.archive_modal_open.then(|| {
             render_chat_archive_modal(&self.chat_state, &self.chat_search_input, &palette, cx)
+        });
+
+        let global_chat_archive_overlay = self.global_chat_state.archive_modal_open.then(|| {
+            render_global_chat_archive_modal(
+                &self.global_chat_state,
+                &self.global_chat_archive_search_input,
+                &palette,
+                cx,
+            )
         });
 
         let palette_overlay = self
@@ -11407,6 +11460,10 @@ impl Render for DesktopShell {
                         this.chat_state.image_viewer = None;
                         cx.notify();
                         cx.stop_propagation();
+                    } else if this.global_chat_state.image_viewer.is_some() {
+                        this.global_chat_state.image_viewer = None;
+                        cx.notify();
+                        cx.stop_propagation();
                     } else if this.chat_state.memory_modal.open {
                         this.close_chat_memory_modal(cx);
                         cx.stop_propagation();
@@ -11415,6 +11472,10 @@ impl Render for DesktopShell {
                         cx.stop_propagation();
                     } else if this.chat_state.archive_modal_open {
                         this.chat_state.archive_modal_open = false;
+                        cx.notify();
+                        cx.stop_propagation();
+                    } else if this.global_chat_state.archive_modal_open {
+                        this.global_chat_state.archive_modal_open = false;
                         cx.notify();
                         cx.stop_propagation();
                     } else if this.chat_state.btw.open {
@@ -11483,6 +11544,7 @@ impl Render for DesktopShell {
                             .when_some(chat_memory_overlay, |body, ov| body.child(ov))
                             .when_some(chat_search_overlay, |body, ov| body.child(ov))
                             .when_some(chat_archive_overlay, |body, ov| body.child(ov))
+                            .when_some(global_chat_archive_overlay, |body, ov| body.child(ov))
                             .when_some(modal_overlay, |body, ov| body.child(ov))
                             .when_some(palette_overlay, |body, ov| body.child(ov)),
                     ),

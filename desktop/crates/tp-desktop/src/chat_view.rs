@@ -119,6 +119,12 @@ pub struct ImageViewerEntry {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageViewerTarget {
+    ProjectChat,
+    GlobalChat,
+}
+
 #[derive(Debug, Clone)]
 pub struct ImageViewerModal {
     pub items: Vec<ImageViewerEntry>,
@@ -4091,8 +4097,9 @@ fn render_html_artifact_card(
         .into_any_element()
 }
 
-pub fn render_image_viewer_modal(
+pub fn render_image_viewer_modal_for(
     modal: &ImageViewerModal,
+    target: ImageViewerTarget,
     palette: &TpPalette,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
@@ -4157,8 +4164,16 @@ pub fn render_image_viewer_modal(
                                 Button::new("img-viewer-prev")
                                     .secondary()
                                     .label("이전")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(v) = this.chat_state.image_viewer.as_mut()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let slot = match target {
+                                            ImageViewerTarget::ProjectChat => {
+                                                &mut this.chat_state.image_viewer
+                                            }
+                                            ImageViewerTarget::GlobalChat => {
+                                                &mut this.global_chat_state.image_viewer
+                                            }
+                                        };
+                                        if let Some(v) = slot.as_mut()
                                             && !v.items.is_empty()
                                         {
                                             v.index = (v.index + v.items.len() - 1) % v.items.len();
@@ -4170,8 +4185,16 @@ pub fn render_image_viewer_modal(
                                 Button::new("img-viewer-next")
                                     .secondary()
                                     .label("다음")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(v) = this.chat_state.image_viewer.as_mut()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let slot = match target {
+                                            ImageViewerTarget::ProjectChat => {
+                                                &mut this.chat_state.image_viewer
+                                            }
+                                            ImageViewerTarget::GlobalChat => {
+                                                &mut this.global_chat_state.image_viewer
+                                            }
+                                        };
+                                        if let Some(v) = slot.as_mut()
                                             && !v.items.is_empty()
                                         {
                                             v.index = (v.index + 1) % v.items.len();
@@ -4197,8 +4220,15 @@ pub fn render_image_viewer_modal(
                                 .ghost()
                                 .small()
                                 .icon(IconName::Close)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.chat_state.image_viewer = None;
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    match target {
+                                        ImageViewerTarget::ProjectChat => {
+                                            this.chat_state.image_viewer = None;
+                                        }
+                                        ImageViewerTarget::GlobalChat => {
+                                            this.global_chat_state.image_viewer = None;
+                                        }
+                                    }
                                     cx.notify();
                                 })),
                         ),
@@ -4230,8 +4260,15 @@ pub fn render_image_viewer_modal(
         .bg(hsla(0.0, 0.0, 0.0, 0.65))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.chat_state.image_viewer = None;
+            cx.listener(move |this, _, _, cx| {
+                match target {
+                    ImageViewerTarget::ProjectChat => {
+                        this.chat_state.image_viewer = None;
+                    }
+                    ImageViewerTarget::GlobalChat => {
+                        this.global_chat_state.image_viewer = None;
+                    }
+                }
                 cx.notify();
             }),
         )

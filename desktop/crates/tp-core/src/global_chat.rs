@@ -3,7 +3,7 @@ use crate::onboard::{
     OnboardCreateRepoSpec, is_valid_project_id, is_valid_repo_name, normalize_draft_role,
     slugify_project_id,
 };
-use crate::types::{ChatBusyProgress, ChatMessage, ChatStreamStatus};
+use crate::types::{ChatAttachment, ChatBusyProgress, ChatMessage, ChatStreamStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -75,6 +75,7 @@ pub struct GlobalChatConversation {
     pub tool: Option<String>,
     pub draft: Option<ProjectDraft>,
     pub running: bool,
+    pub is_main: bool,
     pub created_at: String,
     pub updated_at: String,
     pub preview: Option<String>,
@@ -91,6 +92,7 @@ pub struct GlobalChatMessage {
     pub agent: Option<String>,
     pub failed: bool,
     pub finished_at: Option<String>,
+    pub attachments: Vec<ChatAttachment>,
 }
 
 impl GlobalChatMessage {
@@ -103,9 +105,25 @@ impl GlobalChatMessage {
             agent: self.agent.clone(),
             failed: self.failed,
             finished_at: self.finished_at.clone(),
-            attachments: Vec::new(),
+            attachments: self.attachments.clone(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GlobalChatMainResponse {
+    pub chat: GlobalChatConversation,
+    pub draft: Option<ProjectDraft>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GlobalChatResetResponse {
+    pub ok: bool,
+    pub id: String,
+    pub message_id: Option<i64>,
+    pub chat: GlobalChatConversation,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -290,6 +308,60 @@ pub fn apply_done_to_global_thread(
     true
 }
 
+pub fn main_global_conversation(
+    conversations: &[GlobalChatConversation],
+) -> Option<&GlobalChatConversation> {
+    conversations.iter().find(|c| c.is_main)
+}
+
+pub fn archived_global_conversations(
+    conversations: &[GlobalChatConversation],
+) -> Vec<&GlobalChatConversation> {
+    conversations.iter().filter(|c| !c.is_main).collect()
+}
+
+pub fn filter_archived_global_conversations<'a>(
+    conversations: &'a [GlobalChatConversation],
+    query: &str,
+) -> Vec<&'a GlobalChatConversation> {
+    let q = query.trim().to_ascii_lowercase();
+    conversations
+        .iter()
+        .filter(|c| !c.is_main)
+        .filter(|c| {
+            if q.is_empty() {
+                return true;
+            }
+            c.title.to_ascii_lowercase().contains(&q)
+                || c.preview
+                    .as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains(&q))
+        })
+        .collect()
+}
+
+/// Extract `(conversation_id, stored_name)` from a `/api/global-chat/file?id=...&name=...` URL or path.
+pub fn parse_global_chat_file_params(url_or_path: &str) -> Option<(String, String)> {
+    let parsed = if url_or_path.starts_with("http://") || url_or_path.starts_with("https://") {
+        url::Url::parse(url_or_path).ok()?
+    } else {
+        url::Url::parse(&format!("http://localhost{url_or_path}")).ok()?
+    };
+    if parsed.path() != "/api/global-chat/file" {
+        return None;
+    }
+    let mut id: Option<String> = None;
+    let mut name: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "id" if !v.trim().is_empty() => id = Some(v.into_owned()),
+            "name" if !v.trim().is_empty() => name = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    Some((id?, name?))
+}
+
 pub fn upsert_global_conversation(
     conversations: &[GlobalChatConversation],
     entry: GlobalChatConversation,
@@ -358,6 +430,9 @@ pub fn resolve_global_draft(
         return Some(d.clone());
     }
     for msg in messages.iter().rev() {
+        if msg.role == "reset" {
+            break;
+        }
         if msg.role != "assistant" || msg.failed {
             continue;
         }
@@ -1039,5 +1114,98 @@ mod tests {
         }))
         .unwrap();
         assert!(!without_draft.has_draft);
+    }
+
+    #[test]
+    fn global_chat_conversation_is_main_and_message_attachments() {
+        let conv: GlobalChatConversation = serde_json::from_value(json!({
+            "id": "gc-main",
+            "title": "메인 대화",
+            "is_main": true,
+            "running": false
+        }))
+        .expect("conv");
+        assert!(conv.is_main);
+
+        let arch: GlobalChatConversation = serde_json::from_value(json!({
+            "id": "gc-old",
+            "title": "옛날 대화"
+        }))
+        .expect("arch");
+        assert!(!arch.is_main);
+
+        let all = vec![conv.clone(), arch.clone()];
+        assert_eq!(main_global_conversation(&all).map(|c| c.id.as_str()), Some("gc-main"));
+        let archived = archived_global_conversations(&all);
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].id, "gc-old");
+        assert_eq!(filter_archived_global_conversations(&all, "옛날").len(), 1);
+        assert_eq!(filter_archived_global_conversations(&all, "없음").len(), 0);
+
+        let msg: GlobalChatMessage = serde_json::from_value(json!({
+            "id": 7,
+            "conversation_id": "gc-main",
+            "role": "user",
+            "text": "",
+            "ts": "2026-12-23T00:00:00Z",
+            "attachments": [{
+                "name": "shot.png",
+                "size": 123,
+                "type": "image/png",
+                "image": true,
+                "url": "/api/global-chat/file?id=gc-main&name=abc-shot.png"
+            }]
+        }))
+        .expect("msg");
+        assert_eq!(msg.attachments.len(), 1);
+        let chat_msg = msg.to_chat_message();
+        assert_eq!(chat_msg.attachments, msg.attachments);
+        assert_eq!(
+            parse_global_chat_file_params(&msg.attachments[0].url),
+            Some(("gc-main".to_string(), "abc-shot.png".to_string()))
+        );
+        assert_eq!(
+            parse_global_chat_file_params(
+                "https://tp.example.com/api/global-chat/file?id=gc_1&name=a%20b.txt"
+            ),
+            Some(("gc_1".to_string(), "a b.txt".to_string()))
+        );
+        assert_eq!(
+            parse_global_chat_file_params("/api/chat/file?id=c1&name=a.png"),
+            None
+        );
+
+        let before_reset = vec![
+            GlobalChatMessage {
+                id: 1,
+                conversation_id: "gc-main".to_string(),
+                role: "assistant".to_string(),
+                text: Some("```project-draft\n{\"name\":\"Old App\",\"source\":\"none\"}\n```".to_string()),
+                ..GlobalChatMessage::default()
+            },
+            GlobalChatMessage {
+                id: 2,
+                conversation_id: "gc-main".to_string(),
+                role: "reset".to_string(),
+                text: Some("새 세션".to_string()),
+                ..GlobalChatMessage::default()
+            },
+        ];
+        assert!(resolve_global_draft(None, &before_reset).is_none());
+        let after_reset = vec![
+            before_reset[0].clone(),
+            before_reset[1].clone(),
+            GlobalChatMessage {
+                id: 3,
+                conversation_id: "gc-main".to_string(),
+                role: "assistant".to_string(),
+                text: Some("```project-draft\n{\"name\":\"New App\",\"source\":\"none\"}\n```".to_string()),
+                ..GlobalChatMessage::default()
+            },
+        ];
+        assert_eq!(
+            resolve_global_draft(None, &after_reset).and_then(|d| d.name),
+            Some("New App".to_string())
+        );
     }
 }
