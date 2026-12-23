@@ -138,15 +138,43 @@ def cors_origins() -> frozenset[str]:
     return frozenset(out)
 
 
-def cors_allowed_origin(origin: str | None) -> str | None:
-    """Return normalized origin if allowed by CORS (local http://127.0.0.1:* / http://localhost:* or configured)."""
+def host_is_local(host: str | None) -> bool:
+    """True when an HTTP Host header names a loopback host (127.0.0.1, localhost, [::1])."""
+    if not isinstance(host, str):
+        return False
+    raw = host.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return False
+    try:
+        p = urlsplit(f"http://{raw}")
+        _ = p.port  # raises on a bad port
+    except ValueError:
+        return False
+    if p.path or p.query or p.fragment or "@" in p.netloc or p.netloc.endswith(":"):
+        return False
+    return p.hostname in ("127.0.0.1", "localhost", "::1")
+
+
+def cors_allowed_origin(origin: str | None, *, allow_loopback: bool = True) -> str | None:
+    """Return normalized origin if allowed by CORS (optionally local http://127.0.0.1:* / http://localhost:* or configured)."""
     norm = normalize_origin(origin)
     if not norm:
         return None
-    p = urlsplit(norm)
-    if p.scheme == "http" and p.hostname in ("127.0.0.1", "localhost"):
-        return norm
+    if allow_loopback:
+        p = urlsplit(norm)
+        if p.scheme == "http" and p.hostname in ("127.0.0.1", "localhost"):
+            return norm
     return norm if norm in cors_origins() else None
+
+
+def local_origin_allowed(origin: str | None, host: str | None) -> str | None:
+    """For local unauthenticated mode: allow only same-origin (http://<Host>) or explicitly configured CORS origins."""
+    norm = normalize_origin(origin)
+    if not norm:
+        return None
+    if host and host_is_local(host) and norm == normalize_origin(f"http://{host.strip()}"):
+        return norm
+    return cors_allowed_origin(norm, allow_loopback=False)
 
 
 def has_bearer_header(header: str | None) -> bool:

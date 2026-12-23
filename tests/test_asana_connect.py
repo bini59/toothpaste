@@ -77,6 +77,8 @@ class AsanaConnectTest(unittest.TestCase):
         # http.client, not urllib: the tests mock urllib.request.urlopen for the Asana side
         c = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
         self.addCleanup(c.close)
+        if origin == "same":
+            origin = f"http://127.0.0.1:{self.srv.server_port}"
         c.request(method, path, json.dumps(body) if body is not None else None,
                   {"Content-Type": "application/json", **({"Origin": origin} if origin else {})})
         r = c.getresponse()
@@ -114,7 +116,7 @@ class AsanaConnectTest(unittest.TestCase):
     def test_routes(self):
         with mock.patch.object(connections.urllib.request, "urlopen", return_value=_resp(ME)):
             self.assertEqual(json.loads(self._call("GET", "/api/asana/status")[1]), {"connected": False})
-            code, out = self._call("POST", "/api/asana/token", {"token": PAT}, origin="http://127.0.0.1:3032")
+            code, out = self._call("POST", "/api/asana/token", {"token": PAT}, origin="same")
             self.assertEqual((code, json.loads(out)["name"]), (200, "Alex"))
             self.assertNotIn(PAT, out)
             code, out = self._call("GET", "/api/asana/status")
@@ -154,7 +156,7 @@ class AsanaConnectTest(unittest.TestCase):
     def test_pick_from_dashboard_applies_on_next_read(self):
         self.assertEqual(self._ws(), "")
         code, _ = self._call("POST", "/api/config", {"scope": "global", "value": {"asana_workspace_gid": "88"}},
-                             origin="http://127.0.0.1:3032")
+                             origin="same")
         self.assertEqual(code, 200)  # no longer read-only on the dashboard
         self.assertEqual(self._ws(), "88")  # settings() right away, no restart
         self.assertEqual(asana.asana_workspace(), "88")
@@ -164,7 +166,7 @@ class AsanaConnectTest(unittest.TestCase):
         with mock.patch.object(connections.urllib.request, "urlopen", return_value=_resp(ME)):
             S.asana_save(PAT)
         code, _ = self._call("POST", "/api/config", {"scope": "global", "value": {"owner_name": "Alex"}},
-                             origin="http://127.0.0.1:3032")
+                             origin="same")
         self.assertEqual(code, 200)
         self.assertEqual(self._ws(), "77")
 
