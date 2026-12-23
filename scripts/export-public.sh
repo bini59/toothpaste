@@ -5,6 +5,12 @@
 set -eu
 dst=${1:?usage: scripts/export-public.sh <empty folder>}
 src=$(cd "$(dirname "$0")/.." && pwd)
+if [ -n "${OSS_CHECK_EXTRA_PATTERN_FILE:-}" ]; then
+  case "$OSS_CHECK_EXTRA_PATTERN_FILE" in
+    /*) ;;
+    *) export OSS_CHECK_EXTRA_PATTERN_FILE="$(pwd)/$OSS_CHECK_EXTRA_PATTERN_FILE" ;;
+  esac
+fi
 mkdir -p "$dst"
 [ -z "$(ls -A "$dst")" ] || { echo "export-public: $dst is not empty" >&2; exit 2; }
 git -C "$src" archive --format=tar HEAD | tar -x -C "$dst"

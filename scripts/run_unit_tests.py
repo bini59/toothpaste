@@ -66,6 +66,8 @@ _STATIC_FILE_TESTS: dict[str, tuple[str, ...]] = {
     "prompts/routine_run.md": ("test_routine_builder.py", "test_routines.py"),
     ".github/workflows/test.yml": ("test_verify_release.py",),
     ".github/workflows/release.yml": ("test_verify_release.py",),
+    "scripts/oss-check.sh": ("test_oss_check.py",),
+    "scripts/export-public.sh": ("test_oss_check.py",),
     "tests/golden/compute_stage.json": ("test_property_golden_stage.py",),
     "tests/golden/milestone_stage.json": ("test_property_golden_stage.py",),
     "tests/golden/config_validation.json": ("test_property_golden_config_schedule.py",),

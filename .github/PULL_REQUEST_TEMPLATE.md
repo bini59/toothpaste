@@ -8,7 +8,7 @@
 
 ## Checklist
 
-- [ ] `scripts/oss-check.sh` passes (no secrets, personal traces, or hardcoded home paths)
+- [ ] `scripts/oss-check.sh` passes (no hardcoded home paths, token-shaped strings, or PEM private keys)
 - [ ] `scripts/preflight.sh` passes for changed areas
 - [ ] Python unit/invariant tests pass (`python3 scripts/run_unit_tests.py` or `--changed`) *(if applicable)*
 - [ ] Web checks & build pass (`cd web && npm run check` / `npm run build`) *(if applicable)*

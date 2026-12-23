@@ -159,7 +159,7 @@ bin/tp migrate --to ~/tp-work --apply  # execute when nothing is running
 - **Branch protection for `main`**: Require pull requests and the `deployment-tests-passed` status check, enable **Require branches to be up to date before merging** and **Do not allow bypassing the above settings**, leave the bypass list empty, and allow merge commits. After releasing, open a `main -> staging` PR and select **Create a merge commit** (even when fast-forwardable) so the exact `main` SHA becomes an ancestor of `staging`.
 - Add a `minor` or `major` PR label before merging to bump beyond patch; `release.yml` tags `main`, publishes the GitHub Release + `web-dist.tar.gz`, and pushes the GHCR Docker image.
 - **Host updates**: `bin/tp update` (or `--to <tag|sha>`, `--build`) fast-forwards `main`, swaps `web/dist` atomically from `web-dist.tar.gz` (or rebuilds when `--build` is passed), and restarts services. `tp tick` checks tags every `update.check_min` minutes (default `360`; manual trigger via `POST /api/update/check`), and `update.auto` auto-applies releases when the checkout is clean on `main`.
-- **OSS export check**: `scripts/export-public.sh <empty-dir>` exports `HEAD` via `git archive` (honoring `.gitattributes`) and runs `scripts/oss-check.sh` to guard against personal names, hardcoded home paths, or token-shaped strings.
+- **OSS export check**: `scripts/export-public.sh <empty-dir>` exports `HEAD` via `git archive` (honoring `.gitattributes`) and runs `scripts/oss-check.sh` to guard against hardcoded home paths, token-shaped strings, PEM private keys, and optional custom patterns (`OSS_CHECK_EXTRA_PATTERN_FILE`).
 
 ---
 

@@ -27,7 +27,7 @@ RULES = {"30_Api": {"train": True, "modes": ["staging"], "staging": {"branch": "
          # Shop: staging-mode repo without a feature base (staging -> main -> production via the 배포 page)
          "14_Shop": {"modes": ["staging", "direct", "promote", "all"], "staging": {"branch": "staging"}, "via": "main",
                      "prod": {"branch": "production"}},
-         "32_Ticket_pilot": {"modes": ["staging"], "staging": {"branch": "main"}, "prod": {"branch": "main"}}}
+         "ticket-pilot": {"modes": ["staging"], "staging": {"branch": "main"}, "prod": {"branch": "main"}}}
 API = "30_Api"
 MS = "ms:P1:30_Api"
 
@@ -38,7 +38,7 @@ class MilestoneTest(unittest.TestCase):
         self.con.row_factory = sqlite3.Row
         self.con.executescript(schema.SCHEMA)
         storage_db._migrate(self.con)
-        self.con.execute("INSERT INTO repos(name, github) VALUES (?, 'o/api'), ('32_Ticket_pilot', 'o/tp')", (API,))
+        self.con.execute("INSERT INTO repos(name, github) VALUES (?, 'o/api'), ('ticket-pilot', 'o/tp')", (API,))
         config_io.write_config(self.con, {"settings": {"deploy": {"repos": RULES}}, "project_map": {}})
         self.p = mock.patch.object(config_runtime, "_config_con", lambda: self.con)
         self.p.start()
@@ -158,8 +158,8 @@ class MilestoneTest(unittest.TestCase):
         self.assertEqual(len({P.slug(key) for key in keys}), len(keys))
 
     def test_no_milestone_without_feature_base(self):
-        self.ticket("A", repo="32_Ticket_pilot")
-        self.assertIsNone(M.base_for(self.row("A"), "32_Ticket_pilot"))
+        self.ticket("A", repo="ticket-pilot")
+        self.assertIsNone(M.base_for(self.row("A"), "ticket-pilot"))
 
     def test_staging_mode_repo_takes_milestones(self):
         self.ticket("A", repo="14_Shop")
@@ -257,10 +257,10 @@ class MilestoneTest(unittest.TestCase):
         self.assertEqual(self.stage("B"), "deploying")
 
     def test_subtask_merged_stage_when_milestone_pr_targets_main_directly(self):
-        self.ticket("A", repo="32_Ticket_pilot")
-        self.pr("A", "MERGED", "milestone/P1", repo="32_Ticket_pilot", merged_at="2026-10-30T01")
-        self.ticket("ms:P1:32_Ticket_pilot", in_ms=0, repo="32_Ticket_pilot")
-        self.pr("ms:P1:32_Ticket_pilot", "MERGED", "main", repo="32_Ticket_pilot", merged_at="2026-10-30T02")
+        self.ticket("A", repo="ticket-pilot")
+        self.pr("A", "MERGED", "milestone/P1", repo="ticket-pilot", merged_at="2026-10-30T01")
+        self.ticket("ms:P1:ticket-pilot", in_ms=0, repo="ticket-pilot")
+        self.pr("ms:P1:ticket-pilot", "MERGED", "main", repo="ticket-pilot", merged_at="2026-10-30T02")
         self.assertEqual(self.stage("A"), "merged")
 
     def test_github_subtask_follows_milestone_pr_after_relation_cleared(self):
