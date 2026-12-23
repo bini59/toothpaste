@@ -1,3 +1,4 @@
+use crate::context_menu::{TextInputTarget, with_text_input_context_menu};
 use crate::shell::DesktopShell;
 use crate::theme::TpTheme;
 use crate::ui::{PillTone, pill_badge, text_badge_size, text_secondary_size};
@@ -230,7 +231,9 @@ impl DesktopShell {
             } else {
                 let initial_val = existing_text;
                 let input = cx.new(|cx| {
-                    let mut st = InputState::new(window, cx).placeholder("직접 답변을 입력하세요…");
+                    let mut st = InputState::new(window, cx)
+                        .placeholder("직접 답변을 입력하세요…")
+                        .context_menu(false);
                     if !initial_val.is_empty() {
                         st.set_value(initial_val.clone(), window, cx);
                     }
@@ -648,7 +651,15 @@ pub fn render_clarify_card(
                             .w_full()
                             .min_w_0()
                             .pl_6()
-                            .child(Input::new(input_entity)),
+                            .child(with_text_input_context_menu(
+                                TextInputTarget::ClarifyCustom {
+                                    target,
+                                    card_key: card_key.to_string(),
+                                    q_idx,
+                                },
+                                Input::new(input_entity),
+                                cx,
+                            )),
                     )
                     .when(q.multi && custom_empty, |box_el| {
                         box_el.child(

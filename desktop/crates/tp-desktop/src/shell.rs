@@ -1,3 +1,4 @@
+use crate::app_menu::{AppMenuState, install_app_menus};
 use crate::automations_view::{
     AutomationsSubView, AutomationsViewState, ROUTINE_RUNS_PAGE_LIMIT, RoutineBuilderMode,
     RoutineBuilderPaneMode, RoutineInputs, render_automations_view,
@@ -20,6 +21,11 @@ use crate::command_palette::{
 };
 use crate::compat_banner::{
     render_app_update_banner, render_compatibility_banner, render_compatibility_modal,
+};
+use crate::context_menu::{
+    ContextMenuAction, ContextMenuItem, ContextMenuState, ReleaseDeployMenuAction,
+    TextInputContextMenuCapabilities, TextInputTarget, build_sidebar_project_menu_items,
+    build_text_input_menu_items, render_context_menu_overlay,
 };
 use crate::gardener_view::{
     FindingFilter, GardenerTab, GardenerViewState, RepoErrorState, create_gardener_dismiss_input,
@@ -44,7 +50,7 @@ use crate::office_view::{OfficeViewState, render_office_view};
 use crate::onboard_modal::{OnboardModalState, render_onboard_modal};
 use crate::profile_modal::{DeviceFlowState, ProbeState, ProfileModalState, render_profile_modal};
 use crate::project_settings_view::{ProjectSettingsState, render_project_settings_view};
-use crate::release_view::{ReleaseViewState, render_release_view};
+use crate::release_view::{ReleaseConfirmAction, ReleaseViewState, render_release_view};
 use crate::settings_view::{
     AppUpdatePhase, AppUpdateState, GlobalSettingsSection, GlobalSettingsState,
     render_settings_view,
@@ -57,7 +63,9 @@ use crate::switcher::{
 };
 use crate::theme::{ThemePreference, TpTheme, apply_tp_theme, profile_color_tokens};
 use crate::tickets_view::{TicketsViewState, render_tickets_view};
-use crate::tray::{TrayAction, TrayController};
+use crate::tray::{
+    TrayAction, TrayController, TrayRouteTarget, build_tray_menu_model, effective_tray_visible,
+};
 use crate::ui::{PillTone, pill_badge, server_color_badge, text_secondary_size};
 use crate::usage_card::{UsageCardState, render_usage_card_section};
 use crate::webview_preview::{
@@ -65,18 +73,21 @@ use crate::webview_preview::{
     is_webview_runtime_available,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{
+    Copy as InputCopy, Cut as InputCut, InputEvent, InputState, Paste as InputPaste,
+    SelectAll as InputSelectAll, TextareaState,
+};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths,
-    FocusHandle, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, NavigationDirection, ParentElement as _, PathPromptOptions, Pixels, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification, Window, div,
-    prelude::FluentBuilder as _, px, rems,
+    AnyElement, App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity,
+    ExternalPaths, FocusHandle, Focusable as _, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, NavigationDirection, ParentElement as _,
+    PathPromptOptions, Pixels, Point, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, SystemNotification, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -790,6 +801,10 @@ pub(crate) enum ShellAsyncEvent {
         profile_id: String,
         error: String,
     },
+    ChatAttachmentExternalOpenReady {
+        profile_id: String,
+        result: Result<PathBuf, String>,
+    },
     RoutinesLoaded {
         profile_id: String,
         result: Result<RoutinesResponse, String>,
@@ -1063,8 +1078,11 @@ pub struct DesktopShell {
     pub(crate) theme_preference: ThemePreference,
     pub(crate) ui_scale_percent: u16,
     pub(crate) minimize_to_tray: bool,
+    pub(crate) always_show_tray_icon: bool,
     pub(crate) native_notifications_enabled: bool,
+    window_hidden_to_tray: bool,
     allow_close_quit: bool,
+    last_menu_state: Option<AppMenuState>,
     notification_tracker: NativeNotificationTracker,
     tray_controller: TrayController,
     webview_preview: WebViewPreviewController,
@@ -1073,6 +1091,7 @@ pub struct DesktopShell {
     sidebar_collapsed: bool,
     pub(crate) switcher_open: bool,
     pub(crate) more_menu_open: bool,
+    pub(crate) context_menu: ContextMenuState,
     compat_modal_open: bool,
     dismissed_compat_keys: HashSet<String>,
     pub(crate) update_state: AppUpdateState,
@@ -1139,6 +1158,7 @@ impl DesktopShell {
             Arc::new(ProfileStore::open_native().unwrap_or_else(|_| ProfileStore::in_memory()));
         let ui_scale_percent = store.ui_scale_percent();
         let minimize_to_tray = store.minimize_to_tray();
+        let always_show_tray_icon = store.always_show_tray_icon();
         let native_notifications_enabled = store.native_notifications_enabled();
         apply_tp_theme(ThemePreference::System, ui_scale_percent, Some(window), cx);
         let focus_handle = cx.focus_handle();
@@ -1259,56 +1279,57 @@ impl DesktopShell {
         {
             let entity = cx.entity().downgrade();
             window.on_window_should_close(cx, move |window, cx| {
-                let keep_in_tray = entity
-                    .read_with(cx, |shell, _| {
-                        !shell.allow_close_quit
-                            && shell.minimize_to_tray
-                            && TrayController::is_supported()
-                    })
-                    .unwrap_or(false);
-                if keep_in_tray {
-                    #[cfg(target_os = "macos")]
-                    {
-                        let _ = window;
-                        cx.hide();
-                    }
-                    #[cfg(target_os = "windows")]
-                    window.minimize_window();
-                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                    let _ = (window, cx);
-                    false
-                } else {
-                    cx.quit();
-                    true
-                }
+                entity
+                    .update(cx, |shell, cx| shell.close_or_hide_main_window(window, cx))
+                    .unwrap_or_else(|_| apply_window_close_policy(true, false, window, cx))
             });
         }
 
         let mut notification_tracker = NativeNotificationTracker::new();
         let _ = notification_tracker.ingest_snapshot(&initial_snapshot, false);
-        let mut tray_controller = TrayController::new(minimize_to_tray, event_tx.clone());
-        tray_controller.update_badge(&summarize_tray_badge(&initial_snapshot));
+        let initial_tray_visible =
+            effective_tray_visible(always_show_tray_icon, minimize_to_tray, false);
+        let initial_badge = summarize_tray_badge(&initial_snapshot);
+        let mut tray_controller = TrayController::new(initial_tray_visible, event_tx.clone());
+        tray_controller.update_badge(&initial_badge);
+        let initial_profiles = store.profiles();
+        let initial_menu = build_tray_menu_model(
+            None,
+            &initial_badge,
+            &[],
+            &[],
+            &initial_profiles,
+            active_profile_id.as_deref(),
+        );
+        tray_controller.update_menu(&initial_menu);
 
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://tp.example.com 또는 http://127.0.0.1:43032")
+                .context_menu(false)
         });
-        let name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("예: 회사 서버 / 맥미니"));
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("예: 회사 서버 / 맥미니")
+                .context_menu(false)
+        });
         let board_reply_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("에이전트에게 답장을 입력하세요… (Enter 전송)")
                 .submit_on_enter(true)
+                .context_menu(false)
         });
         let blocked_reply_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("에이전트에게 답장…")
                 .submit_on_enter(false)
+                .context_menu(false)
         });
         let board_override_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("예외 승인 / 검사 무시 사유를 입력하세요…")
                 .submit_on_enter(false)
+                .context_menu(false)
         });
         let chat_composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1317,9 +1338,13 @@ impl DesktopShell {
                     crate::ui::send_shortcut_label()
                 ))
                 .submit_on_enter(true)
+                .context_menu(false)
         });
-        let chat_rename_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("대화 제목을 입력하세요"));
+        let chat_rename_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("대화 제목을 입력하세요")
+                .context_menu(false)
+        });
         let global_chat_composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder(format!(
@@ -1327,19 +1352,28 @@ impl DesktopShell {
                     crate::ui::send_shortcut_label()
                 ))
                 .submit_on_enter(true)
+                .context_menu(false)
         });
-        let global_chat_rename_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("대화 제목"));
-        let chat_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("아카이브 제목 · 내용 필터"));
+        let global_chat_rename_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("대화 제목")
+                .context_menu(false)
+        });
+        let chat_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("아카이브 제목 · 내용 필터")
+                .context_menu(false)
+        });
         let chat_memory_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("프로젝트의 핵심 결정사항, 아키텍처, 자주 참고할 규칙을 입력하세요 (최대 4,000자)…")
                 .submit_on_enter(false)
+                .context_menu(false)
         });
         let chat_fts_search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("메인 타임라인 및 이전 대화 아카이브에서 검색…")
+                .context_menu(false)
         });
         let chat_btw_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1348,13 +1382,18 @@ impl DesktopShell {
                     crate::ui::send_shortcut_label()
                 ))
                 .submit_on_enter(true)
+                .context_menu(false)
         });
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("화면, 프로젝트, 티켓(키·제목), 마일스톤, 서버 프로필 검색…")
+                .context_menu(false)
         });
-        let tickets_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("티켓 키 / 제목 검색…"));
+        let tickets_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("티켓 키 / 제목 검색…")
+                .context_menu(false)
+        });
         let dev_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("포트"));
         let routine_inputs = RoutineInputs::new(window, cx);
         let gardener_dismiss_input = create_gardener_dismiss_input(window, cx);
@@ -1371,6 +1410,13 @@ impl DesktopShell {
             cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD"));
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
+            if let Some(open) = this.context_menu.open.as_ref()
+                && open.opened_viewport != window.viewport_size()
+            {
+                this.close_context_menu(cx);
+            }
+        }));
         subscriptions.push(cx.subscribe(
             &palette_input,
             |this, entity, ev: &InputEvent, cx| {
@@ -1649,6 +1695,12 @@ impl DesktopShell {
                 cx.notify();
             }
         }));
+        subscriptions.push(cx.observe_window_activation(window, |this, window, _cx| {
+            if window.is_window_active() && this.window_hidden_to_tray {
+                this.window_hidden_to_tray = false;
+                this.sync_tray_visibility();
+            }
+        }));
         subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
             window.focus(&this.focus_handle, cx);
         }));
@@ -1693,8 +1745,11 @@ impl DesktopShell {
             theme_preference: ThemePreference::System,
             ui_scale_percent,
             minimize_to_tray,
+            always_show_tray_icon,
             native_notifications_enabled,
+            window_hidden_to_tray: false,
             allow_close_quit: false,
+            last_menu_state: None,
             notification_tracker,
             tray_controller,
             webview_preview: WebViewPreviewController::new(),
@@ -1703,6 +1758,7 @@ impl DesktopShell {
             sidebar_collapsed: false,
             switcher_open: false,
             more_menu_open: false,
+            context_menu: ContextMenuState::default(),
             compat_modal_open: false,
             dismissed_compat_keys: HashSet::new(),
             update_state: AppUpdateState::new(),
@@ -1749,7 +1805,41 @@ impl DesktopShell {
             shell.fetch_gardener_overview_data(cx);
         }
         shell.check_for_app_update(cx);
+        shell.sync_app_menus(cx);
         shell
+    }
+
+    pub(crate) fn sync_app_menus(&mut self, cx: &App) {
+        let next = AppMenuState::from_shell(self);
+        if self.last_menu_state.as_ref() != Some(&next) {
+            install_app_menus(&next, cx);
+            self.last_menu_state = Some(next);
+        }
+    }
+
+    pub(crate) fn quit_app(&mut self, cx: &mut Context<Self>) {
+        self.allow_close_quit = true;
+        cx.quit();
+    }
+
+    pub(crate) fn close_or_hide_main_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if should_keep_in_tray_on_close(
+            self.allow_close_quit,
+            self.minimize_to_tray,
+            TrayController::is_supported(),
+        ) {
+            self.window_hidden_to_tray = true;
+            self.sync_tray_visibility();
+        }
+        apply_window_close_policy(self.allow_close_quit, self.minimize_to_tray, window, cx)
+    }
+
+    pub(crate) fn close_webview_preview(&self, cx: &mut App) {
+        self.webview_preview.close(cx);
     }
 
     pub(crate) fn profile_inputs(&self) -> &[MultiInboxProfileInput] {
@@ -1774,6 +1864,7 @@ impl DesktopShell {
                 MultiInboxProfileInput::new(profile, token)
             })
             .collect();
+        self.sync_tray_menu();
     }
 
     pub(crate) fn active_profile(&self) -> Option<ServerProfile> {
@@ -1805,6 +1896,7 @@ impl DesktopShell {
                 let tray_summary = summarize_tray_badge(&snap);
                 self.tray_controller.update_badge(&tray_summary);
                 self.inbox_snapshot = snap;
+                self.sync_tray_menu();
                 cx.notify();
             }
             ShellAsyncEvent::ClearCopiedCodeBlock(generation) => {
@@ -1821,12 +1913,68 @@ impl DesktopShell {
             }
             ShellAsyncEvent::TrayAction(action) => match action {
                 TrayAction::Open => {
-                    cx.activate(true);
-                    window.activate_window();
+                    self.activate_main_window(window, cx);
+                }
+                TrayAction::ToggleWindow => {
+                    let should_activate = self.window_hidden_to_tray
+                        || (cfg!(target_os = "macos") && !window.is_window_active());
+                    if should_activate {
+                        self.activate_main_window(window, cx);
+                    } else {
+                        self.hide_main_window(window, cx);
+                    }
+                }
+                TrayAction::Navigate(target) => {
+                    self.activate_main_window(window, cx);
+                    match target {
+                        TrayRouteTarget::GlobalChat => self.set_route(
+                            NavRoute::GlobalChat {
+                                conversation_id: None,
+                            },
+                            cx,
+                        ),
+                        TrayRouteTarget::Inbox => self.set_route(NavRoute::Inbox, cx),
+                        TrayRouteTarget::Board => self.set_route(
+                            NavRoute::Board {
+                                ticket_key: None,
+                                ticket_gid: None,
+                                project_id: None,
+                            },
+                            cx,
+                        ),
+                        TrayRouteTarget::Blocked => self.open_blocked_ticket(None, None, cx),
+                        TrayRouteTarget::Milestones => self.set_route(
+                            NavRoute::Milestones {
+                                milestone_gid: None,
+                            },
+                            cx,
+                        ),
+                        TrayRouteTarget::Release => self.set_route(NavRoute::Release, cx),
+                        TrayRouteTarget::Office => self.open_office(cx),
+                        TrayRouteTarget::Settings => self.open_settings(cx),
+                    }
+                }
+                TrayAction::OpenProject(project_id) => {
+                    self.activate_main_window(window, cx);
+                    self.open_project(project_id, ProjectTab::Chat, None, cx);
+                }
+                TrayAction::SwitchProfile(profile_id) => {
+                    self.select_profile(&profile_id, window, cx);
+                    if !self.sync_tray_menu() {
+                        // Clicking an already-checked CheckMenuItem toggles its native checkmark;
+                        // force-reapply the menu so the active profile stays checked.
+                        self.tray_controller.force_refresh_menu();
+                    }
+                }
+                TrayAction::RefreshNow => {
+                    self.refresh_scoped_inbox(cx);
+                    self.refresh_board_state(cx);
+                    if self.active_profile_id.is_some() {
+                        self.load_projects(None, None, false, cx);
+                    }
                 }
                 TrayAction::CheckUpdate => {
-                    cx.activate(true);
-                    window.activate_window();
+                    self.activate_main_window(window, cx);
                     self.open_global_settings_section(GlobalSettingsSection::Advanced, cx);
                     self.check_for_app_update(cx);
                 }
@@ -1836,8 +1984,7 @@ impl DesktopShell {
                 }
             },
             ShellAsyncEvent::NativeNotificationClicked(tag) => {
-                cx.activate(true);
-                window.activate_window();
+                self.activate_main_window(window, cx);
                 if let Some(target) = self.notification_tracker.resolve_click_target(&tag) {
                     self.open_inbox_item(target, window, cx);
                 }
@@ -1863,12 +2010,14 @@ impl DesktopShell {
                         ) {
                             self.refresh_cached_profile_inputs();
                             self.sync_hub_profiles();
+                            self.sync_app_menus(cx);
                         }
                     }
                     ActiveProfileStreamEvent::StateUpdated { state, .. } => {
                         self.dashboard_state = Some(*state);
                         self.active_status_error = None;
                         self.sync_dev_server_poll();
+                        self.sync_tray_menu();
                         if self
                             .usage_state
                             .should_refresh(self.active_profile_id.as_deref())
@@ -2063,6 +2212,7 @@ impl DesktopShell {
                 }
                 if let Some(next_state) = state {
                     self.dashboard_state = Some(*next_state);
+                    self.sync_tray_menu();
                 }
                 cx.notify();
             }
@@ -2107,6 +2257,7 @@ impl DesktopShell {
                 {
                     self.reload_selected_blocked_history(cx);
                 }
+                self.sync_tray_menu();
                 cx.notify();
             }
             ShellAsyncEvent::ChatConversationsLoaded {
@@ -2949,6 +3100,7 @@ impl DesktopShell {
                         });
                         if let Some(st) = next_state {
                             self.dashboard_state = Some(*st);
+                            self.sync_tray_menu();
                         }
                     }
                     Err(CoreError::OtherSubtasksInProgress {
@@ -2990,6 +3142,7 @@ impl DesktopShell {
                 }
                 if let Some(st) = state {
                     self.dashboard_state = Some(*st);
+                    self.sync_tray_menu();
                 }
                 if self.milestones_state.active_dev_port_gid.as_deref() == Some(gid.as_str()) {
                     self.milestones_state.active_dev_port_gid = None;
@@ -3046,6 +3199,7 @@ impl DesktopShell {
                         }
                         if let Some(st) = next_state {
                             self.dashboard_state = Some(*st);
+                            self.sync_tray_menu();
                         }
                         self.sync_dev_server_poll();
                     }
@@ -3085,6 +3239,7 @@ impl DesktopShell {
                 }
                 if let Some(st) = state {
                     self.dashboard_state = Some(*st);
+                    self.sync_tray_menu();
                 }
                 self.sync_dev_server_poll();
                 cx.notify();
@@ -3095,6 +3250,7 @@ impl DesktopShell {
                 }
                 self.dashboard_state = Some(*state);
                 self.sync_dev_server_poll();
+                self.sync_tray_menu();
                 cx.notify();
             }
             ShellAsyncEvent::ReleaseActionDone {
@@ -3119,6 +3275,7 @@ impl DesktopShell {
                 }
                 if let Some(st) = state {
                     self.dashboard_state = Some(*st);
+                    self.sync_tray_menu();
                 }
                 cx.notify();
             }
@@ -3173,6 +3330,7 @@ impl DesktopShell {
                 self.blocked_state.action_error = error;
                 if let Some(st) = state {
                     self.dashboard_state = Some(*st);
+                    self.sync_tray_menu();
                 }
                 self.reload_selected_blocked_history(cx);
                 cx.notify();
@@ -3510,6 +3668,20 @@ impl DesktopShell {
                 }
                 self.chat_state.send_error = Some(error);
                 cx.notify();
+            }
+            ShellAsyncEvent::ChatAttachmentExternalOpenReady { profile_id, result } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(path) => {
+                        cx.open_with_system(&path);
+                    }
+                    Err(err) => {
+                        self.chat_state.send_error = Some(err);
+                        cx.notify();
+                    }
+                }
             }
             ShellAsyncEvent::RoutinesLoaded { profile_id, result } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
@@ -4634,6 +4806,7 @@ impl DesktopShell {
                 ) {
                     self.refresh_cached_profile_inputs();
                     self.sync_hub_profiles();
+                    self.sync_app_menus(cx);
                     cx.notify();
                 }
             }
@@ -4734,6 +4907,7 @@ impl DesktopShell {
         self.tickets_state.reset_for_profile_switch();
         self.blocked_state.reset_for_profile_switch();
         self.palette_state.reset();
+        self.context_menu.close();
         if let Some(deleted_id) = deleted_profile_id {
             self.usage_state.remove_profile(deleted_id);
         }
@@ -4896,7 +5070,7 @@ impl DesktopShell {
         }
     }
 
-    fn switch_profile_by_shortcut(
+    pub(crate) fn switch_profile_by_shortcut(
         &mut self,
         one_based_index: usize,
         window: &mut Window,
@@ -4952,6 +5126,62 @@ impl DesktopShell {
         self.switch_profile_by_shortcut(9, window, cx);
     }
 
+    pub(crate) fn refresh_active_view(&mut self, cx: &mut Context<Self>) {
+        self.refresh_scoped_inbox(cx);
+        match &self.route {
+            NavRoute::Inbox => {}
+            NavRoute::Blocked { .. } => {
+                self.refresh_board_state(cx);
+                self.reload_selected_blocked_history(cx);
+            }
+            NavRoute::Project {
+                tab: ProjectTab::Blocked,
+                ..
+            } => {
+                self.refresh_sidebar_projects(cx);
+                self.refresh_board_state(cx);
+                self.reload_selected_blocked_history(cx);
+            }
+            NavRoute::Project {
+                tab:
+                    ProjectTab::Board
+                    | ProjectTab::Tickets
+                    | ProjectTab::Milestones,
+                ..
+            } => {
+                self.refresh_sidebar_projects(cx);
+                self.refresh_board_state(cx);
+            }
+            NavRoute::Board { .. }
+            | NavRoute::Tickets
+            | NavRoute::Milestones { .. }
+            | NavRoute::Release
+            | NavRoute::WebRoute { .. } => {
+                self.refresh_board_state(cx);
+            }
+            NavRoute::Project {
+                tab: ProjectTab::Chat,
+                ..
+            } => {
+                self.refresh_chat_view(cx);
+            }
+            NavRoute::Project {
+                tab: ProjectTab::Settings,
+                ..
+            } => {
+                self.load_global_config(cx);
+                self.refresh_sidebar_projects(cx);
+            }
+            NavRoute::Settings => {
+                self.load_global_config(cx);
+                self.reload_active_route_data(cx);
+            }
+            _ => {
+                self.reload_active_route_data(cx);
+            }
+        }
+    }
+
     fn reload_active_route_data(&mut self, cx: &mut Context<Self>) {
         match active_route_reload_plan(&self.route) {
             ActiveRouteReload::None => {}
@@ -4990,6 +5220,7 @@ impl DesktopShell {
         self.switch_active_session_to(profile_id, deleted_profile_id, window, cx);
         self.route = sanitize_route_for_profile_switch(&self.route, reset_scoped_route_params);
         self.sync_dev_server_poll();
+        self.sync_tray_menu();
         if profile_id.is_some() {
             self.load_projects(None, None, false, cx);
             if self.usage_state.should_refresh(profile_id) {
@@ -4999,6 +5230,7 @@ impl DesktopShell {
                 self.reload_active_route_data(cx);
             }
         }
+        self.sync_app_menus(cx);
     }
 
     pub(crate) fn select_profile(
@@ -5042,6 +5274,7 @@ impl DesktopShell {
             return;
         };
         if self.store.toggle_starred_project(&profile_id, project_id).is_ok() {
+            self.sync_tray_menu();
             cx.notify();
         }
     }
@@ -5140,6 +5373,7 @@ impl DesktopShell {
     fn apply_route(&mut self, route: NavRoute, record_history: bool, cx: &mut Context<Self>) {
         self.switcher_open = false;
         self.more_menu_open = false;
+        self.context_menu.close();
         if self.route != route {
             self.needs_root_focus = true;
         }
@@ -5214,6 +5448,7 @@ impl DesktopShell {
         if matches!(self.route, NavRoute::Gardener) {
             self.fetch_gardener_overview_data(cx);
         }
+        self.sync_app_menus(cx);
         cx.notify();
     }
 
@@ -5296,10 +5531,69 @@ impl DesktopShell {
         self.set_ui_scale(DEFAULT_UI_SCALE_PERCENT, window, cx);
     }
 
+    fn sync_tray_visibility(&mut self) {
+        let visible = effective_tray_visible(
+            self.always_show_tray_icon,
+            self.minimize_to_tray,
+            self.window_hidden_to_tray,
+        );
+        self.tray_controller.set_visible(visible);
+    }
+
+    fn sync_tray_menu(&mut self) -> bool {
+        let badge = summarize_tray_badge(&self.inbox_snapshot);
+        let starred_ids = self
+            .active_profile_id
+            .as_deref()
+            .map(|id| self.store.starred_projects(id))
+            .unwrap_or_default();
+        let profiles = self.store.profiles();
+        let model = build_tray_menu_model(
+            self.dashboard_state.as_ref(),
+            &badge,
+            &self.chat_state.projects,
+            &starred_ids,
+            &profiles,
+            self.active_profile_id.as_deref(),
+        );
+        self.tray_controller.update_menu(&model)
+    }
+
+    fn activate_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window_hidden_to_tray = false;
+        self.sync_tray_visibility();
+        cx.activate(true);
+        window.activate_window();
+    }
+
+    fn hide_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window_hidden_to_tray = true;
+        self.sync_tray_visibility();
+        #[cfg(target_os = "macos")]
+        {
+            let _ = window;
+            cx.hide();
+        }
+        #[cfg(target_os = "windows")]
+        window.minimize_window();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = (window, cx);
+    }
+
     pub(crate) fn set_minimize_to_tray(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let saved = self.store.set_minimize_to_tray(enabled).unwrap_or(enabled);
         self.minimize_to_tray = saved;
-        self.tray_controller.set_visible(saved);
+        self.sync_tray_visibility();
+        cx.notify();
+    }
+
+    pub(crate) fn set_always_show_tray_icon(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let saved = self
+            .store
+            .set_always_show_tray_icon(enabled)
+            .unwrap_or(enabled);
+        self.always_show_tray_icon = saved;
+        self.sync_tray_visibility();
         cx.notify();
     }
 
@@ -5752,6 +6046,7 @@ impl DesktopShell {
         } else {
             self.chat_state.drafts.remove_profile(&editing_id);
             self.usage_state.remove_profile(&editing_id);
+            self.sync_app_menus(cx);
         }
         cx.notify();
     }
@@ -6037,6 +6332,7 @@ impl DesktopShell {
         if plan.switched_profile {
             // Ensure routes from the previous profile never leak into the newly selected profile's history.
             self.route_history.clear();
+            self.sync_app_menus(cx);
         }
 
         if let Ok(cfg) = self.store.client_config(target.profile_id()) {
@@ -8228,6 +8524,7 @@ impl DesktopShell {
         self.palette_state.selected_index = 0;
         self.switcher_open = false;
         self.more_menu_open = false;
+        self.context_menu.close();
         self.palette_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.focus(window, cx);
@@ -8237,6 +8534,7 @@ impl DesktopShell {
 
     pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_state.reset();
+        self.context_menu.close();
         self.palette_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
@@ -8665,6 +8963,13 @@ impl DesktopShell {
         cx.notify();
     }
 
+    pub(crate) fn close_chat_archive_modal(&mut self, cx: &mut Context<Self>) {
+        self.chat_state.archive_modal_open = false;
+        self.chat_state.renaming_conversation_id = None;
+        self.chat_state.confirm_delete_conversation_id = None;
+        cx.notify();
+    }
+
     pub(crate) fn start_chat_rename(
         &mut self,
         conversation_id: String,
@@ -8673,6 +8978,7 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) {
         self.chat_state.renaming_conversation_id = Some(conversation_id);
+        self.chat_state.confirm_delete_conversation_id = None;
         self.chat_rename_input.update(cx, |input, cx| {
             input.set_value(current_title, window, cx);
             input.focus(window, cx);
@@ -9030,6 +9336,7 @@ impl DesktopShell {
                             target_idx = items.len();
                         }
                         items.push(ImageViewerEntry::new(
+                            att.url.clone(),
                             att.name.clone(),
                             image.clone(),
                             bytes.clone(),
@@ -9607,6 +9914,491 @@ impl DesktopShell {
             }
         })
         .detach();
+    }
+
+    // ------------------------------------------------------------ Context Menu Actions
+
+    pub(crate) fn open_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        items: Vec<ContextMenuItem>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu
+            .open_at(position, window.viewport_size(), items);
+        cx.notify();
+    }
+
+    pub(crate) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.close() {
+            cx.notify();
+        }
+    }
+
+    fn text_input_capabilities_and_focus(
+        &self,
+        target: &TextInputTarget,
+        cx: &App,
+    ) -> Option<(TextInputContextMenuCapabilities, FocusHandle)> {
+        macro_rules! read_caps {
+            ($entity:expr) => {{
+                let state = $entity.read(cx);
+                let raw = state.context_menu_capabilities();
+                let caps = TextInputContextMenuCapabilities {
+                    editable: raw.is_editable(),
+                    has_selection: raw.has_selection(),
+                    has_text: !state.value().is_empty(),
+                    masked: raw.is_masked(),
+                };
+                Some((caps, state.focus_handle(cx)))
+            }};
+        }
+
+        match target {
+            TextInputTarget::ChatComposer => read_caps!(self.chat_composer_input),
+            TextInputTarget::ChatBtwComposer => read_caps!(self.chat_btw_input),
+            TextInputTarget::ChatMemory => read_caps!(self.chat_memory_input),
+            TextInputTarget::ChatRename => read_caps!(self.chat_rename_input),
+            TextInputTarget::ChatSearch => read_caps!(self.chat_search_input),
+            TextInputTarget::ChatFtsSearch => read_caps!(self.chat_fts_search_input),
+            TextInputTarget::GlobalChatComposer => read_caps!(self.global_chat_composer_input),
+            TextInputTarget::GlobalChatRename => read_caps!(self.global_chat_rename_input),
+            TextInputTarget::BoardReply => read_caps!(self.board_reply_input),
+            TextInputTarget::BoardOverride => read_caps!(self.board_override_input),
+            TextInputTarget::BlockedReply => read_caps!(self.blocked_reply_input),
+            TextInputTarget::CommandPalette => read_caps!(self.palette_input),
+            TextInputTarget::TicketsSearch => read_caps!(self.tickets_search_input),
+            TextInputTarget::ProfileUrl => read_caps!(self.url_input),
+            TextInputTarget::ProfileName => read_caps!(self.name_input),
+            TextInputTarget::ClarifyCustom {
+                target,
+                card_key,
+                q_idx,
+            } => {
+                let ui = match target {
+                    crate::clarify_card::ClarifyTarget::ProjectChat => &self.chat_state.clarify_ui,
+                    crate::clarify_card::ClarifyTarget::GlobalChat => {
+                        &self.global_chat_state.clarify_ui
+                    }
+                };
+                let (entity, _) = ui.custom_inputs.get(&(card_key.clone(), *q_idx))?;
+                read_caps!(entity)
+            }
+        }
+    }
+
+    pub(crate) fn open_text_input_context_menu(
+        &mut self,
+        target: TextInputTarget,
+        position: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((caps, _)) = self.text_input_capabilities_and_focus(&target, cx) else {
+            return;
+        };
+        let items = build_text_input_menu_items(caps, target, cfg!(target_os = "macos"));
+        self.open_context_menu(position, items, window, cx);
+    }
+
+    fn cached_attachment_bytes(&self, url: &str) -> Option<&[u8]> {
+        if let Some(CachedAttachmentImage::Ready { bytes, .. }) =
+            self.chat_state.cached_images.get(url)
+        {
+            return Some(bytes.as_slice());
+        }
+        self.chat_state.image_viewer.as_ref().and_then(|viewer| {
+            viewer
+                .items
+                .iter()
+                .find(|entry| entry.url == url)
+                .map(|entry| entry.bytes.as_slice())
+        })
+    }
+
+    pub(crate) fn copy_chat_image_to_clipboard(&mut self, url: &str, cx: &mut Context<Self>) {
+        let image = match self.chat_state.cached_images.get(url) {
+            Some(CachedAttachmentImage::Ready { image, .. }) => Some(image.clone()),
+            _ => match self.chat_state.cached_svg_previews.get(url) {
+                Some(CachedSvgPreview::Ready { image, .. }) => Some(image.clone()),
+                _ => self.chat_state.image_viewer.as_ref().and_then(|viewer| {
+                    viewer
+                        .items
+                        .iter()
+                        .find(|entry| entry.url == url)
+                        .map(|entry| entry.image.clone())
+                }),
+            },
+        };
+        if let Some(image) = image {
+            cx.write_to_clipboard(ClipboardItem::new_image(image.as_ref()));
+            self.chat_state.attachment_notice = Some("사진을 클립보드에 복사했어요.".to_string());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_chat_attachment_external(
+        &mut self,
+        url: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(bytes) = self.cached_attachment_bytes(&url) {
+            match write_temp_attachment_file(&name, bytes) {
+                Ok(path) => cx.open_with_system(&path),
+                Err(err) => {
+                    self.chat_state.send_error = Some(err);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if url.trim().is_empty() {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = match client
+                .fetch_attachment_bytes(&url, COMPOSER_MAX_FILE_BYTES as usize)
+                .await
+            {
+                Ok(bytes) => write_temp_attachment_file(&name, &bytes),
+                Err(err) => Err(format!("첨부 파일 열기 실패: {err}")),
+            };
+            let _ = tx.send(ShellAsyncEvent::ChatAttachmentExternalOpenReady {
+                profile_id,
+                result,
+            });
+        });
+    }
+
+    pub(crate) fn execute_context_menu_action(
+        &mut self,
+        action: ContextMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ContextMenuAction::CopyText { text, notice } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if let Some(msg) = notice {
+                    match &self.route {
+                        NavRoute::Board { .. }
+                        | NavRoute::Project {
+                            tab: ProjectTab::Board,
+                            ..
+                        } => {
+                            self.board_state.action_notice = Some(msg);
+                        }
+                        NavRoute::Tickets
+                        | NavRoute::Project {
+                            tab: ProjectTab::Tickets,
+                            ..
+                        } => {
+                            self.tickets_state.action_notice = Some(msg);
+                        }
+                        NavRoute::Milestones { .. }
+                        | NavRoute::Project {
+                            tab: ProjectTab::Milestones,
+                            ..
+                        } => {
+                            self.milestones_state.action_notice = Some(msg);
+                        }
+                        NavRoute::Release => {
+                            self.release_state.action_notice = Some(msg);
+                        }
+                        NavRoute::GlobalChat { .. }
+                        | NavRoute::Project {
+                            tab: ProjectTab::Chat,
+                            ..
+                        } => {
+                            self.chat_state.attachment_notice = Some(msg);
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                }
+            }
+            ContextMenuAction::OpenUrl { url } => {
+                if !url.trim().is_empty() {
+                    cx.open_url(&url);
+                }
+            }
+            ContextMenuAction::CopyCodeBlock { copy_key, code } => {
+                if let Some(key) = copy_key {
+                    self.copy_code_block(key, code, cx);
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_string(code));
+                }
+            }
+            ContextMenuAction::AskBtwFromMessage => {
+                self.open_btw_panel(window, cx);
+            }
+            ContextMenuAction::OpenImageViewer { url } => {
+                self.open_chat_image_viewer(&url, window, cx);
+            }
+            ContextMenuAction::CopyImageToClipboard { url } => {
+                self.copy_chat_image_to_clipboard(&url, cx);
+            }
+            ContextMenuAction::DownloadAttachment { url, name } => {
+                if let Some(bytes) = self.cached_attachment_bytes(&url) {
+                    let bytes = bytes.to_vec();
+                    self.save_bytes_with_prompt(name, bytes, cx);
+                } else if !url.trim().is_empty() {
+                    self.download_chat_attachment(url, name, cx);
+                }
+            }
+            ContextMenuAction::OpenAttachmentExternal { url, name } => {
+                self.open_chat_attachment_external(url, name, cx);
+            }
+            ContextMenuAction::OpenArtifactFullView {
+                url,
+                name,
+                kind,
+                size,
+            } => {
+                self.open_chat_artifact_full_view(url, name, kind, size, cx);
+            }
+            ContextMenuAction::OpenArtifactInBrowser {
+                url,
+                name,
+                kind,
+                size,
+            } => {
+                self.preview_chat_artifact_in_browser(url, name, kind, size, cx);
+            }
+            ContextMenuAction::RenameChatArchive {
+                conversation_id,
+                current_title,
+            } => {
+                self.start_chat_rename(conversation_id, current_title, window, cx);
+            }
+            ContextMenuAction::DeleteChatArchive { conversation_id } => {
+                self.chat_state.renaming_conversation_id = None;
+                self.chat_state.confirm_delete_conversation_id = Some(conversation_id);
+                cx.notify();
+            }
+            ContextMenuAction::RenameGlobalChat {
+                conversation_id,
+                current_title,
+            } => {
+                self.start_global_chat_rename(conversation_id, current_title, window, cx);
+            }
+            ContextMenuAction::DeleteGlobalChat { conversation_id } => {
+                self.global_chat_state.renaming_id = None;
+                self.global_chat_state.confirm_delete_id = Some(conversation_id);
+                cx.notify();
+            }
+            ContextMenuAction::OpenProjectTab { project_id, tab } => {
+                self.open_project(project_id, tab, None, cx);
+            }
+            ContextMenuAction::CopyProjectId { project_id } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(project_id));
+            }
+            ContextMenuAction::OpenTicketDetail(payload) => {
+                let crate::context_menu::TicketDetailMenuPayload {
+                    ticket_gid,
+                    ticket_key,
+                    ticket_name,
+                    ticket_url,
+                    project_id,
+                    is_blocked,
+                    review_pr,
+                } = *payload;
+                if is_blocked {
+                    self.open_blocked_ticket(project_id, ticket_gid, cx);
+                } else {
+                    let on_tickets_table = matches!(
+                        &self.route,
+                        NavRoute::Tickets
+                            | NavRoute::Project {
+                                tab: ProjectTab::Tickets,
+                                ..
+                            }
+                    );
+                    if on_tickets_table {
+                        self.navigate_to_ticket_card_view(ticket_gid, ticket_key, cx);
+                    } else if let Some(rp) = review_pr {
+                        self.open_board_review_modal(
+                            ticket_key,
+                            ticket_name,
+                            rp.pr_number,
+                            rp.pr_url,
+                            rp.summary,
+                            cx,
+                        );
+                    } else if !ticket_url.trim().is_empty() {
+                        cx.open_url(&ticket_url);
+                    } else {
+                        self.navigate_to_ticket_card_view(ticket_gid, ticket_key, cx);
+                    }
+                }
+            }
+            ContextMenuAction::RequestApproveTicket {
+                ticket_gid,
+                ticket_key,
+            } => {
+                self.board_state.confirm_action =
+                    Some(crate::board_view::BoardConfirmAction::Approve(
+                        ticket_gid.clone(),
+                    ));
+                if matches!(
+                    &self.route,
+                    NavRoute::Tickets
+                        | NavRoute::Project {
+                            tab: ProjectTab::Tickets,
+                            ..
+                        }
+                ) {
+                    self.navigate_to_ticket_card_view(ticket_gid, ticket_key, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            ContextMenuAction::CancelApproveTicket { ticket_gid } => {
+                self.approve_board_ticket(&ticket_gid, true, cx);
+            }
+            ContextMenuAction::SetTicketSkipped { ticket_gid, skip } => {
+                self.skip_board_ticket(&ticket_gid, skip, cx);
+            }
+            ContextMenuAction::RequestDropTicket {
+                ticket_gid,
+                ticket_key,
+            } => {
+                self.board_state.confirm_action = Some(crate::board_view::BoardConfirmAction::Drop(
+                    ticket_gid.clone(),
+                ));
+                if matches!(
+                    &self.route,
+                    NavRoute::Tickets
+                        | NavRoute::Project {
+                            tab: ProjectTab::Tickets,
+                            ..
+                        }
+                ) {
+                    self.navigate_to_ticket_card_view(ticket_gid, ticket_key, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            ContextMenuAction::OpenMilestoneDetail { parent_gid } => {
+                self.set_route(
+                    NavRoute::Milestones {
+                        milestone_gid: Some(parent_gid),
+                    },
+                    cx,
+                );
+            }
+            ContextMenuAction::RequestMilestoneDone { parent_gid } => {
+                self.milestones_state.confirming_done_gid = Some(parent_gid.clone());
+                let already_in_detail = matches!(
+                    &self.route,
+                    NavRoute::Milestones {
+                        milestone_gid: Some(cur)
+                    } if cur == &parent_gid
+                );
+                if !already_in_detail {
+                    self.set_route(
+                        NavRoute::Milestones {
+                            milestone_gid: Some(parent_gid),
+                        },
+                        cx,
+                    );
+                } else {
+                    cx.notify();
+                }
+            }
+            ContextMenuAction::CancelMilestoneDone { parent_gid } => {
+                self.submit_milestone_done(&parent_gid, true, false, cx);
+            }
+            ContextMenuAction::RequestReleaseDeploy(deploy_action) => {
+                self.release_state.confirm_action = Some(match deploy_action {
+                    ReleaseDeployMenuAction::All { repo, source } => ReleaseConfirmAction::All {
+                        repo,
+                        source,
+                        bump: tp_core::VersionBump::Patch,
+                    },
+                    ReleaseDeployMenuAction::TicketStaging {
+                        ticket_gid, pr_url, ..
+                    } => ReleaseConfirmAction::TicketStaging { ticket_gid, pr_url },
+                    ReleaseDeployMenuAction::TicketDirect { ticket_gid, pr_url } => {
+                        ReleaseConfirmAction::TicketDirect {
+                            ticket_gid,
+                            pr_url,
+                            bump: tp_core::VersionBump::Patch,
+                        }
+                    }
+                    ReleaseDeployMenuAction::TicketPromote { ticket_gid, pr_url } => {
+                        ReleaseConfirmAction::TicketPromote {
+                            ticket_gid,
+                            pr_url,
+                            bump: tp_core::VersionBump::Patch,
+                        }
+                    }
+                });
+                cx.notify();
+            }
+            ContextMenuAction::TextInputCut(target) => {
+                if let Some((_, focus_handle)) = self.text_input_capabilities_and_focus(&target, cx)
+                {
+                    window.focus(&focus_handle, cx);
+                    focus_handle.dispatch_action(&InputCut, window, cx);
+                }
+            }
+            ContextMenuAction::TextInputCopy(target) => {
+                if let Some((_, focus_handle)) = self.text_input_capabilities_and_focus(&target, cx)
+                {
+                    window.focus(&focus_handle, cx);
+                    focus_handle.dispatch_action(&InputCopy, window, cx);
+                }
+            }
+            ContextMenuAction::TextInputPaste(target) => {
+                if target == TextInputTarget::ChatComposer
+                    && let Some(item) = cx.read_from_clipboard()
+                    && self.handle_chat_clipboard_image_paste(&item, cx)
+                {
+                    return;
+                }
+                if let Some((_, focus_handle)) = self.text_input_capabilities_and_focus(&target, cx)
+                {
+                    window.focus(&focus_handle, cx);
+                    focus_handle.dispatch_action(&InputPaste, window, cx);
+                }
+            }
+            ContextMenuAction::TextInputSelectAll(target) => {
+                if let Some((_, focus_handle)) = self.text_input_capabilities_and_focus(&target, cx)
+                {
+                    window.focus(&focus_handle, cx);
+                    focus_handle.dispatch_action(&InputSelectAll, window, cx);
+                }
+            }
+        }
+    }
+
+    fn navigate_to_ticket_card_view(
+        &mut self,
+        ticket_gid: String,
+        ticket_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        let ticket = self
+            .dashboard_state
+            .as_ref()
+            .and_then(|d| d.tickets.iter().find(|t| t.gid == ticket_gid));
+        let (route, clear_filter) = resolve_ticket_card_navigation(
+            ticket,
+            ticket_gid,
+            ticket_key,
+            self.board_state.project_filter.as_deref(),
+        );
+        if clear_filter {
+            self.board_state.project_filter = None;
+        }
+        self.set_route(route, cx);
     }
 
     // ------------------------------------------------------------ Automations Actions
@@ -11541,13 +12333,30 @@ impl Render for DesktopShell {
         });
 
         let chat_archive_overlay = self.chat_state.archive_modal_open.then(|| {
-            render_chat_archive_modal(&self.chat_state, &self.chat_search_input, &palette, cx)
+            render_chat_archive_modal(
+                &self.chat_state,
+                &self.chat_search_input,
+                &self.chat_rename_input,
+                &palette,
+                cx,
+            )
         });
 
         let palette_overlay = self
             .palette_state
             .open
             .then(|| render_command_palette(self, &self.palette_input, window, cx));
+
+        if let Some(open) = self.context_menu.open.as_ref()
+            && open.opened_viewport != window.viewport_size()
+        {
+            self.context_menu.close();
+        }
+        let context_menu_overlay = self
+            .context_menu
+            .open
+            .as_ref()
+            .map(|menu| render_context_menu_overlay(menu, window, cx));
 
         let rem_size = window.rem_size();
 
@@ -11586,6 +12395,12 @@ impl Render for DesktopShell {
                     cx.stop_propagation();
                 }),
             )
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                if this.context_menu.is_open() && ev.keystroke.key.as_str() == "escape" {
+                    this.close_context_menu(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.onboard_modal.is_none()
                     && this.modal.is_none()
@@ -11631,8 +12446,7 @@ impl Render for DesktopShell {
                         this.close_chat_search_modal(cx);
                         cx.stop_propagation();
                     } else if this.chat_state.archive_modal_open {
-                        this.chat_state.archive_modal_open = false;
-                        cx.notify();
+                        this.close_chat_archive_modal(cx);
                         cx.stop_propagation();
                     } else if this.chat_state.btw.open {
                         this.close_btw_panel(window, cx);
@@ -11704,6 +12518,7 @@ impl Render for DesktopShell {
                             .when_some(palette_overlay, |body, ov| body.child(ov)),
                     ),
             )
+            .when_some(context_menu_overlay, |root, ov| root.child(ov))
     }
 }
 
@@ -11999,6 +12814,7 @@ impl DesktopShell {
             } else {
                 for (idx, proj) in sorted_projects.iter().enumerate() {
                     let pid = proj.id.clone();
+                    let pid_ctx = proj.id.clone();
                     let pid_star = proj.id.clone();
                     let active = matches!(
                         &self.route,
@@ -12022,6 +12838,18 @@ impl DesktopShell {
                                 gpui_kit::transparent_black()
                             })
                             .hover(|s| if active { s } else { s.bg(palette.grey.s50) })
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    this.open_context_menu(
+                                        ev.position,
+                                        build_sidebar_project_menu_items(&pid_ctx),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .child(
                                 h_flex()
                                     .id(("sidebar-project", idx))
@@ -13538,6 +14366,41 @@ pub(crate) fn extract_chat_clipboard_attachments(
     (drafts, paths)
 }
 
+pub(crate) fn should_keep_in_tray_on_close(
+    allow_close_quit: bool,
+    minimize_to_tray: bool,
+    tray_supported: bool,
+) -> bool {
+    !allow_close_quit && minimize_to_tray && tray_supported
+}
+
+fn apply_window_close_policy(
+    allow_close_quit: bool,
+    minimize_to_tray: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    if should_keep_in_tray_on_close(
+        allow_close_quit,
+        minimize_to_tray,
+        TrayController::is_supported(),
+    ) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = window;
+            cx.hide();
+        }
+        #[cfg(target_os = "windows")]
+        window.minimize_window();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = (window, cx);
+        false
+    } else {
+        cx.quit();
+        true
+    }
+}
+
 /// Resolve a 1-based profile shortcut (`Cmd+1`..`Cmd+9` / `Ctrl+1`..`Ctrl+9`) to a target
 /// profile ID. Returns `None` when out of range or when the target profile is already active.
 pub(crate) fn resolve_profile_id_by_shortcut<'a>(
@@ -13658,6 +14521,76 @@ pub(crate) fn write_artifact_browser_preview_file(
     std::fs::write(&path, html.as_bytes())
         .map_err(|err| format!("미리보기 임시 파일 생성 실패: {err}"))?;
     Ok(path)
+}
+
+pub(crate) fn write_temp_attachment_file(name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let input_path = std::path::Path::new(name);
+    let raw_stem = input_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment");
+    let safe_stem: String = raw_stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_ext = input_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            e.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+        })
+        .filter(|e| !e.is_empty());
+    let ts = chrono::Utc::now().timestamp_millis();
+    let filename = match safe_ext {
+        Some(ext) => format!("tp-attachment-{safe_stem}-{ts}.{ext}"),
+        None => format!("tp-attachment-{safe_stem}-{ts}"),
+    };
+    let path = std::env::temp_dir().join(filename);
+    std::fs::write(&path, bytes)
+        .map_err(|err| format!("임시 파일 생성 실패: {err}"))?;
+    Ok(path)
+}
+
+fn resolve_ticket_card_navigation(
+    ticket: Option<&tp_core::Ticket>,
+    ticket_gid: String,
+    ticket_key: String,
+    current_board_project_filter: Option<&str>,
+) -> (NavRoute, bool) {
+    if let Some(t) = ticket
+        && let Some(parent_gid) = t.parent_gid.as_deref().filter(|s| !s.is_empty())
+        && (!tp_core::on_board(t)
+            || (tp_core::is_milestone_ticket(&t.gid)
+                && matches!(t.stage.as_str(), "collecting" | "ms_hold")))
+    {
+        return (
+            NavRoute::Milestones {
+                milestone_gid: Some(parent_gid.to_string()),
+            },
+            false,
+        );
+    }
+
+    let clear_filter = current_board_project_filter.is_some_and(|filter| {
+        ticket.and_then(|t| t.project_name.as_deref()) != Some(filter)
+    });
+    (
+        NavRoute::Board {
+            ticket_key: Some(ticket_key),
+            ticket_gid: Some(ticket_gid),
+            project_id: None,
+        },
+        clear_filter,
+    )
 }
 
 #[cfg(test)]
@@ -14082,6 +15015,18 @@ mod tests {
         state.reset();
         assert_eq!(state.active_key(), None);
         assert!(!state.clear_if_generation(gen3));
+    }
+
+    #[test]
+    fn should_keep_in_tray_on_close_respects_quit_override_and_tray_support() {
+        // Cmd+W while minimize_to_tray is enabled and supported keeps resident in tray.
+        assert!(should_keep_in_tray_on_close(false, true, true));
+        // Cmd+Q sets allow_close_quit = true, so it always quits even with minimize_to_tray.
+        assert!(!should_keep_in_tray_on_close(true, true, true));
+        // Disabled setting or unsupported OS quits on close.
+        assert!(!should_keep_in_tray_on_close(false, false, true));
+        assert!(!should_keep_in_tray_on_close(false, true, false));
+        assert!(!should_keep_in_tray_on_close(true, false, false));
     }
 
     #[test]
@@ -14912,6 +15857,21 @@ mod tests {
     }
 
     #[test]
+    fn write_temp_attachment_file_sanitizes_name_and_preserves_extension() {
+        let path = write_temp_attachment_file("screen shot/1?.png", b"png-bytes")
+            .expect("should write temp attachment file");
+        let content = std::fs::read(&path).expect("should read written file");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(content, b"png-bytes");
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("filename");
+        assert!(filename.starts_with("tp-attachment-1_-"));
+        assert!(filename.ends_with(".png"));
+    }
+
+    #[test]
     fn global_chat_route_hash_titlebar_reload_and_sanitize() {
         let projects = Vec::new();
         let gc_root = NavRoute::GlobalChat {
@@ -14935,5 +15895,94 @@ mod tests {
                 conversation_id: None
             }
         );
+    }
+
+    #[test]
+    fn resolve_ticket_card_navigation_handles_milestone_subtasks_and_board_filter() {
+        let mut subtask: tp_core::Ticket = serde_json::from_value(serde_json::json!({
+            "gid": "sub-1",
+            "key": "TP-101",
+            "name": "하위 작업",
+            "stage": "reviewed",
+            "in_milestone": 1,
+            "parent_gid": "ms-parent-1",
+            "project_name": "toothpaste"
+        }))
+        .expect("subtask json");
+        let (route, clear_filter) = resolve_ticket_card_navigation(
+            Some(&subtask),
+            subtask.gid.clone(),
+            subtask.key.clone(),
+            Some("other-proj"),
+        );
+        assert_eq!(
+            route,
+            NavRoute::Milestones {
+                milestone_gid: Some("ms-parent-1".to_string()),
+            }
+        );
+        assert!(!clear_filter);
+
+        // Milestone PR ticket grouped as a milestone card on the board (collecting/ms_hold)
+        // also renders its individual ticket card on the milestone detail screen.
+        subtask.gid = "ms:ms-parent-1:bini59/toothpaste".to_string();
+        subtask.in_milestone = Some(0);
+        subtask.stage = "collecting".to_string();
+        assert!(tp_core::on_board(&subtask));
+        let (route, clear_filter) = resolve_ticket_card_navigation(
+            Some(&subtask),
+            subtask.gid.clone(),
+            subtask.key.clone(),
+            Some("other-proj"),
+        );
+        assert_eq!(
+            route,
+            NavRoute::Milestones {
+                milestone_gid: Some("ms-parent-1".to_string()),
+            }
+        );
+        assert!(!clear_filter);
+
+        // Normal board ticket with a mismatched project filter clears the filter.
+        let board_ticket: tp_core::Ticket = serde_json::from_value(serde_json::json!({
+            "gid": "t-200",
+            "key": "TP-200",
+            "name": "보드 티켓",
+            "stage": "reviewed",
+            "project_name": "toothpaste"
+        }))
+        .expect("board ticket json");
+        let (route, clear_filter) = resolve_ticket_card_navigation(
+            Some(&board_ticket),
+            board_ticket.gid.clone(),
+            board_ticket.key.clone(),
+            Some("other-proj"),
+        );
+        assert_eq!(
+            route,
+            NavRoute::Board {
+                ticket_key: Some("TP-200".to_string()),
+                ticket_gid: Some("t-200".to_string()),
+                project_id: None,
+            }
+        );
+        assert!(clear_filter);
+
+        // Matching project filter is preserved.
+        let (route, clear_filter) = resolve_ticket_card_navigation(
+            Some(&board_ticket),
+            board_ticket.gid.clone(),
+            board_ticket.key.clone(),
+            Some("toothpaste"),
+        );
+        assert_eq!(
+            route,
+            NavRoute::Board {
+                ticket_key: Some("TP-200".to_string()),
+                ticket_gid: Some("t-200".to_string()),
+                project_id: None,
+            }
+        );
+        assert!(!clear_filter);
     }
 }

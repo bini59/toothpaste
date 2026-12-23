@@ -3811,6 +3811,7 @@ pub fn render_settings_view(
         }
         (_, GlobalSettingsSection::Notifications) => {
             let tray_on = shell.minimize_to_tray;
+            let always_show_tray_on = shell.always_show_tray_icon;
             let native_notif_on = shell.native_notifications_enabled;
             let cur = st
                 .draft
@@ -3827,6 +3828,16 @@ pub fn render_settings_view(
                 "창을 닫아도 앱을 종료하지 않고 상단 메뉴바에서 백그라운드 알림을 계속 받아요. (기본 켜짐)"
             } else {
                 "창을 닫아도 앱을 종료하지 않고 시스템 트레이에서 백그라운드 알림을 계속 받아요. (기본 켜짐)"
+            };
+            let always_show_tray_label = if cfg!(target_os = "macos") {
+                "메뉴바 아이콘 항상 표시"
+            } else {
+                "트레이 아이콘 항상 표시"
+            };
+            let always_show_tray_desc = if cfg!(target_os = "macos") {
+                "창이 열려 있을 때도 상단 메뉴바에 상태 요약·빠른 이동 아이콘을 항상 표시해요. 꺼두면 창을 닫아 상주할 때만 나타나요."
+            } else {
+                "창이 열려 있을 때도 시스템 트레이에 상태 요약·빠른 이동 아이콘을 항상 표시해요. 꺼두면 창을 닫아 상주할 때만 나타나요."
             };
             v_flex()
                 .gap_4()
@@ -3850,6 +3861,20 @@ pub fn render_settings_view(
                             palette,
                             cx.listener(move |this, _, _, cx| {
                                 this.set_native_notifications_enabled(!native_notif_on, cx);
+                            }),
+                        ),
+                        palette,
+                    ))
+                    .child(setting_row(
+                        always_show_tray_label,
+                        Some(always_show_tray_desc.to_string()),
+                        toggle_switch(
+                            "desktop-always-show-tray-icon",
+                            always_show_tray_on,
+                            if always_show_tray_on { "켜짐" } else { "꺼짐" },
+                            palette,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_always_show_tray_icon(!always_show_tray_on, cx);
                             }),
                         ),
                         palette,
