@@ -112,18 +112,7 @@ pub fn resolve_svg_inline_display(cached: Option<&CachedSvgPreview>) -> SvgInlin
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ImageViewerEntry {
-    pub name: String,
-    pub image: Arc<Image>,
-    pub bytes: Vec<u8>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ImageViewerModal {
-    pub items: Vec<ImageViewerEntry>,
-    pub index: usize,
-}
+pub use crate::image_viewer::{ImageViewerEntry, ImageViewerModal, render_image_viewer_modal};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MainComposerBtwAction {
@@ -3690,8 +3679,8 @@ fn render_chat_message(
                             .bg(palette.background)
                             .overflow_hidden()
                             .hover(|s| s.border_color(palette.primary))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_chat_image_viewer(&open_url, cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_chat_image_viewer(&open_url, window, cx);
                             }))
                             .child(
                                 img(image.clone())
@@ -4088,154 +4077,6 @@ fn render_html_artifact_card(
             };
             col.child(body)
         })
-        .into_any_element()
-}
-
-pub fn render_image_viewer_modal(
-    modal: &ImageViewerModal,
-    palette: &TpPalette,
-    cx: &mut Context<DesktopShell>,
-) -> AnyElement {
-    let total = modal.items.len();
-    let idx = modal.index.min(total.saturating_sub(1));
-    let Some(entry) = modal.items.get(idx) else {
-        return div().into_any_element();
-    };
-    let dl_name = entry.name.clone();
-    let dl_bytes = entry.bytes.clone();
-
-    let card = v_flex()
-        .id("chat-image-viewer-card")
-        .w(rems(56.0))
-        .max_w(px(960.0))
-        .max_h(px(760.0))
-        .rounded_xl()
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.surface)
-        .shadow_xl()
-        .overflow_hidden()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .border_b_1()
-                .border_color(palette.border)
-                .px_4()
-                .py_2p5()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(palette.text_main)
-                                .truncate()
-                                .child(entry.name.clone()),
-                        )
-                        .when(total > 1, |row| {
-                            row.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(format!("{} / {}", idx + 1, total)),
-                            )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .when(total > 1, |row| {
-                            row.child(
-                                Button::new("img-viewer-prev")
-                                    .secondary()
-                                    .label("이전")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(v) = this.chat_state.image_viewer.as_mut()
-                                            && !v.items.is_empty()
-                                        {
-                                            v.index = (v.index + v.items.len() - 1) % v.items.len();
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("img-viewer-next")
-                                    .secondary()
-                                    .label("다음")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(v) = this.chat_state.image_viewer.as_mut()
-                                            && !v.items.is_empty()
-                                        {
-                                            v.index = (v.index + 1) % v.items.len();
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new("img-viewer-download")
-                                .secondary()
-                                .label("다운로드")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.save_bytes_with_prompt(
-                                        dl_name.clone(),
-                                        dl_bytes.clone(),
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new("img-viewer-close")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Close)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.chat_state.image_viewer = None;
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(palette.background)
-                .p_4()
-                .child(
-                    img(entry.image.clone())
-                        .max_w(px(900.0))
-                        .max_h(px(640.0))
-                        .object_fit(ObjectFit::Contain),
-                ),
-        );
-
-    div()
-        .id("chat-image-viewer-backdrop")
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .p_6()
-        .bg(hsla(0.0, 0.0, 0.0, 0.65))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.chat_state.image_viewer = None;
-                cx.notify();
-            }),
-        )
-        .child(card)
         .into_any_element()
 }
 
@@ -4830,10 +4671,7 @@ mod tests {
         state.rename_busy = true;
         state.confirm_delete_conversation_id = Some("conv-1".to_string());
         state.delete_busy = true;
-        state.image_viewer = Some(ImageViewerModal {
-            items: Vec::new(),
-            index: 0,
-        });
+        state.image_viewer = Some(ImageViewerModal::new(Vec::new(), 0));
         state.attachment_notice = Some("notice".to_string());
         state.expanded_artifact_code.insert("art-1".to_string());
         state.clear_transient_ui();
@@ -5363,10 +5201,7 @@ mod tests {
         assert!(!state.can_accept_file_drop());
         state.archive_modal_open = false;
 
-        state.image_viewer = Some(ImageViewerModal {
-            items: Vec::new(),
-            index: 0,
-        });
+        state.image_viewer = Some(ImageViewerModal::new(Vec::new(), 0));
         assert!(!state.can_accept_file_drop());
         state.image_viewer = None;
 
