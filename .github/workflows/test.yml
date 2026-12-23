@@ -65,7 +65,7 @@ jobs:
         run: docker compose -f docker/compose.yaml --profile tunnel config -q
       - name: Set up Docker Buildx
         id: buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
       - name: build
         uses: docker/build-push-action@v6
         with:
@@ -137,7 +137,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Set up Docker Buildx
         id: buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
       - name: capture host user for build cache
         id: host
         run: |
