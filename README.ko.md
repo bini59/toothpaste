@@ -229,6 +229,9 @@ python3 -m ticket_pilot.docker_update_manager install
 
 Rust + GPUI 기반 네이티브 데스크톱 클라이언트(`desktop/`)로 로컬·원격 `toothpaste` 서버 여러 대에 연결해 웹 대시보드의 거의 모든 화면을 한 창에서 사용할 수 있으며, OS 네이티브 알림(딥링크), 시스템 트레이·macOS 메뉴바 상주, 단축키, 인앱 자동 업데이트를 제공합니다.
 
+> [!NOTE]
+> 현재 배포되는 데스크톱 릴리즈 바이너리(`.dmg`, `.msi`, `.zip`)는 **미서명/미공증 베타** 상태입니다. 가장 간편한 사용을 원하면 위의 **호스트 설치** 또는 **Docker 모드** 웹 대시보드를 우선 사용하고, 데스크톱 앱은 아래 안내에 따라 소스에서 직접 빌드해 사용할 수 있습니다.
+
 - **설치 (macOS Apple Silicon `arm64`)**: [GitHub Releases](https://github.com/bini59/toothpaste/releases)에서 `toothpaste-<버전>-macos-arm64.dmg`를 내려받아 `toothpaste.app`을 `Applications`로 드래그합니다.
   - 릴리즈 `.dmg`는 ad-hoc 서명(Apple 미공증) 상태이므로 처음 실행 시 앱을 우클릭 → **열기**하거나 `xattr -dr com.apple.quarantine /Applications/toothpaste.app`을 실행하세요.
 - **설치 (Windows `x64`)**: [GitHub Releases](https://github.com/bini59/toothpaste/releases)에서 `toothpaste-<버전>-windows-x64.msi`(관리자 권한 없이 `%LOCALAPPDATA%\Programs\toothpaste`에 설치 + 시작 메뉴 바로가기 생성) 또는 포터블 `toothpaste-<버전>-windows-x64.zip`을 내려받습니다.
@@ -284,6 +287,7 @@ bin/tp check --repo <name> --ref origin/main       # base 브랜치에서 검사
 | [docs/architecture.md](docs/architecture.md) | `tp tick`/`tp wake`, 티켓 단계, 핸드오프 스냅샷, `tp check`, 배포/열차, 마일스톤, 자동 정리, `tp doctor`, Gardener, 사용량 바, SQLite 스키마 |
 | [docs/operations.md](docs/operations.md) | 호스트 설치, Docker 모드, Cloudflare Tunnel, `tp mode`, `tp migrate`, Asana/GitHub/Notion 연동, `tp update`, 설정 및 전체 CLI 레퍼런스 |
 | [docs/guide.md](docs/guide.md) | 인앱 한국어 사용 설명서 (`tp guide [주제]`) |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 로컬 개발 환경, PR 전 검증 절차, 이슈/PR 기여 흐름 |
 | [SECURITY.md](SECURITY.md) | 위협 모델, 로컬/LAN/Docker 인증 경계, 시크릿 저장소, 취약점 제보 |
 
 ---
