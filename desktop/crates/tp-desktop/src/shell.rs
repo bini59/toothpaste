@@ -1868,28 +1868,33 @@ impl DesktopShell {
                 }
                 TrayAction::Navigate(target) => {
                     self.activate_main_window(window, cx);
-                    let route = match target {
-                        TrayRouteTarget::GlobalChat => NavRoute::GlobalChat {
-                            conversation_id: None,
-                        },
-                        TrayRouteTarget::Inbox => NavRoute::Inbox,
-                        TrayRouteTarget::Board => NavRoute::Board {
-                            ticket_key: None,
-                            ticket_gid: None,
-                            project_id: None,
-                        },
-                        TrayRouteTarget::Blocked => NavRoute::Blocked {
-                            project_id: None,
-                            ticket_gid: None,
-                        },
-                        TrayRouteTarget::Milestones => NavRoute::Milestones {
-                            milestone_gid: None,
-                        },
-                        TrayRouteTarget::Release => NavRoute::Release,
-                        TrayRouteTarget::Office => NavRoute::Office,
-                        TrayRouteTarget::Settings => NavRoute::Settings,
-                    };
-                    self.set_route(route, cx);
+                    match target {
+                        TrayRouteTarget::GlobalChat => self.set_route(
+                            NavRoute::GlobalChat {
+                                conversation_id: None,
+                            },
+                            cx,
+                        ),
+                        TrayRouteTarget::Inbox => self.set_route(NavRoute::Inbox, cx),
+                        TrayRouteTarget::Board => self.set_route(
+                            NavRoute::Board {
+                                ticket_key: None,
+                                ticket_gid: None,
+                                project_id: None,
+                            },
+                            cx,
+                        ),
+                        TrayRouteTarget::Blocked => self.open_blocked_ticket(None, None, cx),
+                        TrayRouteTarget::Milestones => self.set_route(
+                            NavRoute::Milestones {
+                                milestone_gid: None,
+                            },
+                            cx,
+                        ),
+                        TrayRouteTarget::Release => self.set_route(NavRoute::Release, cx),
+                        TrayRouteTarget::Office => self.open_office(cx),
+                        TrayRouteTarget::Settings => self.open_settings(cx),
+                    }
                 }
                 TrayAction::OpenProject(project_id) => {
                     self.activate_main_window(window, cx);
