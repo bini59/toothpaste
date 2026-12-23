@@ -50,7 +50,7 @@ jobs:
           if [ "$GITHUB_REF" = refs/heads/main ]; then
             echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: github.event_name == 'pull_request'
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha }}
@@ -76,7 +76,7 @@ jobs:
     env:
       SHA: ${{ needs.verify.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.SHA }}
           fetch-depth: 0
@@ -153,7 +153,7 @@ jobs:
       SHA: ${{ needs.verify.outputs.sha }}
       VERSION: ${{ needs.prepare.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.SHA }}
           persist-credentials: false
@@ -231,7 +231,7 @@ jobs:
       RUSTC_WRAPPER: sccache
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.SHA }}
           persist-credentials: false
@@ -327,7 +327,7 @@ jobs:
               Write-Warning "Failed to add Windows Defender exclusion for '$p': $_"
             }
           }
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.SHA }}
           persist-credentials: false
@@ -437,7 +437,7 @@ jobs:
       SHA: ${{ needs.verify.outputs.sha }}
       VERSION: ${{ needs.prepare.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.SHA }}
           persist-credentials: false
