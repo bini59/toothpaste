@@ -2,23 +2,21 @@ use crate::board_view::tone_to_pill;
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
-    PillTone, format_relative_time, pill_badge, server_color_badge, text_badge_size,
-    text_secondary_size,
+    HorizontalScrollRow, PillTone, format_relative_time, pill_badge, server_color_badge,
+    text_badge_size, text_secondary_size,
 };
 use chrono::{DateTime, Local};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarAxis};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    RenderOnce, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, rems,
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, rems,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::rc::Rc;
 use tp_core::{
     DashboardState, DeployRequest, DeployRule, DiffItem, PullRequest, Release, ServerProfile,
     StagingDiff, StagingDiffVerdict, Ticket, VersionBump, build_release_candidates, bump_tone,
@@ -42,71 +40,6 @@ const DIFF_TABLE_MIN_WIDTH_REMS: f32 = DIFF_COL_REPO_REMS
     + DIFF_COL_DEPLOY_REMS
     + DIFF_ROW_GAP_REMS * 4.0
     + DIFF_ROW_PX_REMS * 2.0;
-
-/// Horizontal-only scrolling wrapper for wide tables inside a vertical scroll
-/// view that does NOT intercept plain vertical mouse-wheel events.
-///
-/// `gpui-component`'s `overflow_x_scrollbar()` installs `ScrollableMask::vertical_wheel`
-/// in the capture phase, which hijacks vertical wheel events into horizontal scrolling
-/// and stops propagation before an ancestor vertical scroller can receive them.
-#[derive(IntoElement)]
-struct HorizontalScrollBox {
-    id: ElementId,
-    child: AnyElement,
-}
-
-impl HorizontalScrollBox {
-    fn new(id: impl Into<ElementId>, child: impl IntoElement) -> Self {
-        Self {
-            id: id.into(),
-            child: child.into_any_element(),
-        }
-    }
-}
-
-impl RenderOnce for HorizontalScrollBox {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let scroll_handle = window
-            .use_keyed_state((self.id.clone(), "scroll-handle"), cx, |_, _| {
-                ScrollHandle::default()
-            })
-            .read(cx)
-            .clone();
-
-        let area_id = (self.id.clone(), "area");
-        let scrollbar_id = (self.id.clone(), "scrollbar");
-
-        let scroll_area = Scrollbar::bind_scroll_parent(
-            div()
-                .id(area_id)
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .overflow_x_scroll()
-                .restrict_scroll_to_axis()
-                .track_scroll(&scroll_handle)
-                .child(self.child),
-            Rc::new(scroll_handle.clone()),
-            ScrollbarAxis::Horizontal,
-        );
-
-        div()
-            .id(self.id)
-            .relative()
-            .w_full()
-            .min_w_0()
-            .overflow_x_hidden()
-            .child(scroll_area)
-            .child(
-                div().absolute().inset_0().child(
-                    Scrollbar::horizontal(&scroll_handle)
-                        .id(scrollbar_id)
-                        .viewport_from_layout(),
-                ),
-            )
-    }
-}
 
 const MODE_HELP: &[(&str, &str)] = &[
     (
@@ -1289,8 +1222,8 @@ fn render_staging_diffs_section(
     }
 
     let table_inner = v_flex()
+        .flex_1()
         .w_full()
-        .flex_shrink_0()
         .min_w(rems(DIFF_TABLE_MIN_WIDTH_REMS))
         .child(table_header)
         .child(table_body);
@@ -1303,10 +1236,7 @@ fn render_staging_diffs_section(
         .border_color(palette.border)
         .bg(palette.surface)
         .overflow_hidden()
-        .child(HorizontalScrollBox::new(
-            "release-diffs-table-scroll",
-            table_inner,
-        ));
+        .child(HorizontalScrollRow::new("release-diffs-table-scroll").child(table_inner));
 
     v_flex()
         .w_full()
