@@ -6,6 +6,10 @@ use crate::clarify_card::{
     ClarifyTarget, ClarifyUiState, render_clarify_card, render_clarify_pending_card,
     resolve_global_clarify_mode,
 };
+use crate::context_menu::{
+    CodeBlockMenuContext, ConversationMenuTarget, TextInputTarget, build_chat_message_menu_items,
+    build_conversation_item_menu_items, with_text_input_context_menu,
+};
 use crate::shell::{
     DesktopShell, NavRoute, ProjectTab, SettingsCallback, ShellAsyncEvent, clipboard_has_image,
     extract_chat_clipboard_attachments,
@@ -22,8 +26,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, Entity, ExternalPaths, Image, InteractiveElement as _,
-    IntoElement, MouseButton, ObjectFit, ParentElement as _, PathPromptOptions, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, hsla, img,
+    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, PathPromptOptions,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div,
+    hsla, img,
     prelude::FluentBuilder as _, px, relative, rems,
 };
 use std::collections::{HashMap, HashSet};
@@ -1320,6 +1325,7 @@ impl DesktopShell {
                             target_idx = items.len();
                         }
                         items.push(ImageViewerEntry::new(
+                            att.url.clone(),
                             att.name.clone(),
                             image.clone(),
                             bytes.clone(),
@@ -1677,7 +1683,11 @@ pub fn render_global_chat_view(
                 .min_w_0()
                 .items_center()
                 .gap_2()
-                .child(div().w(rems(20.0)).child(Input::new(rename_input)))
+                .child(div().w(rems(20.0)).child(with_text_input_context_menu(
+                    TextInputTarget::GlobalChatRename,
+                    Input::new(rename_input),
+                    cx,
+                )))
                 .child(
                     Button::new("global-chat-rename-save")
                         .primary()
@@ -2321,20 +2331,24 @@ pub fn render_global_chat_view(
             })
             .when_some(draft_strip, |col, strip| col.child(strip))
             .child(
-                Textarea::new(composer_input)
-                    .w_full()
-                    .min_w_0()
-                    .max_h(px(140.))
-                    .disabled(state.sending || is_busy || state.resetting)
-                    .on_paste(move |item, _window, cx| {
-                        if !clipboard_has_image(item) {
-                            return false;
-                        }
-                        let _ = shell_weak_for_paste.update(cx, |this, cx| {
-                            this.handle_global_chat_clipboard_image_paste(item, cx);
-                        });
-                        true
-                    }),
+                with_text_input_context_menu(
+                    TextInputTarget::GlobalChatComposer,
+                    Textarea::new(composer_input)
+                        .w_full()
+                        .min_w_0()
+                        .max_h(px(140.))
+                        .disabled(state.sending || is_busy || state.resetting)
+                        .on_paste(move |item, _window, cx| {
+                            if !clipboard_has_image(item) {
+                                return false;
+                            }
+                            let _ = shell_weak_for_paste.update(cx, |this, cx| {
+                                this.handle_global_chat_clipboard_image_paste(item, cx);
+                            });
+                            true
+                        }),
+                    cx,
+                ),
             )
             .child(
                 h_flex()
@@ -2436,12 +2450,14 @@ pub fn render_global_chat_archive_modal(
     } else {
         for (idx, conv) in archived.into_iter().enumerate() {
             let cid = conv.id.clone();
+            let cid_ctx = conv.id.clone();
             let active = state.selected_id.as_deref() == Some(conv.id.as_str());
             let title = if conv.title.trim().is_empty() {
                 "제목 없는 대화".to_string()
             } else {
                 conv.title.clone()
             };
+            let title_ctx = title.clone();
             let time_label = format_relative_time(&conv.updated_at);
 
             list = list.child(
@@ -2464,6 +2480,23 @@ pub fn render_global_chat_archive_modal(
                     .hover(|s| if active { s } else { s.bg(palette.grey.s50) })
                     .px_3()
                     .py_2p5()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.open_context_menu(
+                                ev.position,
+                                build_conversation_item_menu_items(
+                                    ConversationMenuTarget::GlobalChat,
+                                    &cid_ctx,
+                                    &title_ctx,
+                                    false,
+                                ),
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_global_chat_conversation(cid.clone(), cx);
                     }))
@@ -2918,6 +2951,7 @@ fn render_user_bubble(
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
+    let raw_md = text.to_string();
     let has_text = !text.trim().is_empty();
     let att_el = render_global_message_attachments(msg_idx, attachments, state, &palette, true, cx);
 
@@ -2978,6 +3012,18 @@ fn render_user_bubble(
                 .px_4()
                 .py_2p5()
                 .text_sm()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.open_context_menu(
+                            ev.position,
+                            build_chat_message_menu_items(&raw_md, None, false, false),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
                 .when(has_text, |col| col.child(text.to_string()))
                 .when_some(att_el, |col, el| col.child(el))
                 .when_some(pending_el, |col, el| col.child(el)),
@@ -3022,6 +3068,7 @@ fn render_assistant_bubble(
         ""
     };
 
+    let raw_md_card = text.to_string();
     let mut card = v_flex()
         .min_w_0()
         .max_w(relative(CHAT_BUBBLE_MAX_WIDTH_RATIO))
@@ -3035,7 +3082,19 @@ fn render_assistant_bubble(
             palette.border
         })
         .bg(palette.surface)
-        .p_4();
+        .p_4()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.open_context_menu(
+                    ev.position,
+                    build_chat_message_menu_items(&raw_md_card, None, false, false),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        );
 
     if !body.is_empty() {
         let base_id = (msg_id.unsigned_abs() as usize).saturating_mul(100);
@@ -3057,6 +3116,8 @@ fn render_assistant_bubble(
                     let lang_label = language
                         .filter(|l| !l.trim().is_empty())
                         .unwrap_or_else(|| "code".to_string());
+                    let ctx_code = code.clone();
+                    let ctx_raw_md = text.to_string();
                     card = card.child(
                         v_flex()
                             .min_w_0()
@@ -3065,6 +3126,26 @@ fn render_assistant_bubble(
                             .border_color(palette.border)
                             .bg(palette.grey.s100)
                             .overflow_hidden()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    this.open_context_menu(
+                                        ev.position,
+                                        build_chat_message_menu_items(
+                                            &ctx_raw_md,
+                                            Some(CodeBlockMenuContext {
+                                                copy_key: None,
+                                                code: ctx_code.clone(),
+                                            }),
+                                            false,
+                                            false,
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .child(
                                 div()
                                     .px_3()
@@ -3330,6 +3411,7 @@ fn render_global_live_bubble(
         ChatStreamConnection::Fallback => PillTone::Warning,
     };
 
+    let live_raw_md = live.text.clone();
     let mut card = v_flex()
         .min_w_0()
         .max_w(relative(CHAT_BUBBLE_MAX_WIDTH_RATIO))
@@ -3339,6 +3421,18 @@ fn render_global_live_bubble(
         .border_color(palette.primary_scale.s300)
         .bg(palette.surface)
         .p_4()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.open_context_menu(
+                    ev.position,
+                    build_chat_message_menu_items(&live_raw_md, None, false, false),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
         .child(
             h_flex()
                 .w_full()

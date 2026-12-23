@@ -1,4 +1,5 @@
 use crate::board_view::tone_to_pill;
+use crate::context_menu::{TextInputTarget, with_text_input_context_menu};
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
@@ -632,7 +633,11 @@ fn render_history_pane(
                 v_flex()
                     .w_full()
                     .gap_2()
-                    .child(Textarea::new(reply_input))
+                    .child(with_text_input_context_menu(
+                        TextInputTarget::BlockedReply,
+                        Textarea::new(reply_input),
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .w_full()
@@ -1272,7 +1277,11 @@ fn render_fallback_blocked_pane(
                 v_flex()
                     .w_full()
                     .gap_2()
-                    .child(Textarea::new(reply_input))
+                    .child(with_text_input_context_menu(
+                        TextInputTarget::BlockedReply,
+                        Textarea::new(reply_input),
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .w_full()

@@ -1,4 +1,5 @@
 use crate::board_view::{filter_chip, render_ticket_card, tone_to_pill};
+use crate::context_menu::{MilestoneMenuContext, build_milestone_menu_items};
 use crate::shell::{DesktopShell, NavRoute};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
@@ -13,7 +14,7 @@ use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, div,
     prelude::FluentBuilder as _, px, relative, rems,
 };
@@ -304,6 +305,37 @@ pub fn render_milestones_view(
         }
     }
 
+    let notice_banner = shell.milestones_state.action_notice.as_ref().map(|msg| {
+        h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette.success.s200)
+            .bg(palette.success.s50)
+            .px_3p5()
+            .py_2p5()
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.success.s800)
+                    .child(msg.clone()),
+            )
+            .child(
+                Button::new("ms-list-notice-dismiss")
+                    .ghost()
+                    .small()
+                    .label("닫기")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.milestones_state.action_notice = None;
+                        cx.notify();
+                    })),
+            )
+    });
+
     v_flex()
         .flex_1()
         .min_h_0()
@@ -311,6 +343,7 @@ pub fn render_milestones_view(
         .p_6()
         .gap_4()
         .when_some(header, |col, h| col.child(h))
+        .when_some(notice_banner, |col, b| col.child(b))
         .when(show_filter_bar, |col| col.child(filter_bar))
         .child(content)
         .into_any_element()
@@ -323,6 +356,7 @@ fn render_milestone_list_card(
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let gid = m.gid.clone();
+    let gid_menu = m.gid.clone();
     v_flex()
         .id(("ms-list-card", idx))
         .cursor_pointer()
@@ -336,6 +370,30 @@ fn render_milestone_list_card(
         .bg(palette.surface)
         .p_4()
         .hover(|s| s.border_color(palette.primary))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                if let Some(dashboard) = this.dashboard_state.as_ref()
+                    && let Some(milestone) = find_milestone(dashboard, &gid_menu)
+                {
+                    let action_busy = this.milestones_state.done_busy_gid.as_deref()
+                        == Some(milestone.gid.as_str());
+                    let menu_ctx = MilestoneMenuContext::from_milestone(
+                        &milestone,
+                        dashboard,
+                        action_busy,
+                        false,
+                    );
+                    this.open_context_menu(
+                        ev.position,
+                        build_milestone_menu_items(&menu_ctx),
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            }),
+        )
         .on_click(cx.listener(move |this, _, _, cx| {
             this.set_route(
                 NavRoute::Milestones {
@@ -560,6 +618,13 @@ fn render_milestone_detail(
             .into_any_element()
     };
 
+    let summary_menu_ctx = MilestoneMenuContext::from_milestone(
+        &m,
+        dashboard,
+        ms_state.done_busy_gid.as_deref() == Some(m.gid.as_str()),
+        true,
+    );
+
     let summary_card = v_flex()
         .w_full()
         .gap_3()
@@ -568,6 +633,18 @@ fn render_milestone_detail(
         .border_color(palette.border)
         .bg(palette.surface)
         .p_5()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.open_context_menu(
+                    ev.position,
+                    build_milestone_menu_items(&summary_menu_ctx),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
         .child(
             h_flex()
                 .flex_wrap()
