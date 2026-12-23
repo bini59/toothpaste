@@ -1,4 +1,5 @@
 use crate::board_view::tone_to_pill;
+use crate::context_menu::{TextInputTarget, with_text_input_context_menu};
 use crate::shell::{DesktopShell, NavRoute};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
@@ -118,7 +119,15 @@ pub fn render_tickets_view(
         .flex_wrap()
         .items_center()
         .gap_2()
-        .child(div().w(rems(16.0)).child(Input::new(search_input)));
+        .child(
+            div()
+                .w(rems(16.0))
+                .child(with_text_input_context_menu(
+                    TextInputTarget::TicketsSearch,
+                    Input::new(search_input),
+                    cx,
+                )),
+        );
 
     for sort_mode in TicketSortMode::ALL {
         let active = state.filter.sort == sort_mode;

@@ -10,6 +10,7 @@ mod chat_view;
 mod clarify_card;
 mod command_palette;
 mod compat_banner;
+mod context_menu;
 mod gardener_view;
 mod global_chat_view;
 mod help_view;

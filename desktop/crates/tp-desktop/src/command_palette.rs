@@ -1,3 +1,4 @@
+use crate::context_menu::{TextInputTarget, with_text_input_context_menu};
 use crate::shell::DesktopShell;
 use crate::theme::TpTheme;
 use crate::ui::text_secondary_size;
@@ -253,7 +254,11 @@ pub fn render_command_palette(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(palette_input).appearance(false)),
+                        .child(with_text_input_context_menu(
+                            TextInputTarget::CommandPalette,
+                            Input::new(palette_input).appearance(false),
+                            cx,
+                        )),
                 )
                 .child(
                     div()

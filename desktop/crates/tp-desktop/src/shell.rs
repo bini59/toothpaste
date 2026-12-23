@@ -22,6 +22,11 @@ use crate::command_palette::{
 use crate::compat_banner::{
     render_app_update_banner, render_compatibility_banner, render_compatibility_modal,
 };
+use crate::context_menu::{
+    ContextMenuAction, ContextMenuItem, ContextMenuState, TextInputContextMenuCapabilities,
+    TextInputTarget, build_sidebar_project_menu_items, build_text_input_menu_items,
+    render_context_menu_overlay,
+};
 use crate::gardener_view::{
     FindingFilter, GardenerTab, GardenerViewState, RepoErrorState, create_gardener_dismiss_input,
     render_gardener_view,
@@ -62,7 +67,10 @@ use crate::webview_preview::{
     is_webview_runtime_available,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{
+    Copy as InputCopy, Cut as InputCut, InputEvent, InputState, Paste as InputPaste,
+    SelectAll as InputSelectAll, TextareaState,
+};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -70,10 +78,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity,
-    ExternalPaths, FocusHandle, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, NavigationDirection, ParentElement as _, PathPromptOptions, Pixels,
-    Render, StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification, Window,
-    div, prelude::FluentBuilder as _, px, rems,
+    ExternalPaths, FocusHandle, Focusable as _, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, NavigationDirection, ParentElement as _,
+    PathPromptOptions, Pixels, Point, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, SystemNotification, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -786,6 +794,10 @@ pub(crate) enum ShellAsyncEvent {
         profile_id: String,
         error: String,
     },
+    ChatAttachmentExternalOpenReady {
+        profile_id: String,
+        result: Result<PathBuf, String>,
+    },
     RoutinesLoaded {
         profile_id: String,
         result: Result<RoutinesResponse, String>,
@@ -1070,6 +1082,7 @@ pub struct DesktopShell {
     sidebar_collapsed: bool,
     pub(crate) switcher_open: bool,
     pub(crate) more_menu_open: bool,
+    pub(crate) context_menu: ContextMenuState,
     compat_modal_open: bool,
     dismissed_compat_keys: HashSet<String>,
     pub(crate) update_state: AppUpdateState,
@@ -1271,23 +1284,30 @@ impl DesktopShell {
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://tp.example.com 또는 http://127.0.0.1:43032")
+                .context_menu(false)
         });
-        let name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("예: 회사 서버 / 맥미니"));
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("예: 회사 서버 / 맥미니")
+                .context_menu(false)
+        });
         let board_reply_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("에이전트에게 답장을 입력하세요… (Enter 전송)")
                 .submit_on_enter(true)
+                .context_menu(false)
         });
         let blocked_reply_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("에이전트에게 답장…")
                 .submit_on_enter(false)
+                .context_menu(false)
         });
         let board_override_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("예외 승인 / 검사 무시 사유를 입력하세요…")
                 .submit_on_enter(false)
+                .context_menu(false)
         });
         let chat_composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1296,9 +1316,13 @@ impl DesktopShell {
                     crate::ui::send_shortcut_label()
                 ))
                 .submit_on_enter(true)
+                .context_menu(false)
         });
-        let chat_rename_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("대화 제목을 입력하세요"));
+        let chat_rename_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("대화 제목을 입력하세요")
+                .context_menu(false)
+        });
         let global_chat_composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder(format!(
@@ -1306,19 +1330,28 @@ impl DesktopShell {
                     crate::ui::send_shortcut_label()
                 ))
                 .submit_on_enter(true)
+                .context_menu(false)
         });
-        let global_chat_rename_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("대화 제목"));
-        let chat_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("아카이브 제목 · 내용 필터"));
+        let global_chat_rename_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("대화 제목")
+                .context_menu(false)
+        });
+        let chat_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("아카이브 제목 · 내용 필터")
+                .context_menu(false)
+        });
         let chat_memory_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("프로젝트의 핵심 결정사항, 아키텍처, 자주 참고할 규칙을 입력하세요 (최대 4,000자)…")
                 .submit_on_enter(false)
+                .context_menu(false)
         });
         let chat_fts_search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("메인 타임라인 및 이전 대화 아카이브에서 검색…")
+                .context_menu(false)
         });
         let chat_btw_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1327,13 +1360,18 @@ impl DesktopShell {
                     crate::ui::send_shortcut_label()
                 ))
                 .submit_on_enter(true)
+                .context_menu(false)
         });
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("화면, 프로젝트, 티켓(키·제목), 마일스톤, 서버 프로필 검색…")
+                .context_menu(false)
         });
-        let tickets_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("티켓 키 / 제목 검색…"));
+        let tickets_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("티켓 키 / 제목 검색…")
+                .context_menu(false)
+        });
         let dev_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("포트"));
         let routine_inputs = RoutineInputs::new(window, cx);
         let gardener_dismiss_input = create_gardener_dismiss_input(window, cx);
@@ -1350,6 +1388,13 @@ impl DesktopShell {
             cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD"));
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
+            if let Some(open) = this.context_menu.open.as_ref()
+                && open.opened_viewport != window.viewport_size()
+            {
+                this.close_context_menu(cx);
+            }
+        }));
         subscriptions.push(cx.subscribe(
             &palette_input,
             |this, entity, ev: &InputEvent, cx| {
@@ -1683,6 +1728,7 @@ impl DesktopShell {
             sidebar_collapsed: false,
             switcher_open: false,
             more_menu_open: false,
+            context_menu: ContextMenuState::default(),
             compat_modal_open: false,
             dismissed_compat_keys: HashSet::new(),
             update_state: AppUpdateState::new(),
@@ -3511,6 +3557,20 @@ impl DesktopShell {
                 self.chat_state.send_error = Some(error);
                 cx.notify();
             }
+            ShellAsyncEvent::ChatAttachmentExternalOpenReady { profile_id, result } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(path) => {
+                        cx.open_with_system(&path);
+                    }
+                    Err(err) => {
+                        self.chat_state.send_error = Some(err);
+                        cx.notify();
+                    }
+                }
+            }
             ShellAsyncEvent::RoutinesLoaded { profile_id, result } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                     return;
@@ -4735,6 +4795,7 @@ impl DesktopShell {
         self.tickets_state.reset_for_profile_switch();
         self.blocked_state.reset_for_profile_switch();
         self.palette_state.reset();
+        self.context_menu.close();
         if let Some(deleted_id) = deleted_profile_id {
             self.usage_state.remove_profile(deleted_id);
         }
@@ -5198,6 +5259,7 @@ impl DesktopShell {
     fn apply_route(&mut self, route: NavRoute, record_history: bool, cx: &mut Context<Self>) {
         self.switcher_open = false;
         self.more_menu_open = false;
+        self.context_menu.close();
         if self.route != route {
             self.needs_root_focus = true;
         }
@@ -8289,6 +8351,7 @@ impl DesktopShell {
         self.palette_state.selected_index = 0;
         self.switcher_open = false;
         self.more_menu_open = false;
+        self.context_menu.close();
         self.palette_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.focus(window, cx);
@@ -8298,6 +8361,7 @@ impl DesktopShell {
 
     pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_state.reset();
+        self.context_menu.close();
         self.palette_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
@@ -8726,6 +8790,13 @@ impl DesktopShell {
         cx.notify();
     }
 
+    pub(crate) fn close_chat_archive_modal(&mut self, cx: &mut Context<Self>) {
+        self.chat_state.archive_modal_open = false;
+        self.chat_state.renaming_conversation_id = None;
+        self.chat_state.confirm_delete_conversation_id = None;
+        cx.notify();
+    }
+
     pub(crate) fn start_chat_rename(
         &mut self,
         conversation_id: String,
@@ -8734,6 +8805,7 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) {
         self.chat_state.renaming_conversation_id = Some(conversation_id);
+        self.chat_state.confirm_delete_conversation_id = None;
         self.chat_rename_input.update(cx, |input, cx| {
             input.set_value(current_title, window, cx);
             input.focus(window, cx);
@@ -9086,6 +9158,7 @@ impl DesktopShell {
                             target_idx = items.len();
                         }
                         items.push(ImageViewerEntry {
+                            url: att.url.clone(),
                             name: att.name.clone(),
                             image: image.clone(),
                             bytes: bytes.clone(),
@@ -9486,6 +9559,288 @@ impl DesktopShell {
             }
         })
         .detach();
+    }
+
+    // ------------------------------------------------------------ Context Menu Actions
+
+    pub(crate) fn open_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        items: Vec<ContextMenuItem>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu
+            .open_at(position, window.viewport_size(), items);
+        cx.notify();
+    }
+
+    pub(crate) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.close() {
+            cx.notify();
+        }
+    }
+
+    fn text_input_capabilities_and_focus(
+        &self,
+        target: &TextInputTarget,
+        cx: &App,
+    ) -> Option<(TextInputContextMenuCapabilities, FocusHandle)> {
+        macro_rules! read_caps {
+            ($entity:expr) => {{
+                let state = $entity.read(cx);
+                let raw = state.context_menu_capabilities();
+                let caps = TextInputContextMenuCapabilities {
+                    editable: raw.is_editable(),
+                    has_selection: raw.has_selection(),
+                    has_text: !state.value().is_empty(),
+                    masked: raw.is_masked(),
+                };
+                Some((caps, state.focus_handle(cx)))
+            }};
+        }
+
+        match target {
+            TextInputTarget::ChatComposer => read_caps!(self.chat_composer_input),
+            TextInputTarget::ChatBtwComposer => read_caps!(self.chat_btw_input),
+            TextInputTarget::ChatMemory => read_caps!(self.chat_memory_input),
+            TextInputTarget::ChatRename => read_caps!(self.chat_rename_input),
+            TextInputTarget::ChatSearch => read_caps!(self.chat_search_input),
+            TextInputTarget::ChatFtsSearch => read_caps!(self.chat_fts_search_input),
+            TextInputTarget::GlobalChatComposer => read_caps!(self.global_chat_composer_input),
+            TextInputTarget::GlobalChatRename => read_caps!(self.global_chat_rename_input),
+            TextInputTarget::BoardReply => read_caps!(self.board_reply_input),
+            TextInputTarget::BoardOverride => read_caps!(self.board_override_input),
+            TextInputTarget::BlockedReply => read_caps!(self.blocked_reply_input),
+            TextInputTarget::CommandPalette => read_caps!(self.palette_input),
+            TextInputTarget::TicketsSearch => read_caps!(self.tickets_search_input),
+            TextInputTarget::ProfileUrl => read_caps!(self.url_input),
+            TextInputTarget::ProfileName => read_caps!(self.name_input),
+            TextInputTarget::ClarifyCustom {
+                target,
+                card_key,
+                q_idx,
+            } => {
+                let ui = match target {
+                    crate::clarify_card::ClarifyTarget::ProjectChat => &self.chat_state.clarify_ui,
+                    crate::clarify_card::ClarifyTarget::GlobalChat => {
+                        &self.global_chat_state.clarify_ui
+                    }
+                };
+                let (entity, _) = ui.custom_inputs.get(&(card_key.clone(), *q_idx))?;
+                read_caps!(entity)
+            }
+        }
+    }
+
+    pub(crate) fn open_text_input_context_menu(
+        &mut self,
+        target: TextInputTarget,
+        position: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((caps, _)) = self.text_input_capabilities_and_focus(&target, cx) else {
+            return;
+        };
+        let items = build_text_input_menu_items(caps, target, cfg!(target_os = "macos"));
+        self.open_context_menu(position, items, window, cx);
+    }
+
+    fn cached_attachment_bytes(&self, url: &str) -> Option<&[u8]> {
+        if let Some(CachedAttachmentImage::Ready { bytes, .. }) =
+            self.chat_state.cached_images.get(url)
+        {
+            return Some(bytes.as_slice());
+        }
+        self.chat_state.image_viewer.as_ref().and_then(|viewer| {
+            viewer
+                .items
+                .iter()
+                .find(|entry| entry.url == url)
+                .map(|entry| entry.bytes.as_slice())
+        })
+    }
+
+    pub(crate) fn copy_chat_image_to_clipboard(&mut self, url: &str, cx: &mut Context<Self>) {
+        let image = match self.chat_state.cached_images.get(url) {
+            Some(CachedAttachmentImage::Ready { image, .. }) => Some(image.clone()),
+            _ => match self.chat_state.cached_svg_previews.get(url) {
+                Some(CachedSvgPreview::Ready { image, .. }) => Some(image.clone()),
+                _ => self.chat_state.image_viewer.as_ref().and_then(|viewer| {
+                    viewer
+                        .items
+                        .iter()
+                        .find(|entry| entry.url == url)
+                        .map(|entry| entry.image.clone())
+                }),
+            },
+        };
+        if let Some(image) = image {
+            cx.write_to_clipboard(ClipboardItem::new_image(image.as_ref()));
+            self.chat_state.attachment_notice = Some("사진을 클립보드에 복사했어요.".to_string());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_chat_attachment_external(
+        &mut self,
+        url: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(bytes) = self.cached_attachment_bytes(&url) {
+            match write_temp_attachment_file(&name, bytes) {
+                Ok(path) => cx.open_with_system(&path),
+                Err(err) => {
+                    self.chat_state.send_error = Some(err);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if url.trim().is_empty() {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = match client
+                .fetch_attachment_bytes(&url, COMPOSER_MAX_FILE_BYTES as usize)
+                .await
+            {
+                Ok(bytes) => write_temp_attachment_file(&name, &bytes),
+                Err(err) => Err(format!("첨부 파일 열기 실패: {err}")),
+            };
+            let _ = tx.send(ShellAsyncEvent::ChatAttachmentExternalOpenReady {
+                profile_id,
+                result,
+            });
+        });
+    }
+
+    pub(crate) fn execute_context_menu_action(
+        &mut self,
+        action: ContextMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ContextMenuAction::CopyText { text, notice } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if let Some(msg) = notice {
+                    self.chat_state.attachment_notice = Some(msg);
+                    cx.notify();
+                }
+            }
+            ContextMenuAction::CopyCodeBlock { copy_key, code } => {
+                if let Some(key) = copy_key {
+                    self.copy_code_block(key, code, cx);
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_string(code));
+                }
+            }
+            ContextMenuAction::AskBtwFromMessage => {
+                self.open_btw_panel(window, cx);
+            }
+            ContextMenuAction::OpenImageViewer { url } => {
+                self.open_chat_image_viewer(&url, cx);
+            }
+            ContextMenuAction::CopyImageToClipboard { url } => {
+                self.copy_chat_image_to_clipboard(&url, cx);
+            }
+            ContextMenuAction::DownloadAttachment { url, name } => {
+                if let Some(bytes) = self.cached_attachment_bytes(&url) {
+                    let bytes = bytes.to_vec();
+                    self.save_bytes_with_prompt(name, bytes, cx);
+                } else if !url.trim().is_empty() {
+                    self.download_chat_attachment(url, name, cx);
+                }
+            }
+            ContextMenuAction::OpenAttachmentExternal { url, name } => {
+                self.open_chat_attachment_external(url, name, cx);
+            }
+            ContextMenuAction::OpenArtifactFullView {
+                url,
+                name,
+                kind,
+                size,
+            } => {
+                self.open_chat_artifact_full_view(url, name, kind, size, cx);
+            }
+            ContextMenuAction::OpenArtifactInBrowser {
+                url,
+                name,
+                kind,
+                size,
+            } => {
+                self.preview_chat_artifact_in_browser(url, name, kind, size, cx);
+            }
+            ContextMenuAction::RenameChatArchive {
+                conversation_id,
+                current_title,
+            } => {
+                self.start_chat_rename(conversation_id, current_title, window, cx);
+            }
+            ContextMenuAction::DeleteChatArchive { conversation_id } => {
+                self.chat_state.renaming_conversation_id = None;
+                self.chat_state.confirm_delete_conversation_id = Some(conversation_id);
+                cx.notify();
+            }
+            ContextMenuAction::RenameGlobalChat {
+                conversation_id,
+                current_title,
+            } => {
+                self.start_global_chat_rename(conversation_id, current_title, window, cx);
+            }
+            ContextMenuAction::DeleteGlobalChat { conversation_id } => {
+                self.global_chat_state.renaming_id = None;
+                self.global_chat_state.confirm_delete_id = Some(conversation_id);
+                cx.notify();
+            }
+            ContextMenuAction::OpenProjectTab { project_id, tab } => {
+                self.open_project(project_id, tab, None, cx);
+            }
+            ContextMenuAction::CopyProjectId { project_id } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(project_id));
+            }
+            ContextMenuAction::TextInputCut(target) => {
+                if let Some((_, focus_handle)) = self.text_input_capabilities_and_focus(&target, cx)
+                {
+                    window.focus(&focus_handle, cx);
+                    focus_handle.dispatch_action(&InputCut, window, cx);
+                }
+            }
+            ContextMenuAction::TextInputCopy(target) => {
+                if let Some((_, focus_handle)) = self.text_input_capabilities_and_focus(&target, cx)
+                {
+                    window.focus(&focus_handle, cx);
+                    focus_handle.dispatch_action(&InputCopy, window, cx);
+                }
+            }
+            ContextMenuAction::TextInputPaste(target) => {
+                if target == TextInputTarget::ChatComposer
+                    && let Some(item) = cx.read_from_clipboard()
+                    && self.handle_chat_clipboard_image_paste(&item, cx)
+                {
+                    return;
+                }
+                if let Some((_, focus_handle)) = self.text_input_capabilities_and_focus(&target, cx)
+                {
+                    window.focus(&focus_handle, cx);
+                    focus_handle.dispatch_action(&InputPaste, window, cx);
+                }
+            }
+            ContextMenuAction::TextInputSelectAll(target) => {
+                if let Some((_, focus_handle)) = self.text_input_capabilities_and_focus(&target, cx)
+                {
+                    window.focus(&focus_handle, cx);
+                    focus_handle.dispatch_action(&InputSelectAll, window, cx);
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------ Automations Actions
@@ -11420,13 +11775,30 @@ impl Render for DesktopShell {
         });
 
         let chat_archive_overlay = self.chat_state.archive_modal_open.then(|| {
-            render_chat_archive_modal(&self.chat_state, &self.chat_search_input, &palette, cx)
+            render_chat_archive_modal(
+                &self.chat_state,
+                &self.chat_search_input,
+                &self.chat_rename_input,
+                &palette,
+                cx,
+            )
         });
 
         let palette_overlay = self
             .palette_state
             .open
             .then(|| render_command_palette(self, &self.palette_input, window, cx));
+
+        if let Some(open) = self.context_menu.open.as_ref()
+            && open.opened_viewport != window.viewport_size()
+        {
+            self.context_menu.close();
+        }
+        let context_menu_overlay = self
+            .context_menu
+            .open
+            .as_ref()
+            .map(|menu| render_context_menu_overlay(menu, window, cx));
 
         let rem_size = window.rem_size();
 
@@ -11465,6 +11837,12 @@ impl Render for DesktopShell {
                     cx.stop_propagation();
                 }),
             )
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                if this.context_menu.is_open() && ev.keystroke.key.as_str() == "escape" {
+                    this.close_context_menu(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key.as_str() == "escape" {
                     if this.onboard_modal.is_some() {
@@ -11487,8 +11865,7 @@ impl Render for DesktopShell {
                         this.close_chat_search_modal(cx);
                         cx.stop_propagation();
                     } else if this.chat_state.archive_modal_open {
-                        this.chat_state.archive_modal_open = false;
-                        cx.notify();
+                        this.close_chat_archive_modal(cx);
                         cx.stop_propagation();
                     } else if this.chat_state.btw.open {
                         this.close_btw_panel(window, cx);
@@ -11560,6 +11937,7 @@ impl Render for DesktopShell {
                             .when_some(palette_overlay, |body, ov| body.child(ov)),
                     ),
             )
+            .when_some(context_menu_overlay, |root, ov| root.child(ov))
     }
 }
 
@@ -11855,6 +12233,7 @@ impl DesktopShell {
             } else {
                 for (idx, proj) in sorted_projects.iter().enumerate() {
                     let pid = proj.id.clone();
+                    let pid_ctx = proj.id.clone();
                     let pid_star = proj.id.clone();
                     let active = matches!(
                         &self.route,
@@ -11878,6 +12257,18 @@ impl DesktopShell {
                                 gpui_kit::transparent_black()
                             })
                             .hover(|s| if active { s } else { s.bg(palette.grey.s50) })
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    this.open_context_menu(
+                                        ev.position,
+                                        build_sidebar_project_menu_items(&pid_ctx),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .child(
                                 h_flex()
                                     .id(("sidebar-project", idx))
@@ -13551,6 +13942,43 @@ pub(crate) fn write_artifact_browser_preview_file(
     Ok(path)
 }
 
+pub(crate) fn write_temp_attachment_file(name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let input_path = std::path::Path::new(name);
+    let raw_stem = input_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment");
+    let safe_stem: String = raw_stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_ext = input_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            e.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+        })
+        .filter(|e| !e.is_empty());
+    let ts = chrono::Utc::now().timestamp_millis();
+    let filename = match safe_ext {
+        Some(ext) => format!("tp-attachment-{safe_stem}-{ts}.{ext}"),
+        None => format!("tp-attachment-{safe_stem}-{ts}"),
+    };
+    let path = std::env::temp_dir().join(filename);
+    std::fs::write(&path, bytes)
+        .map_err(|err| format!("임시 파일 생성 실패: {err}"))?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14812,6 +15240,21 @@ mod tests {
             .expect("filename");
         assert!(filename.starts_with("tp-artifact-chart_v1__svg-"));
         assert!(filename.ends_with(".html"));
+    }
+
+    #[test]
+    fn write_temp_attachment_file_sanitizes_name_and_preserves_extension() {
+        let path = write_temp_attachment_file("screen shot/1?.png", b"png-bytes")
+            .expect("should write temp attachment file");
+        let content = std::fs::read(&path).expect("should read written file");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(content, b"png-bytes");
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("filename");
+        assert!(filename.starts_with("tp-attachment-1_-"));
+        assert!(filename.ends_with(".png"));
     }
 
     #[test]
