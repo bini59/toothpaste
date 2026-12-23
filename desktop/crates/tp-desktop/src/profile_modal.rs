@@ -1,3 +1,4 @@
+use crate::context_menu::{TextInputTarget, with_text_input_context_menu};
 use crate::shell::DesktopShell;
 use crate::theme::{PROFILE_COLOR_ORDER, TpTheme, profile_color_tokens};
 use crate::ui::{PillTone, pill_badge, text_secondary_size};
@@ -310,7 +311,16 @@ pub fn render_profile_modal(
     let url_row = h_flex()
         .gap_2p5()
         .items_center()
-        .child(div().flex_1().min_w_0().child(Input::new(url_input)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(with_text_input_context_menu(
+                    TextInputTarget::ProfileUrl,
+                    Input::new(url_input),
+                    cx,
+                )),
+        )
         .child(
             Button::new("profile-modal-probe")
                 .secondary()
@@ -662,7 +672,11 @@ pub fn render_profile_modal(
                                 .text_color(palette.text_main)
                                 .child("표시 이름"),
                         )
-                        .child(Input::new(name_input)),
+                        .child(with_text_input_context_menu(
+                            TextInputTarget::ProfileName,
+                            Input::new(name_input),
+                            cx,
+                        )),
                 )
                 .child(
                     v_flex()

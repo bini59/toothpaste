@@ -2,6 +2,12 @@ use crate::clarify_card::{
     ClarifyTarget, ClarifyUiState, render_clarify_card, render_clarify_pending_card,
     resolve_project_clarify_mode,
 };
+use crate::context_menu::{
+    CodeBlockMenuContext, ConversationMenuTarget, TextInputTarget,
+    build_artifact_attachment_menu_items, build_chat_message_menu_items,
+    build_conversation_item_menu_items, build_file_attachment_menu_items,
+    build_image_attachment_menu_items, with_text_input_context_menu,
+};
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
@@ -19,7 +25,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, Context, Entity, ExternalPaths, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, MouseButton, ObjectFit, ParentElement as _, ScrollHandle,
+    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, hsla, img, point,
     prelude::FluentBuilder as _, px, relative, rems,
 };
@@ -114,6 +120,7 @@ pub fn resolve_svg_inline_display(cached: Option<&CachedSvgPreview>) -> SvgInlin
 
 #[derive(Debug, Clone)]
 pub struct ImageViewerEntry {
+    pub url: String,
     pub name: String,
     pub image: Arc<Image>,
     pub bytes: Vec<u8>,
@@ -1265,6 +1272,13 @@ fn render_btw_side_panel(
                 && !body_text.trim().is_empty()
                 && btw.promoting_message_id.is_none();
 
+            let msg_raw_md = body_text.to_string();
+            let msg_ctx_spec = MessageContextMenuSpec {
+                raw_markdown: body_text,
+                allow_btw: false,
+                btw_enabled: false,
+            };
+
             let bubble = v_flex()
                 .w_full()
                 .min_w_0()
@@ -1286,6 +1300,18 @@ fn render_btw_side_panel(
                     palette.background
                 })
                 .p_3()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.open_context_menu(
+                            ev.position,
+                            build_chat_message_menu_items(&msg_raw_md, None, false, false),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
                 .child(
                     h_flex()
                         .justify_between()
@@ -1315,6 +1341,7 @@ fn render_btw_side_panel(
                     "chat-btw-msg",
                     idx * 1000,
                     body_text,
+                    msg_ctx_spec,
                     web_url,
                     theme,
                     copied_code_block_key,
@@ -1350,6 +1377,12 @@ fn render_btw_side_panel(
     }
 
     if let Some(live) = &btw.live_turn {
+        let live_raw_md = live.text.clone();
+        let live_ctx_spec = MessageContextMenuSpec {
+            raw_markdown: &live.text,
+            allow_btw: false,
+            btw_enabled: false,
+        };
         body = body.child(
             v_flex()
                 .w_full()
@@ -1360,6 +1393,18 @@ fn render_btw_side_panel(
                 .border_color(palette.primary_scale.s200)
                 .bg(palette.background)
                 .p_3()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.open_context_menu(
+                            ev.position,
+                            build_chat_message_menu_items(&live_raw_md, None, false, false),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
                 .child(
                     h_flex()
                         .justify_between()
@@ -1422,6 +1467,7 @@ fn render_btw_side_panel(
                         "chat-btw-live-text",
                         0,
                         &live.text,
+                        live_ctx_spec,
                         web_url,
                         theme,
                         copied_code_block_key,
@@ -1506,7 +1552,11 @@ fn render_btw_side_panel(
                 .border_t_1()
                 .border_color(palette.border)
                 .bg(palette.surface)
-                .child(Textarea::new(btw_input).h(rems(4.5)))
+                .child(with_text_input_context_menu(
+                    TextInputTarget::ChatBtwComposer,
+                    Textarea::new(btw_input).h(rems(4.5)),
+                    cx,
+                ))
                 .child(
                     h_flex()
                         .justify_between()
@@ -1731,9 +1781,12 @@ pub fn render_chat_memory_modal(
                                 )
                                 .into_any_element()
                         } else {
-                            Textarea::new(memory_input)
-                                .h(rems(18.0))
-                                .into_any_element()
+                            with_text_input_context_menu(
+                                TextInputTarget::ChatMemory,
+                                Textarea::new(memory_input).h(rems(18.0)),
+                                cx,
+                            )
+                            .into_any_element()
                         })
                         .child(
                             h_flex()
@@ -2022,7 +2075,11 @@ pub fn render_chat_search_modal(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(fts_input)),
+                                .child(with_text_input_context_menu(
+                                    TextInputTarget::ChatFtsSearch,
+                                    Input::new(fts_input),
+                                    cx,
+                                )),
                         )
                         .child(
                             Button::new("chat-fts-submit")
@@ -2043,6 +2100,7 @@ pub fn render_chat_search_modal(
 pub fn render_chat_archive_modal(
     state: &ChatViewState,
     search_input: &Entity<InputState>,
+    rename_input: &Entity<InputState>,
     palette: &TpPalette,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
@@ -2110,78 +2168,204 @@ pub fn render_chat_archive_modal(
                 let idx = item_idx;
                 item_idx += 1;
                 let cid = conv.id.clone();
+                let cid_ctx = conv.id.clone();
+                let cid_del = conv.id.clone();
                 let active =
                     state.selected_conversation_id.as_deref() == Some(conv.id.as_str());
+                let is_renaming =
+                    state.renaming_conversation_id.as_deref() == Some(conv.id.as_str());
+                let is_confirming_del =
+                    state.confirm_delete_conversation_id.as_deref() == Some(conv.id.as_str());
                 let title = if conv.title.trim().is_empty() {
                     "제목 없는 대화".to_string()
                 } else {
                     conv.title.clone()
                 };
+                let title_ctx = title.clone();
                 let time_label = format_relative_time(&conv.updated_at);
+                let busy = state.rename_busy || state.delete_busy;
 
-                group_col = group_col.child(
-                    v_flex()
-                        .id(("chat-archive-item", idx))
-                        .cursor_pointer()
-                        .gap_1()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(if active {
-                            palette.primary_scale.s300
-                        } else {
-                            palette.border
-                        })
-                        .bg(if active {
-                            palette.primary_scale.s50
-                        } else {
-                            palette.background
-                        })
-                        .hover(|s| if active { s } else { s.bg(palette.grey.s50) })
-                        .px_3()
-                        .py_2p5()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.chat_state.archive_modal_open = false;
-                            this.select_chat_conversation(cid.clone(), cx);
-                            this.sync_pending_chat_composer(window, cx);
-                        }))
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .text_color(palette.text_main)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .child(time_label),
+                if is_renaming {
+                    group_col = group_col.child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(palette.primary_scale.s300)
+                            .bg(palette.primary_scale.s50)
+                            .px_3()
+                            .py_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(with_text_input_context_menu(
+                                        TextInputTarget::ChatRename,
+                                        Input::new(rename_input),
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                Button::new(("chat-archive-rename-save", idx))
+                                    .primary()
+                                    .small()
+                                    .loading(state.rename_busy)
+                                    .disabled(state.rename_busy)
+                                    .label("저장")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_chat_rename(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("chat-archive-rename-cancel", idx))
+                                    .ghost()
+                                    .small()
+                                    .disabled(state.rename_busy)
+                                    .label("취소")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.chat_state.renaming_conversation_id = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+                    continue;
+                }
+
+                let mut item = v_flex()
+                    .id(("chat-archive-item", idx))
+                    .cursor_pointer()
+                    .gap_1()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(if active {
+                        palette.primary_scale.s300
+                    } else {
+                        palette.border
+                    })
+                    .bg(if active {
+                        palette.primary_scale.s50
+                    } else {
+                        palette.background
+                    })
+                    .hover(|s| if active { s } else { s.bg(palette.grey.s50) })
+                    .px_3()
+                    .py_2p5()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.open_context_menu(
+                                ev.position,
+                                build_conversation_item_menu_items(
+                                    ConversationMenuTarget::ProjectArchive,
+                                    &cid_ctx,
+                                    &title_ctx,
+                                    busy,
                                 ),
-                        )
-                        .when_some(
-                            conv.preview
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty()),
-                            |col, prev| {
-                                col.child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .child(prev.to_string()),
-                                )
-                            },
-                        ),
-                );
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_chat_archive_modal(cx);
+                        this.select_chat_conversation(cid.clone(), cx);
+                        this.sync_pending_chat_composer(window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(palette.text_main)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(time_label),
+                            ),
+                    )
+                    .when_some(
+                        conv.preview
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                        |col, prev| {
+                            col.child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(prev.to_string()),
+                            )
+                        },
+                    );
+
+                if is_confirming_del {
+                    item = item.child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .pt_1p5()
+                            .mt_1()
+                            .border_t_1()
+                            .border_color(palette.border)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.danger.s700)
+                                    .child("이 대화를 삭제할까요?"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new(("chat-archive-del-confirm", idx))
+                                            .danger()
+                                            .xsmall()
+                                            .loading(state.delete_busy)
+                                            .disabled(state.delete_busy)
+                                            .label("삭제")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.delete_chat_conversation(cid_del.clone(), cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("chat-archive-del-cancel", idx))
+                                            .secondary()
+                                            .xsmall()
+                                            .disabled(state.delete_busy)
+                                            .label("취소")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.chat_state.confirm_delete_conversation_id =
+                                                    None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    );
+                }
+
+                group_col = group_col.child(item);
             }
 
             list = list.child(group_col);
@@ -2199,8 +2383,7 @@ pub fn render_chat_archive_modal(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
-                this.chat_state.archive_modal_open = false;
-                cx.notify();
+                this.close_chat_archive_modal(cx);
             }),
         )
         .child(
@@ -2247,8 +2430,7 @@ pub fn render_chat_archive_modal(
                                 .small()
                                 .icon(IconName::Close)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.chat_state.archive_modal_open = false;
-                                    cx.notify();
+                                    this.close_chat_archive_modal(cx);
                                 })),
                         ),
                 )
@@ -2265,7 +2447,11 @@ pub fn render_chat_archive_modal(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(search_input).small()),
+                                .child(with_text_input_context_menu(
+                                    TextInputTarget::ChatSearch,
+                                    Input::new(search_input).small(),
+                                    cx,
+                                )),
                         )
                         .when(!state.conversation_search_query.is_empty(), |row| {
                             row.child(
@@ -2908,7 +3094,8 @@ fn render_thread_pane(
         })
         .when_some(agent_picker_panel, |col, panel| col.child(panel))
         .when_some(draft_strip, |col, strip| col.child(strip))
-        .child(
+        .child(with_text_input_context_menu(
+            TextInputTarget::ChatComposer,
             Textarea::new(composer_input)
                 .h(rems(5.5))
                 .on_paste(move |item, _window, cx| {
@@ -2920,7 +3107,8 @@ fn render_thread_pane(
                     });
                     true
                 }),
-        )
+            cx,
+        ))
         .child(
             h_flex()
                 .justify_between()
@@ -3006,12 +3194,14 @@ fn render_thread_pane(
         );
 
     let active_conv_id = state.selected_conversation_id.clone();
-    let is_renaming = active_conv_id
-        .as_deref()
-        .is_some_and(|cid| state.renaming_conversation_id.as_deref() == Some(cid));
-    let is_confirming_delete = active_conv_id
-        .as_deref()
-        .is_some_and(|cid| state.confirm_delete_conversation_id.as_deref() == Some(cid));
+    let is_renaming = !state.archive_modal_open
+        && active_conv_id
+            .as_deref()
+            .is_some_and(|cid| state.renaming_conversation_id.as_deref() == Some(cid));
+    let is_confirming_delete = !state.archive_modal_open
+        && active_conv_id
+            .as_deref()
+            .is_some_and(|cid| state.confirm_delete_conversation_id.as_deref() == Some(cid));
     let cid_for_rename = active_conv_id.clone();
     let cid_for_delete = active_conv_id.clone();
     let cid_for_delete_confirm = active_conv_id.clone();
@@ -3051,7 +3241,15 @@ fn render_thread_pane(
                         .min_w_0()
                         .items_center()
                         .gap_2()
-                        .child(div().w(rems(20.0)).child(Input::new(rename_input)))
+                        .child(
+                            div()
+                                .w(rems(20.0))
+                                .child(with_text_input_context_menu(
+                                    TextInputTarget::ChatRename,
+                                    Input::new(rename_input),
+                                    cx,
+                                )),
+                        )
                         .child(
                             Button::new("chat-rename-save")
                                 .primary()
@@ -3572,6 +3770,15 @@ fn render_chat_message(
         .as_ref()
         .is_some_and(|p| !p.blocks.is_empty());
 
+    let is_assistant = msg.role == "assistant";
+    let btw_enabled = state.selected_project_id.is_some();
+    let msg_raw_md = body_text.to_string();
+    let msg_ctx_spec = MessageContextMenuSpec {
+        raw_markdown: body_text,
+        allow_btw: is_assistant,
+        btw_enabled,
+    };
+
     let mut card = v_flex()
         .min_w_0()
         .max_w(relative(CHAT_BUBBLE_MAX_WIDTH_RATIO))
@@ -3592,6 +3799,18 @@ fn render_chat_message(
             palette.surface
         })
         .p_4()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.open_context_menu(
+                    ev.position,
+                    build_chat_message_menu_items(&msg_raw_md, None, is_assistant, btw_enabled),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
         .child(
             h_flex()
                 .justify_between()
@@ -3631,6 +3850,7 @@ fn render_chat_message(
             "chat-msg",
             msg_idx * 1000,
             markdown_source,
+            msg_ctx_spec,
             web_url,
             theme,
             copied_code_block_key,
@@ -3681,6 +3901,8 @@ fn render_chat_message(
                 let tile: AnyElement = match cached {
                     Some(CachedAttachmentImage::Ready { image, .. }) => {
                         let open_url = att_url.clone();
+                        let ctx_url = att_url.clone();
+                        let ctx_name = att_name.clone();
                         v_flex()
                             .id(("chat-img-thumb", id_key))
                             .cursor_pointer()
@@ -3690,6 +3912,20 @@ fn render_chat_message(
                             .bg(palette.background)
                             .overflow_hidden()
                             .hover(|s| s.border_color(palette.primary))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    this.open_context_menu(
+                                        ev.position,
+                                        build_image_attachment_menu_items(
+                                            &ctx_url, &ctx_name, true, false,
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_chat_image_viewer(&open_url, cx);
                             }))
@@ -3711,47 +3947,83 @@ fn render_chat_message(
                             )
                             .into_any_element()
                     }
-                    Some(CachedAttachmentImage::Error(err)) => v_flex()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(palette.danger.s200)
-                        .bg(palette.danger.s50)
-                        .p_2()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.danger.s700)
-                                .child(format!("{att_name}: {err}")),
-                        )
-                        .child(
-                            Button::new(("chat-img-retry", id_key))
-                                .secondary()
-                                .label("다시 불러오기")
-                                .on_click(cx.listener({
-                                    let att_ct = att.content_type.clone();
-                                    move |this, _, _, cx| {
-                                        this.fetch_chat_image_attachment(
-                                            att_url.clone(),
-                                            att_name.clone(),
-                                            att_ct.clone(),
-                                            cx,
-                                        );
-                                    }
-                                })),
-                        )
-                        .into_any_element(),
-                    _ => div()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(palette.border)
-                        .bg(palette.background)
-                        .px_3()
-                        .py_4()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child(format!("{att_name} 불러오는 중…"))
-                        .into_any_element(),
+                    Some(CachedAttachmentImage::Error(err)) => {
+                        let ctx_url = att_url.clone();
+                        let ctx_name = att_name.clone();
+                        v_flex()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(palette.danger.s200)
+                            .bg(palette.danger.s50)
+                            .p_2()
+                            .gap_1()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    this.open_context_menu(
+                                        ev.position,
+                                        build_image_attachment_menu_items(
+                                            &ctx_url, &ctx_name, false, false,
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.danger.s700)
+                                    .child(format!("{att_name}: {err}")),
+                            )
+                            .child(
+                                Button::new(("chat-img-retry", id_key))
+                                    .secondary()
+                                    .label("다시 불러오기")
+                                    .on_click(cx.listener({
+                                        let att_ct = att.content_type.clone();
+                                        move |this, _, _, cx| {
+                                            this.fetch_chat_image_attachment(
+                                                att_url.clone(),
+                                                att_name.clone(),
+                                                att_ct.clone(),
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            )
+                            .into_any_element()
+                    }
+                    _ => {
+                        let ctx_url = att_url.clone();
+                        let ctx_name = att_name.clone();
+                        div()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.background)
+                            .px_3()
+                            .py_4()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    this.open_context_menu(
+                                        ev.position,
+                                        build_image_attachment_menu_items(
+                                            &ctx_url, &ctx_name, false, false,
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(format!("{att_name} 불러오는 중…"))
+                            .into_any_element()
+                    }
                 };
                 img_row = img_row.child(tile);
             }
@@ -3771,6 +4043,8 @@ fn render_chat_message(
                         let open_url = att_url.clone();
                         let open_name = att_name.clone();
                         let open_size = att.size;
+                        let ctx_url = att_url.clone();
+                        let ctx_name = att_name.clone();
                         let is_preview_loading = state.is_artifact_preview_loading(&att.url, None);
                         v_flex()
                             .id(("chat-svg-thumb", id_key))
@@ -3781,6 +4055,24 @@ fn render_chat_message(
                             .bg(palette.background)
                             .overflow_hidden()
                             .hover(|s| s.border_color(palette.primary))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    this.open_context_menu(
+                                        ev.position,
+                                        build_artifact_attachment_menu_items(
+                                            &ctx_url,
+                                            &ctx_name,
+                                            HtmlArtifactKind::Svg,
+                                            open_size,
+                                            true,
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_chat_artifact_full_view(
                                     open_url.clone(),
@@ -3832,17 +4124,40 @@ fn render_chat_message(
                             )
                             .into_any_element()
                     }
-                    _ => div()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(palette.border)
-                        .bg(palette.background)
-                        .px_3()
-                        .py_4()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child(format!("{att_name} 미리보기 불러오는 중…"))
-                        .into_any_element(),
+                    _ => {
+                        let ctx_url = att_url.clone();
+                        let ctx_name = att_name.clone();
+                        let open_size = att.size;
+                        div()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.background)
+                            .px_3()
+                            .py_4()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    this.open_context_menu(
+                                        ev.position,
+                                        build_artifact_attachment_menu_items(
+                                            &ctx_url,
+                                            &ctx_name,
+                                            HtmlArtifactKind::Svg,
+                                            open_size,
+                                            false,
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(format!("{att_name} 미리보기 불러오는 중…"))
+                            .into_any_element()
+                    }
                 };
                 svg_row = svg_row.child(tile);
             }
@@ -3869,6 +4184,8 @@ fn render_chat_message(
             for (f_idx, att) in other_atts.iter().enumerate() {
                 let dl_url = att.url.clone();
                 let dl_name = att.name.clone();
+                let ctx_url = att.url.clone();
+                let ctx_name = att.name.clone();
                 file_row = file_row.child(
                     h_flex()
                         .items_center()
@@ -3879,6 +4196,18 @@ fn render_chat_message(
                         .bg(palette.background)
                         .px_2p5()
                         .py_1()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                this.open_context_menu(
+                                    ev.position,
+                                    build_file_attachment_menu_items(&ctx_url, &ctx_name),
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        )
                         .child(
                             div()
                                 .text_xs()
@@ -3952,6 +4281,13 @@ fn render_html_artifact_card(
     let url_preview = att.url.clone();
     let name_preview = att.name.clone();
     let att_size = att.size;
+    let ctx_url = att.url.clone();
+    let ctx_name = att.name.clone();
+    let svg_ready = kind == HtmlArtifactKind::Svg
+        && matches!(
+            state.cached_svg_previews.get(&att.url),
+            Some(CachedSvgPreview::Ready { .. })
+        );
 
     v_flex()
         .w_full()
@@ -3960,6 +4296,20 @@ fn render_html_artifact_card(
         .border_color(palette.border)
         .bg(palette.surface)
         .overflow_hidden()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.open_context_menu(
+                    ev.position,
+                    build_artifact_attachment_menu_items(
+                        &ctx_url, &ctx_name, kind, att_size, svg_ready,
+                    ),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
         .child(
             h_flex()
                 .w_full()
@@ -4103,6 +4453,8 @@ pub fn render_image_viewer_modal(
     };
     let dl_name = entry.name.clone();
     let dl_bytes = entry.bytes.clone();
+    let ctx_url = entry.url.clone();
+    let ctx_name = entry.name.clone();
 
     let card = v_flex()
         .id("chat-image-viewer-card")
@@ -4211,6 +4563,18 @@ pub fn render_image_viewer_modal(
                 .justify_center()
                 .bg(palette.background)
                 .p_4()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.open_context_menu(
+                            ev.position,
+                            build_image_attachment_menu_items(&ctx_url, &ctx_name, true, true),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
                 .child(
                     img(entry.image.clone())
                         .max_w(px(900.0))
@@ -4255,6 +4619,13 @@ fn render_live_turn_bubble(
         ChatStreamConnection::Fallback => PillTone::Warning,
     };
 
+    let live_raw_md = live.text.clone();
+    let live_ctx_spec = MessageContextMenuSpec {
+        raw_markdown: &live.text,
+        allow_btw: false,
+        btw_enabled: false,
+    };
+
     let mut card = v_flex()
         .min_w_0()
         .max_w(relative(CHAT_BUBBLE_MAX_WIDTH_RATIO))
@@ -4264,6 +4635,18 @@ fn render_live_turn_bubble(
         .border_color(palette.primary_scale.s300)
         .bg(palette.surface)
         .p_4()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.open_context_menu(
+                    ev.position,
+                    build_chat_message_menu_items(&live_raw_md, None, false, false),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
         .child(
             h_flex()
                 .justify_between()
@@ -4363,6 +4746,7 @@ fn render_live_turn_bubble(
                 "chat-live",
                 0,
                 &clarify_parsed.display_markdown,
+                live_ctx_spec,
                 web_url,
                 theme,
                 copied_code_block_key,
@@ -4392,6 +4776,13 @@ fn render_live_turn_bubble(
         .into_any_element()
 }
 
+#[derive(Clone, Copy)]
+struct MessageContextMenuSpec<'a> {
+    raw_markdown: &'a str,
+    allow_btw: bool,
+    btw_enabled: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_markdown_body(
     mut container: gpui_kit::Div,
@@ -4399,6 +4790,7 @@ fn render_markdown_body(
     id_prefix: &'static str,
     base_id: usize,
     source: &str,
+    ctx_spec: MessageContextMenuSpec<'_>,
     web_url: Option<&str>,
     theme: &TpTheme,
     copied_code_block_key: Option<&str>,
@@ -4441,6 +4833,11 @@ fn render_markdown_body(
                 let copy_key = format!("{scope}:{id_prefix}-{elem_idx}");
                 let is_copied = copied_code_block_key == Some(copy_key.as_str());
                 let copy_text = code.clone();
+                let ctx_copy_key = copy_key.clone();
+                let ctx_code = code.clone();
+                let ctx_raw_md = ctx_spec.raw_markdown.to_string();
+                let ctx_allow_btw = ctx_spec.allow_btw;
+                let ctx_btw_enabled = ctx_spec.btw_enabled;
                 container = container.child(
                     v_flex()
                         .min_w_0()
@@ -4449,6 +4846,26 @@ fn render_markdown_body(
                         .border_color(palette.border)
                         .bg(palette.grey.s100)
                         .overflow_hidden()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                this.open_context_menu(
+                                    ev.position,
+                                    build_chat_message_menu_items(
+                                        &ctx_raw_md,
+                                        Some(CodeBlockMenuContext {
+                                            copy_key: Some(ctx_copy_key.clone()),
+                                            code: ctx_code.clone(),
+                                        }),
+                                        ctx_allow_btw,
+                                        ctx_btw_enabled,
+                                    ),
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        )
                         .child(
                             h_flex()
                                 .justify_between()

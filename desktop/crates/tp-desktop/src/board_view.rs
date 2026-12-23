@@ -1,3 +1,4 @@
+use crate::context_menu::{TextInputTarget, with_text_input_context_menu};
 use crate::shell::{DesktopShell, NavRoute, ProjectTab};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
@@ -1495,7 +1496,11 @@ pub(crate) fn render_ticket_card(
                     .border_color(palette.border)
                     .bg(palette.grey.s50)
                     .p_2p5()
-                    .child(Textarea::new(reply_input).h(rems(5.)))
+                    .child(with_text_input_context_menu(
+                        TextInputTarget::BoardReply,
+                        Textarea::new(reply_input).h(rems(5.)),
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .gap_2()
@@ -1814,7 +1819,11 @@ pub fn render_board_override_modal(
                 .text_color(palette.text_muted)
                 .child(description),
         )
-        .child(Textarea::new(reason_input).h(rems(5.5)))
+        .child(with_text_input_context_menu(
+            TextInputTarget::BoardOverride,
+            Textarea::new(reason_input).h(rems(5.5)),
+            cx,
+        ))
         .when_some(modal.error.clone(), |col, err| {
             col.child(
                 div()
