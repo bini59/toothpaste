@@ -1,3 +1,4 @@
+use crate::context_menu::build_image_attachment_menu_items;
 use crate::shell::DesktopShell;
 use crate::svg_preview::{rasterize_svg_preview, safe_svg_dimensions};
 use crate::theme::TpPalette;
@@ -92,6 +93,7 @@ pub struct ImageViewerDragState {
 
 #[derive(Debug, Clone)]
 pub struct ImageViewerEntry {
+    pub url: String,
     pub name: String,
     pub image: Arc<Image>,
     pub bytes: Vec<u8>,
@@ -99,9 +101,10 @@ pub struct ImageViewerEntry {
 }
 
 impl ImageViewerEntry {
-    pub fn new(name: String, image: Arc<Image>, bytes: Vec<u8>) -> Self {
+    pub fn new(url: String, name: String, image: Arc<Image>, bytes: Vec<u8>) -> Self {
         let natural_size = image_dimensions_from_bytes(image.format, &bytes);
         Self {
+            url,
             name,
             image,
             bytes,
@@ -655,6 +658,8 @@ pub fn render_image_viewer_modal(
     };
     let dl_name = entry.name.clone();
     let dl_bytes = entry.bytes.clone();
+    let ctx_url = entry.url.clone();
+    let ctx_name = entry.name.clone();
 
     let viewport = window.viewport_size();
     let viewport_size = ViewerSize::new(f32::from(viewport.width), f32::from(viewport.height));
@@ -934,6 +939,18 @@ pub fn render_image_viewer_modal(
                         cx.stop_propagation();
                     }),
                 )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.open_context_menu(
+                            ev.position,
+                            build_image_attachment_menu_items(&ctx_url, &ctx_name, true, true),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
                 .child(stage_bounds_tracker)
                 .child(image_el),
         );
@@ -992,7 +1009,7 @@ mod tests {
 
     fn make_entry(name: &str, format: ImageFormat, bytes: Vec<u8>) -> ImageViewerEntry {
         let image = Arc::new(Image::from_bytes(format, bytes.clone()));
-        ImageViewerEntry::new(name.to_string(), image, bytes)
+        ImageViewerEntry::new(format!("/attachments/{name}"), name.to_string(), image, bytes)
     }
 
     fn encode_test_image(w: u32, h: u32, fmt: image::ImageFormat) -> Vec<u8> {

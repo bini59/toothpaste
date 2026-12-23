@@ -2,6 +2,10 @@ use crate::clarify_card::{
     ClarifyTarget, ClarifyUiState, render_clarify_card, render_clarify_pending_card,
     resolve_global_clarify_mode,
 };
+use crate::context_menu::{
+    CodeBlockMenuContext, ConversationMenuTarget, TextInputTarget, build_chat_message_menu_items,
+    build_conversation_item_menu_items, with_text_input_context_menu,
+};
 use crate::shell::{DesktopShell, ProjectTab, SettingsCallback, ShellAsyncEvent};
 use crate::theme::TpTheme;
 use crate::ui::{PillTone, format_relative_time, pill_badge, text_badge_size, text_secondary_size};
@@ -14,8 +18,8 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div,
+    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px, relative, rems,
 };
 use std::collections::HashSet;
@@ -1318,6 +1322,7 @@ pub fn render_global_chat_view(
                 timeline_inner = timeline_inner.child(render_user_bubble(
                     msg.text.as_deref().unwrap_or(""),
                     &theme,
+                    cx,
                 ));
             } else if msg.text.is_none() {
                 if let Some(live) = state.live_turn.as_ref() {
@@ -1350,7 +1355,7 @@ pub fn render_global_chat_view(
             }
         }
         if let Some(pending_text) = state.pending_user_text.as_deref() {
-            timeline_inner = timeline_inner.child(render_user_bubble(pending_text, &theme));
+            timeline_inner = timeline_inner.child(render_user_bubble(pending_text, &theme, cx));
         }
         if is_busy
             && !messages.iter().any(|m| m.role == "assistant" && m.text.is_none())
@@ -1401,11 +1406,15 @@ pub fn render_global_chat_view(
         .bg(palette.surface)
         .child(
             div().flex_1().min_w_0().overflow_hidden().child(
-                Textarea::new(composer_input)
-                    .w_full()
-                    .min_w_0()
-                    .max_h(px(140.))
-                    .disabled(state.sending || is_busy),
+                with_text_input_context_menu(
+                    TextInputTarget::GlobalChatComposer,
+                    Textarea::new(composer_input)
+                        .w_full()
+                        .min_w_0()
+                        .max_h(px(140.))
+                        .disabled(state.sending || is_busy),
+                    cx,
+                ),
             ),
         )
         .child(if is_busy {
@@ -1519,7 +1528,16 @@ fn render_conversation_sidebar(
                         .border_color(palette.primary_scale.s300)
                         .bg(palette.primary_scale.s50)
                         .p_1p5()
-                        .child(div().flex_1().min_w_0().child(Input::new(rename_input)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(with_text_input_context_menu(
+                                    TextInputTarget::GlobalChatRename,
+                                    Input::new(rename_input),
+                                    cx,
+                                )),
+                        )
                         .child(
                             Button::new(("gchat-rename-save", idx))
                                 .primary()
@@ -1543,10 +1561,13 @@ fn render_conversation_sidebar(
             }
 
             let cid_sel = conv.id.clone();
+            let cid_ctx = conv.id.clone();
+            let title_ctx = title.clone();
             let cid_ren = conv.id.clone();
             let title_ren = title.clone();
             let cid_del_req = conv.id.clone();
             let cid_del_go = conv.id.clone();
+            let conv_busy = false;
 
             let mut item = v_flex()
                 .id(("gchat-conv-item", idx))
@@ -1567,6 +1588,23 @@ fn render_conversation_sidebar(
                 })
                 .hover(|s| if is_active { s } else { s.bg(palette.grey.s50) })
                 .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.open_context_menu(
+                            ev.position,
+                            build_conversation_item_menu_items(
+                                ConversationMenuTarget::GlobalChat,
+                                &cid_ctx,
+                                &title_ctx,
+                                conv_busy,
+                            ),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_global_chat_conversation(cid_sel.clone(), cx);
                 }))
@@ -1828,8 +1866,13 @@ fn render_empty_state(theme: &TpTheme, cx: &mut Context<DesktopShell>) -> AnyEle
         .into_any_element()
 }
 
-fn render_user_bubble(text: &str, theme: &TpTheme) -> AnyElement {
+fn render_user_bubble(
+    text: &str,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
     let palette = theme.palette;
+    let raw_md = text.to_string();
     div()
         .w_full()
         .min_w_0()
@@ -1847,6 +1890,18 @@ fn render_user_bubble(text: &str, theme: &TpTheme) -> AnyElement {
                 .px_4()
                 .py_2p5()
                 .text_sm()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.open_context_menu(
+                            ev.position,
+                            build_chat_message_menu_items(&raw_md, None, false, false),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
                 .child(text.to_string()),
         )
         .into_any_element()
@@ -1885,6 +1940,7 @@ fn render_assistant_bubble(
         ""
     };
 
+    let raw_md_card = text.to_string();
     let mut card = v_flex()
         .min_w_0()
         .max_w(relative(CHAT_BUBBLE_MAX_WIDTH_RATIO))
@@ -1898,7 +1954,19 @@ fn render_assistant_bubble(
             palette.border
         })
         .bg(palette.surface)
-        .p_4();
+        .p_4()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.open_context_menu(
+                    ev.position,
+                    build_chat_message_menu_items(&raw_md_card, None, false, false),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        );
 
     if !body.is_empty() {
         let base_id = (msg_id.unsigned_abs() as usize).saturating_mul(100);
@@ -1920,6 +1988,8 @@ fn render_assistant_bubble(
                     let lang_label = language
                         .filter(|l| !l.trim().is_empty())
                         .unwrap_or_else(|| "code".to_string());
+                    let ctx_code = code.clone();
+                    let ctx_raw_md = text.to_string();
                     card = card.child(
                         v_flex()
                             .min_w_0()
@@ -1928,6 +1998,26 @@ fn render_assistant_bubble(
                             .border_color(palette.border)
                             .bg(palette.grey.s100)
                             .overflow_hidden()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    this.open_context_menu(
+                                        ev.position,
+                                        build_chat_message_menu_items(
+                                            &ctx_raw_md,
+                                            Some(CodeBlockMenuContext {
+                                                copy_key: None,
+                                                code: ctx_code.clone(),
+                                            }),
+                                            false,
+                                            false,
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .child(
                                 div()
                                     .px_3()
@@ -2187,6 +2277,7 @@ fn render_global_live_bubble(
         ChatStreamConnection::Fallback => PillTone::Warning,
     };
 
+    let live_raw_md = live.text.clone();
     let mut card = v_flex()
         .min_w_0()
         .max_w(relative(CHAT_BUBBLE_MAX_WIDTH_RATIO))
@@ -2196,6 +2287,18 @@ fn render_global_live_bubble(
         .border_color(palette.primary_scale.s300)
         .bg(palette.surface)
         .p_4()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.open_context_menu(
+                    ev.position,
+                    build_chat_message_menu_items(&live_raw_md, None, false, false),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
         .child(
             h_flex()
                 .w_full()

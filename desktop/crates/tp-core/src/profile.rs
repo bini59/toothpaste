@@ -15,6 +15,7 @@ pub const MIN_UI_SCALE_PERCENT: u16 = 90;
 pub const MAX_UI_SCALE_PERCENT: u16 = 140;
 pub const UI_SCALE_STEP_PERCENT: u16 = 10;
 pub const DEFAULT_MINIMIZE_TO_TRAY: bool = true;
+pub const DEFAULT_ALWAYS_SHOW_TRAY_ICON: bool = true;
 pub const DEFAULT_NATIVE_NOTIFICATIONS_ENABLED: bool = true;
 
 /// Clamp and snap a UI zoom percentage to supported 10% steps (`90..=140`).
@@ -476,6 +477,8 @@ struct StoredProfilesDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     minimize_to_tray: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    always_show_tray_icon: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     native_notifications_enabled: Option<bool>,
 }
 
@@ -486,6 +489,7 @@ struct ProfileStoreState {
     ui_scale_percent: Option<u16>,
     starred_projects: BTreeMap<String, Vec<String>>,
     minimize_to_tray: Option<bool>,
+    always_show_tray_icon: Option<bool>,
     native_notifications_enabled: Option<bool>,
 }
 
@@ -816,6 +820,43 @@ impl ProfileStore {
             .map_err(|_| CoreError::Storage("profile store lock poisoned".to_string()))?;
         if guard.minimize_to_tray != stored {
             guard.minimize_to_tray = stored;
+            if stored == Some(false) && guard.always_show_tray_icon.is_none() {
+                guard.always_show_tray_icon = Some(DEFAULT_ALWAYS_SHOW_TRAY_ICON);
+            } else if stored.is_none()
+                && guard.always_show_tray_icon == Some(DEFAULT_ALWAYS_SHOW_TRAY_ICON)
+            {
+                guard.always_show_tray_icon = None;
+            }
+            persist_state(&*self.config, &guard)?;
+        }
+        Ok(enabled)
+    }
+
+    pub fn always_show_tray_icon(&self) -> bool {
+        self.state
+            .read()
+            .ok()
+            .and_then(|g| g.always_show_tray_icon)
+            .unwrap_or(DEFAULT_ALWAYS_SHOW_TRAY_ICON)
+    }
+
+    pub fn set_always_show_tray_icon(&self, enabled: bool) -> Result<bool, CoreError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| CoreError::Storage("profile store lock poisoned".to_string()))?;
+        let current = guard
+            .always_show_tray_icon
+            .unwrap_or(DEFAULT_ALWAYS_SHOW_TRAY_ICON);
+        let stored = if enabled == DEFAULT_ALWAYS_SHOW_TRAY_ICON
+            && guard.minimize_to_tray != Some(false)
+        {
+            None
+        } else {
+            Some(enabled)
+        };
+        if current != enabled || guard.always_show_tray_icon != stored {
+            guard.always_show_tray_icon = stored;
             persist_state(&*self.config, &guard)?;
         }
         Ok(enabled)
@@ -1016,14 +1057,28 @@ fn load_state_from_backend(backend: &dyn ConfigBackend) -> Result<ProfileStoreSt
         }
     }
 
+    let minimize_to_tray = doc
+        .minimize_to_tray
+        .filter(|&v| v != DEFAULT_MINIMIZE_TO_TRAY);
+    let always_show_tray_icon = match doc.always_show_tray_icon {
+        Some(v) => {
+            if v == DEFAULT_ALWAYS_SHOW_TRAY_ICON && minimize_to_tray != Some(false) {
+                None
+            } else {
+                Some(v)
+            }
+        }
+        None if minimize_to_tray == Some(false) => Some(false),
+        None => None,
+    };
+
     Ok(ProfileStoreState {
         profiles,
         active_id,
         ui_scale_percent,
         starred_projects,
-        minimize_to_tray: doc
-            .minimize_to_tray
-            .filter(|&v| v != DEFAULT_MINIMIZE_TO_TRAY),
+        minimize_to_tray,
+        always_show_tray_icon,
         native_notifications_enabled: doc
             .native_notifications_enabled
             .filter(|&v| v != DEFAULT_NATIVE_NOTIFICATIONS_ENABLED),
@@ -1038,6 +1093,7 @@ fn persist_state(backend: &dyn ConfigBackend, state: &ProfileStoreState) -> Resu
         ui_scale_percent: state.ui_scale_percent,
         starred_projects: state.starred_projects.clone(),
         minimize_to_tray: state.minimize_to_tray,
+        always_show_tray_icon: state.always_show_tray_icon,
         native_notifications_enabled: state.native_notifications_enabled,
     };
     let raw = serde_json::to_string_pretty(&doc)?;
