@@ -28,6 +28,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from typing import TypedDict
 from urllib.parse import urlsplit
 
 from .config_runtime import settings
@@ -310,8 +311,13 @@ def session_login(sid: str | None, org: str) -> str | None:
     return _session_login_by_hash(_hash(sid), org)
 
 
-def issue_file_token(ident: str, name: str, *, sid: str | None) -> dict:
-    """Issue a short-lived scoped token for GET /api/chat/file."""
+class FileToken(TypedDict):
+    token: str
+    expires_in: int
+
+
+def issue_file_token(ident: str, name: str, *, sid: str | None, scope: str = "chat") -> FileToken:
+    """Issue a short-lived scoped token for GET /api/chat/file or GET /api/global-chat/file."""
     now_ts = time.time()
     sid_hash = _hash(sid) if sid else None
     with _lock:
@@ -323,14 +329,15 @@ def issue_file_token(ident: str, name: str, *, sid: str | None) -> dict:
         _file_tokens[tok] = {
             "ident": ident,
             "name": name,
+            "scope": scope,
             "sid_hash": sid_hash,
             "exp": now_ts + FILE_TOKEN_TTL,
         }
     return {"token": tok, "expires_in": FILE_TOKEN_TTL}
 
 
-def check_file_token(tok: str | None, ident: str, name: str, org: str) -> str | None:
-    """Validate a short-lived file token against exact file (ident, name) and its backing live session."""
+def check_file_token(tok: str | None, ident: str, name: str, org: str, *, scope: str = "chat") -> str | None:
+    """Validate a short-lived file token against exact file (ident, name, scope) and its backing live session."""
     if not tok:
         return None
     now_ts = time.time()
@@ -342,7 +349,7 @@ def check_file_token(tok: str | None, ident: str, name: str, org: str) -> str | 
             del _file_tokens[tok]
             return None
         d = dict(d)
-    if d["ident"] != ident or d["name"] != name or not d["sid_hash"]:
+    if d["ident"] != ident or d["name"] != name or d.get("scope", "chat") != scope or not d["sid_hash"]:
         return None
     return _session_login_by_hash(d["sid_hash"], org)
 
