@@ -8,7 +8,7 @@ use gpui_kit::{
     ParentElement as _, Pixels, Point, SharedString, Size, StatefulInteractiveElement as _,
     Styled as _, Window, div, prelude::FluentBuilder as _, px, rems,
 };
-use tp_core::HtmlArtifactKind;
+use tp_core::{DashboardState, HtmlArtifactKind, MilestoneData, Run, Ticket, TicketCardContext};
 
 pub const CONTEXT_MENU_MARGIN_PX: f32 = 8.0;
 const CONTEXT_MENU_BASE_WIDTH_REMS: f32 = 13.75;
@@ -30,6 +30,12 @@ pub enum ContextMenuIcon {
     Board,
     Milestones,
     Settings,
+    Detail,
+    Approve,
+    Skip,
+    Unskip,
+    Folder,
+    Deploy,
 }
 
 impl ContextMenuIcon {
@@ -46,6 +52,12 @@ impl ContextMenuIcon {
             Self::Board => IconName::LayoutDashboard,
             Self::Milestones => IconName::Network,
             Self::Settings => IconName::Settings,
+            Self::Detail => IconName::Info,
+            Self::Approve => IconName::Check,
+            Self::Skip => IconName::ArrowRight,
+            Self::Unskip => IconName::RefreshCw,
+            Self::Folder => IconName::Folder,
+            Self::Deploy => IconName::ArrowUp,
         }
     }
 }
@@ -95,10 +107,52 @@ pub struct TextInputContextMenuCapabilities {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketReviewPrInfo {
+    pub pr_number: i64,
+    pub pr_url: String,
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketDetailMenuPayload {
+    pub ticket_gid: String,
+    pub ticket_key: String,
+    pub ticket_name: String,
+    pub ticket_url: String,
+    pub project_id: Option<String>,
+    pub is_blocked: bool,
+    pub review_pr: Option<TicketReviewPrInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseDeployMenuAction {
+    All {
+        repo: String,
+        source: &'static str,
+    },
+    TicketStaging {
+        ticket_gid: String,
+        pr_url: String,
+        is_preview: bool,
+    },
+    TicketDirect {
+        ticket_gid: String,
+        pr_url: String,
+    },
+    TicketPromote {
+        ticket_gid: String,
+        pr_url: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextMenuAction {
     CopyText {
         text: String,
         notice: Option<String>,
+    },
+    OpenUrl {
+        url: String,
     },
     CopyCodeBlock {
         copy_key: Option<String>,
@@ -152,6 +206,32 @@ pub enum ContextMenuAction {
     CopyProjectId {
         project_id: String,
     },
+    OpenTicketDetail(Box<TicketDetailMenuPayload>),
+    RequestApproveTicket {
+        ticket_gid: String,
+        ticket_key: String,
+    },
+    CancelApproveTicket {
+        ticket_gid: String,
+    },
+    SetTicketSkipped {
+        ticket_gid: String,
+        skip: bool,
+    },
+    RequestDropTicket {
+        ticket_gid: String,
+        ticket_key: String,
+    },
+    OpenMilestoneDetail {
+        parent_gid: String,
+    },
+    RequestMilestoneDone {
+        parent_gid: String,
+    },
+    CancelMilestoneDone {
+        parent_gid: String,
+    },
+    RequestReleaseDeploy(ReleaseDeployMenuAction),
     TextInputCut(TextInputTarget),
     TextInputCopy(TextInputTarget),
     TextInputPaste(TextInputTarget),
@@ -623,6 +703,585 @@ pub fn build_sidebar_project_menu_items(project_id: &str) -> Vec<ContextMenuItem
             },
         ),
     ]
+}
+
+fn issue_source_open_label(url: &str) -> &'static str {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("github.com/") {
+        "GitHub에서 열기"
+    } else if lower.contains("asana.com/") {
+        "Asana에서 열기"
+    } else if lower.contains("notion.so/") || lower.contains("notion.site/") {
+        "Notion에서 열기"
+    } else {
+        "브라우저에서 열기"
+    }
+}
+
+pub fn active_worktree_path(run: Option<&Run>) -> Option<String> {
+    let run = run?;
+    if matches!(run.state.as_deref(), Some("finished") | Some("abandoned")) {
+        return None;
+    }
+    run.worktree_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TicketMenuContext {
+    pub ticket_gid: String,
+    pub ticket_key: String,
+    pub ticket_name: String,
+    pub ticket_url: String,
+    pub stage: String,
+    pub pr_url: Option<String>,
+    pub review_pr: Option<TicketReviewPrInfo>,
+    pub can_approve: bool,
+    pub can_cancel_approve: bool,
+    pub can_skip: bool,
+    pub can_unskip: bool,
+    pub can_drop: bool,
+    pub is_blocked: bool,
+    pub worktree_path: Option<String>,
+    pub project_id: Option<String>,
+    pub busy: bool,
+}
+
+impl TicketMenuContext {
+    pub fn from_ticket(
+        ticket: &Ticket,
+        card_ctx: &TicketCardContext,
+        project_id: Option<String>,
+        busy: bool,
+    ) -> Self {
+        let pr_url = card_ctx
+            .latest_pr
+            .as_ref()
+            .map(|p| p.url.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let review_pr = card_ctx.latest_pr.as_ref().and_then(|pr| {
+            let url = pr.url.trim();
+            if url.is_empty() {
+                return None;
+            }
+            let summary = pr
+                .latest_review_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let has_review =
+                summary.is_some() || pr.head_ai_verdict.is_some() || pr.head_verdict.is_some();
+            has_review.then(|| TicketReviewPrInfo {
+                pr_number: pr.number,
+                pr_url: url.to_string(),
+                summary,
+            })
+        });
+
+        Self {
+            ticket_gid: ticket.gid.clone(),
+            ticket_key: ticket.key.clone(),
+            ticket_name: ticket.name.clone(),
+            ticket_url: ticket.url.clone(),
+            stage: ticket.stage.clone(),
+            pr_url,
+            review_pr,
+            can_approve: card_ctx.can_approve,
+            can_cancel_approve: card_ctx.can_cancel_approve,
+            can_skip: card_ctx.can_skip,
+            can_unskip: card_ctx.can_unskip,
+            can_drop: card_ctx.can_drop,
+            is_blocked: card_ctx.is_blocked,
+            worktree_path: active_worktree_path(card_ctx.latest_run.as_ref()),
+            project_id,
+            busy,
+        }
+    }
+}
+
+pub fn build_ticket_menu_items(ctx: &TicketMenuContext) -> Vec<ContextMenuItem> {
+    let has_key = !ctx.ticket_key.trim().is_empty();
+    let has_url = !ctx.ticket_url.trim().is_empty();
+    let mut items = vec![
+        ContextMenuItem::action(
+            "ctx-ticket-detail",
+            "상세 열기",
+            Some(ContextMenuIcon::Detail),
+            ContextMenuAction::OpenTicketDetail(Box::new(TicketDetailMenuPayload {
+                ticket_gid: ctx.ticket_gid.clone(),
+                ticket_key: ctx.ticket_key.clone(),
+                ticket_name: ctx.ticket_name.clone(),
+                ticket_url: ctx.ticket_url.clone(),
+                project_id: ctx.project_id.clone(),
+                is_blocked: ctx.is_blocked,
+                review_pr: ctx.review_pr.clone(),
+            })),
+        ),
+        ContextMenuItem::action(
+            "ctx-ticket-copy-key",
+            "티켓 키 복사",
+            Some(ContextMenuIcon::Copy),
+            ContextMenuAction::CopyText {
+                text: ctx.ticket_key.clone(),
+                notice: has_key.then(|| format!("티켓 키 {}를 복사했어요.", ctx.ticket_key)),
+            },
+        )
+        .with_disabled(!has_key),
+        ContextMenuItem::action(
+            "ctx-ticket-copy-url",
+            "이슈 URL 복사",
+            Some(ContextMenuIcon::Copy),
+            ContextMenuAction::CopyText {
+                text: ctx.ticket_url.clone(),
+                notice: Some("이슈 URL을 복사했어요.".to_string()),
+            },
+        )
+        .with_disabled(!has_url),
+    ];
+
+    if let Some(pr_url) = ctx
+        .pr_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        items.push(ContextMenuItem::action(
+            "ctx-ticket-copy-pr-url",
+            "연결된 PR URL 복사",
+            Some(ContextMenuIcon::Copy),
+            ContextMenuAction::CopyText {
+                text: pr_url.to_string(),
+                notice: Some("PR URL을 복사했어요.".to_string()),
+            },
+        ));
+    }
+
+    items.push(
+        ContextMenuItem::action(
+            "ctx-ticket-open-browser",
+            issue_source_open_label(&ctx.ticket_url),
+            Some(ContextMenuIcon::ExternalLink),
+            ContextMenuAction::OpenUrl {
+                url: ctx.ticket_url.clone(),
+            },
+        )
+        .with_disabled(!has_url),
+    );
+
+    // Status actions
+    let mut status_items = Vec::new();
+    if ctx.can_cancel_approve {
+        status_items.push(
+            ContextMenuItem::action(
+                "ctx-ticket-approve-cancel",
+                "승인 취소",
+                Some(ContextMenuIcon::Unskip),
+                ContextMenuAction::CancelApproveTicket {
+                    ticket_gid: ctx.ticket_gid.clone(),
+                },
+            )
+            .with_disabled(ctx.busy),
+        );
+    } else if ctx.stage == "reviewed" {
+        status_items.push(
+            ContextMenuItem::action(
+                "ctx-ticket-approve",
+                "승인",
+                Some(ContextMenuIcon::Approve),
+                ContextMenuAction::RequestApproveTicket {
+                    ticket_gid: ctx.ticket_gid.clone(),
+                    ticket_key: ctx.ticket_key.clone(),
+                },
+            )
+            .with_disabled(ctx.busy || !ctx.can_approve),
+        );
+    }
+
+    if ctx.can_unskip {
+        status_items.push(
+            ContextMenuItem::action(
+                "ctx-ticket-unskip",
+                "복원",
+                Some(ContextMenuIcon::Unskip),
+                ContextMenuAction::SetTicketSkipped {
+                    ticket_gid: ctx.ticket_gid.clone(),
+                    skip: false,
+                },
+            )
+            .with_disabled(ctx.busy),
+        );
+    } else if ctx.can_skip {
+        status_items.push(
+            ContextMenuItem::action(
+                "ctx-ticket-skip",
+                "건너뛰기",
+                Some(ContextMenuIcon::Skip),
+                ContextMenuAction::SetTicketSkipped {
+                    ticket_gid: ctx.ticket_gid.clone(),
+                    skip: true,
+                },
+            )
+            .with_disabled(ctx.busy),
+        );
+    }
+
+    if ctx.can_drop {
+        status_items.push(
+            ContextMenuItem::action(
+                "ctx-ticket-drop",
+                "드롭",
+                Some(ContextMenuIcon::Delete),
+                ContextMenuAction::RequestDropTicket {
+                    ticket_gid: ctx.ticket_gid.clone(),
+                    ticket_key: ctx.ticket_key.clone(),
+                },
+            )
+            .with_danger(true)
+            .with_disabled(ctx.busy),
+        );
+    }
+
+    if !status_items.is_empty() {
+        items.push(ContextMenuItem::Separator);
+        items.extend(status_items);
+    }
+
+    // Dev support actions
+    let mut dev_items = Vec::new();
+    if let Some(wt_path) = ctx
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        dev_items.push(ContextMenuItem::action(
+            "ctx-ticket-copy-worktree",
+            "워크트리 경로 복사",
+            Some(ContextMenuIcon::Folder),
+            ContextMenuAction::CopyText {
+                text: wt_path.to_string(),
+                notice: Some("워크트리 경로를 복사했어요.".to_string()),
+            },
+        ));
+    }
+    if let Some(pid) = ctx
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        dev_items.push(ContextMenuItem::action(
+            "ctx-ticket-open-chat",
+            "소속 프로젝트 채팅 열기",
+            Some(ContextMenuIcon::Chat),
+            ContextMenuAction::OpenProjectTab {
+                project_id: pid.to_string(),
+                tab: ProjectTab::Chat,
+            },
+        ));
+    }
+    if !dev_items.is_empty() {
+        items.push(ContextMenuItem::Separator);
+        items.extend(dev_items);
+    }
+
+    items
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MilestoneMenuContext {
+    pub parent_gid: String,
+    pub branch: String,
+    pub issue_url: Option<String>,
+    pub pr_links: Vec<(Option<String>, Option<i64>, String)>,
+    pub has_open_ms: bool,
+    pub is_done: bool,
+    pub busy_subtasks_count: usize,
+    pub action_busy: bool,
+    pub in_detail: bool,
+}
+
+impl MilestoneMenuContext {
+    pub fn from_milestone(
+        milestone: &MilestoneData,
+        dashboard: &DashboardState,
+        action_busy: bool,
+        in_detail: bool,
+    ) -> Self {
+        let mut pr_links = Vec::new();
+        for ms_ticket in &milestone.ms {
+            if let Some(pr) = dashboard
+                .prs
+                .iter()
+                .filter(|p| p.ticket_gid == ms_ticket.gid && !p.url.trim().is_empty())
+                .max_by_key(|p| p.number)
+            {
+                let url = pr.url.trim().to_string();
+                if !pr_links.iter().any(|(_, _, existing)| existing == &url) {
+                    let repo = (!pr.repo.trim().is_empty()).then(|| pr.repo.trim().to_string());
+                    pr_links.push((repo, Some(pr.number), url));
+                }
+            }
+        }
+        Self {
+            parent_gid: milestone.gid.clone(),
+            branch: milestone.branch.clone(),
+            issue_url: milestone
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            pr_links,
+            has_open_ms: milestone.has_open_ms,
+            is_done: milestone.done_at.is_some(),
+            busy_subtasks_count: milestone.busy_subtasks_count,
+            action_busy,
+            in_detail,
+        }
+    }
+}
+
+pub fn build_milestone_menu_items(ctx: &MilestoneMenuContext) -> Vec<ContextMenuItem> {
+    let mut items = Vec::new();
+
+    if !ctx.in_detail {
+        items.push(ContextMenuItem::action(
+            "ctx-ms-open-detail",
+            "마일스톤 열기",
+            Some(ContextMenuIcon::Milestones),
+            ContextMenuAction::OpenMilestoneDetail {
+                parent_gid: ctx.parent_gid.clone(),
+            },
+        ));
+    }
+
+    if ctx.has_open_ms {
+        if !items.is_empty() {
+            items.push(ContextMenuItem::Separator);
+        }
+        if ctx.is_done {
+            items.push(
+                ContextMenuItem::action(
+                    "ctx-ms-done-cancel",
+                    "마일스톤 완료 취소",
+                    Some(ContextMenuIcon::Unskip),
+                    ContextMenuAction::CancelMilestoneDone {
+                        parent_gid: ctx.parent_gid.clone(),
+                    },
+                )
+                .with_disabled(ctx.action_busy),
+            );
+        } else {
+            items.push(
+                ContextMenuItem::action(
+                    "ctx-ms-done",
+                    "마일스톤 작업 완료",
+                    Some(ContextMenuIcon::Approve),
+                    ContextMenuAction::RequestMilestoneDone {
+                        parent_gid: ctx.parent_gid.clone(),
+                    },
+                )
+                .with_disabled(ctx.action_busy || ctx.busy_subtasks_count > 0),
+            );
+        }
+    }
+
+    if !items.is_empty() {
+        items.push(ContextMenuItem::Separator);
+    }
+
+    let issue_url = ctx
+        .issue_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    items.push(
+        ContextMenuItem::action(
+            "ctx-ms-open-issue",
+            "마일스톤 이슈 브라우저에서 열기",
+            Some(ContextMenuIcon::ExternalLink),
+            ContextMenuAction::OpenUrl {
+                url: issue_url.unwrap_or_default().to_string(),
+            },
+        )
+        .with_disabled(issue_url.is_none()),
+    );
+
+    let multi_pr = ctx.pr_links.len() > 1;
+    for (idx, (repo, pr_num, pr_url)) in ctx.pr_links.iter().enumerate() {
+        let trimmed = pr_url.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let repo_suffix = if multi_pr {
+            repo.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let label = match pr_num {
+            Some(num) => format!("마일스톤 PR #{num}{repo_suffix} 브라우저에서 열기"),
+            None => format!("마일스톤 PR{repo_suffix} 브라우저에서 열기"),
+        };
+        items.push(ContextMenuItem::action(
+            format!("ctx-ms-open-pr-{idx}"),
+            label,
+            Some(ContextMenuIcon::ExternalLink),
+            ContextMenuAction::OpenUrl {
+                url: trimmed.to_string(),
+            },
+        ));
+    }
+
+    items.push(ContextMenuItem::Separator);
+    let branch_trimmed = ctx.branch.trim();
+    items.push(
+        ContextMenuItem::action(
+            "ctx-ms-copy-branch",
+            "마일스톤 브랜치명 복사",
+            Some(ContextMenuIcon::Copy),
+            ContextMenuAction::CopyText {
+                text: branch_trimmed.to_string(),
+                notice: (!branch_trimmed.is_empty())
+                    .then(|| format!("브랜치명 {branch_trimmed}를 복사했어요.")),
+            },
+        )
+        .with_disabled(branch_trimmed.is_empty()),
+    );
+
+    items
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseRowMenuContext {
+    pub deploy_actions: Vec<ReleaseDeployMenuAction>,
+    pub deploy_busy: bool,
+    pub diff_url: Option<String>,
+    pub pr_url: Option<String>,
+    pub pr_label: Option<String>,
+    pub commit_url: Option<String>,
+    pub commit_sha: Option<String>,
+}
+
+pub fn build_release_row_menu_items(ctx: &ReleaseRowMenuContext) -> Vec<ContextMenuItem> {
+    let mut items = Vec::new();
+
+    for (idx, action) in ctx.deploy_actions.iter().enumerate() {
+        let label = match action {
+            ReleaseDeployMenuAction::All { .. } => "staging 전체 → prod 배포 요청",
+            ReleaseDeployMenuAction::TicketStaging {
+                is_preview: false, ..
+            } => "staging 머지 배포 요청",
+            ReleaseDeployMenuAction::TicketStaging {
+                is_preview: true, ..
+            } => "프리뷰 배포 요청",
+            ReleaseDeployMenuAction::TicketDirect { .. } => "prod 직행 배포 요청",
+            ReleaseDeployMenuAction::TicketPromote { .. } => "prod 반영 배포 요청",
+        };
+        items.push(
+            ContextMenuItem::action(
+                format!("ctx-rel-deploy-{idx}"),
+                label,
+                Some(ContextMenuIcon::Deploy),
+                ContextMenuAction::RequestReleaseDeploy(action.clone()),
+            )
+            .with_disabled(ctx.deploy_busy),
+        );
+    }
+
+    let mut link_items = Vec::new();
+    if let Some(diff_url) = ctx
+        .diff_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        link_items.push(ContextMenuItem::action(
+            "ctx-rel-open-diff",
+            "staging diff 브라우저에서 열기",
+            Some(ContextMenuIcon::ExternalLink),
+            ContextMenuAction::OpenUrl {
+                url: diff_url.to_string(),
+            },
+        ));
+    }
+    if let Some(pr_url) = ctx
+        .pr_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let label = ctx
+            .pr_label
+            .clone()
+            .unwrap_or_else(|| "PR 브라우저에서 열기".to_string());
+        link_items.push(ContextMenuItem::action(
+            "ctx-rel-open-pr",
+            label,
+            Some(ContextMenuIcon::ExternalLink),
+            ContextMenuAction::OpenUrl {
+                url: pr_url.to_string(),
+            },
+        ));
+    }
+    if let Some(commit_url) = ctx
+        .commit_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        link_items.push(ContextMenuItem::action(
+            "ctx-rel-open-commit",
+            "커밋 브라우저에서 열기",
+            Some(ContextMenuIcon::ExternalLink),
+            ContextMenuAction::OpenUrl {
+                url: commit_url.to_string(),
+            },
+        ));
+    }
+
+    if !link_items.is_empty() {
+        if !items.is_empty() {
+            items.push(ContextMenuItem::Separator);
+        }
+        items.extend(link_items);
+    }
+
+    if !items.is_empty() {
+        items.push(ContextMenuItem::Separator);
+    }
+
+    let sha = ctx
+        .commit_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let short_sha: String = sha
+        .map(|s| s.chars().take(7).collect())
+        .unwrap_or_default();
+    items.push(
+        ContextMenuItem::action(
+            "ctx-rel-copy-sha",
+            "커밋 SHA 복사",
+            Some(ContextMenuIcon::Copy),
+            ContextMenuAction::CopyText {
+                text: sha.unwrap_or_default().to_string(),
+                notice: sha.map(|_| format!("커밋 SHA {short_sha}를 복사했어요.")),
+            },
+        )
+        .with_disabled(sha.is_none()),
+    );
+
+    items
 }
 
 pub fn build_text_input_menu_items(
@@ -1238,5 +1897,399 @@ mod tests {
         assert!(state.is_open());
         assert!(state.close());
         assert!(!state.is_open());
+    }
+
+    fn find_action<'a>(
+        items: &'a [ContextMenuItem],
+        target_label: &str,
+    ) -> Option<(bool, bool, &'a ContextMenuAction)> {
+        items.iter().find_map(|item| match item {
+            ContextMenuItem::Action {
+                label,
+                disabled,
+                danger,
+                action,
+                ..
+            } if label.as_ref() == target_label => Some((*disabled, *danger, action)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn ticket_menu_builder_handles_reviewed_approve_pr_worktree_and_sources() {
+        let reviewed = TicketMenuContext {
+            ticket_gid: "t-1".to_string(),
+            ticket_key: "APP-638".to_string(),
+            ticket_name: "컨텍스트 메뉴".to_string(),
+            ticket_url: "https://github.com/acme/app/issues/638".to_string(),
+            stage: "reviewed".to_string(),
+            pr_url: Some("https://github.com/acme/app/pull/700".to_string()),
+            review_pr: Some(TicketReviewPrInfo {
+                pr_number: 700,
+                pr_url: "https://github.com/acme/app/pull/700".to_string(),
+                summary: Some("LGTM".to_string()),
+            }),
+            can_approve: true,
+            can_cancel_approve: false,
+            can_skip: false,
+            can_unskip: false,
+            can_drop: true,
+            is_blocked: false,
+            worktree_path: Some("/tmp/worktrees/app/638".to_string()),
+            project_id: Some("proj-app".to_string()),
+            busy: false,
+        };
+        let items = build_ticket_menu_items(&reviewed);
+        assert_eq!(
+            action_labels(&items),
+            vec![
+                "상세 열기",
+                "티켓 키 복사",
+                "이슈 URL 복사",
+                "연결된 PR URL 복사",
+                "GitHub에서 열기",
+                "승인",
+                "드롭",
+                "워크트리 경로 복사",
+                "소속 프로젝트 채팅 열기",
+            ]
+        );
+        let (approve_disabled, _, approve_action) = find_action(&items, "승인").unwrap();
+        assert!(!approve_disabled);
+        assert!(matches!(
+            approve_action,
+            ContextMenuAction::RequestApproveTicket { ticket_gid, .. } if ticket_gid == "t-1"
+        ));
+        let (drop_disabled, drop_danger, _) = find_action(&items, "드롭").unwrap();
+        assert!(!drop_disabled);
+        assert!(drop_danger);
+
+        // Reviewed stage with can_approve == false keeps Approve visible but disabled
+        let blocked_approve = TicketMenuContext {
+            can_approve: false,
+            ticket_url: "https://app.asana.com/0/123/456".to_string(),
+            ..reviewed.clone()
+        };
+        let blocked_items = build_ticket_menu_items(&blocked_approve);
+        assert!(find_action(&blocked_items, "Asana에서 열기").is_some());
+        let (disabled, _, _) = find_action(&blocked_items, "승인").unwrap();
+        assert!(disabled);
+
+        // Approving stage swaps Approve for Cancel Approve
+        let approving = TicketMenuContext {
+            stage: "approving".to_string(),
+            can_approve: false,
+            can_cancel_approve: true,
+            ..reviewed
+        };
+        let approving_items = build_ticket_menu_items(&approving);
+        assert!(find_action(&approving_items, "승인").is_none());
+        let (cancel_disabled, _, cancel_action) = find_action(&approving_items, "승인 취소").unwrap();
+        assert!(!cancel_disabled);
+        assert!(matches!(
+            cancel_action,
+            ContextMenuAction::CancelApproveTicket { ticket_gid } if ticket_gid == "t-1"
+        ));
+    }
+
+    #[test]
+    fn ticket_menu_builder_toggles_skip_unskip_and_omits_optional_dev_items() {
+        let queued = TicketMenuContext {
+            ticket_gid: "t-2".to_string(),
+            ticket_key: "TP-2".to_string(),
+            ticket_name: "대기 티켓".to_string(),
+            ticket_url: "https://www.notion.so/workspace/page-123".to_string(),
+            stage: "queued".to_string(),
+            pr_url: None,
+            review_pr: None,
+            can_approve: false,
+            can_cancel_approve: false,
+            can_skip: true,
+            can_unskip: false,
+            can_drop: false,
+            is_blocked: false,
+            worktree_path: None,
+            project_id: None,
+            busy: false,
+        };
+        let queued_items = build_ticket_menu_items(&queued);
+        assert_eq!(
+            action_labels(&queued_items),
+            vec![
+                "상세 열기",
+                "티켓 키 복사",
+                "이슈 URL 복사",
+                "Notion에서 열기",
+                "건너뛰기",
+            ]
+        );
+        let (skip_disabled, _, skip_action) = find_action(&queued_items, "건너뛰기").unwrap();
+        assert!(!skip_disabled);
+        assert!(matches!(
+            skip_action,
+            ContextMenuAction::SetTicketSkipped {
+                ticket_gid,
+                skip: true
+            } if ticket_gid == "t-2"
+        ));
+
+        // Skipped ticket shows Unskip ("복원") and respects busy flag
+        let skipped_busy = TicketMenuContext {
+            stage: "skipped".to_string(),
+            can_skip: false,
+            can_unskip: true,
+            busy: true,
+            ..queued
+        };
+        let skipped_items = build_ticket_menu_items(&skipped_busy);
+        assert!(find_action(&skipped_items, "건너뛰기").is_none());
+        let (unskip_disabled, _, unskip_action) = find_action(&skipped_items, "복원").unwrap();
+        assert!(unskip_disabled);
+        assert!(matches!(
+            unskip_action,
+            ContextMenuAction::SetTicketSkipped {
+                ticket_gid,
+                skip: false
+            } if ticket_gid == "t-2"
+        ));
+
+        // Active vs finished/abandoned run worktree path extraction
+        let active_run = Run {
+            worktree_path: Some("/tmp/wt-active".to_string()),
+            state: Some("active".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            active_worktree_path(Some(&active_run)).as_deref(),
+            Some("/tmp/wt-active")
+        );
+        let finished_run = Run {
+            worktree_path: Some("/tmp/wt-done".to_string()),
+            state: Some("finished".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(active_worktree_path(Some(&finished_run)), None);
+        let abandoned_run = Run {
+            worktree_path: Some("/tmp/wt-abandoned".to_string()),
+            state: Some("abandoned".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(active_worktree_path(Some(&abandoned_run)), None);
+    }
+
+    #[test]
+    fn milestone_menu_builder_respects_done_busy_and_detail_states() {
+        let active_list = MilestoneMenuContext {
+            parent_gid: "ms-1".to_string(),
+            branch: "milestone/gh-acme-app-634".to_string(),
+            issue_url: Some("https://github.com/acme/app/issues/634".to_string()),
+            pr_links: vec![(
+                Some("app".to_string()),
+                Some(650),
+                "https://github.com/acme/app/pull/650".to_string(),
+            )],
+            has_open_ms: true,
+            is_done: false,
+            busy_subtasks_count: 0,
+            action_busy: false,
+            in_detail: false,
+        };
+        let list_items = build_milestone_menu_items(&active_list);
+        assert_eq!(
+            action_labels(&list_items),
+            vec![
+                "마일스톤 열기",
+                "마일스톤 작업 완료",
+                "마일스톤 이슈 브라우저에서 열기",
+                "마일스톤 PR #650 브라우저에서 열기",
+                "마일스톤 브랜치명 복사",
+            ]
+        );
+        let (done_disabled, _, done_action) =
+            find_action(&list_items, "마일스톤 작업 완료").unwrap();
+        assert!(!done_disabled);
+        assert!(matches!(
+            done_action,
+            ContextMenuAction::RequestMilestoneDone { parent_gid } if parent_gid == "ms-1"
+        ));
+
+        // Busy subtasks disable "마일스톤 작업 완료"
+        let with_busy_subtasks = MilestoneMenuContext {
+            busy_subtasks_count: 2,
+            ..active_list.clone()
+        };
+        let busy_items = build_milestone_menu_items(&with_busy_subtasks);
+        let (done_disabled, _, _) = find_action(&busy_items, "마일스톤 작업 완료").unwrap();
+        assert!(done_disabled);
+
+        // Done milestone in detail view omits "마일스톤 열기" and offers "마일스톤 완료 취소"
+        let done_detail = MilestoneMenuContext {
+            is_done: true,
+            in_detail: true,
+            ..active_list.clone()
+        };
+        let detail_items = build_milestone_menu_items(&done_detail);
+        assert_eq!(
+            action_labels(&detail_items),
+            vec![
+                "마일스톤 완료 취소",
+                "마일스톤 이슈 브라우저에서 열기",
+                "마일스톤 PR #650 브라우저에서 열기",
+                "마일스톤 브랜치명 복사",
+            ]
+        );
+        let (cancel_disabled, _, cancel_action) =
+            find_action(&detail_items, "마일스톤 완료 취소").unwrap();
+        assert!(!cancel_disabled);
+        assert!(matches!(
+            cancel_action,
+            ContextMenuAction::CancelMilestoneDone { parent_gid } if parent_gid == "ms-1"
+        ));
+
+        // Finished milestone omits done/cancel and disables missing issue URL / branch
+        let finished = MilestoneMenuContext {
+            has_open_ms: false,
+            issue_url: None,
+            pr_links: Vec::new(),
+            branch: String::new(),
+            in_detail: true,
+            ..active_list.clone()
+        };
+        let finished_items = build_milestone_menu_items(&finished);
+        assert_eq!(
+            action_labels(&finished_items),
+            vec!["마일스톤 이슈 브라우저에서 열기", "마일스톤 브랜치명 복사"]
+        );
+        assert!(find_action(&finished_items, "마일스톤 이슈 브라우저에서 열기").unwrap().0);
+        assert!(find_action(&finished_items, "마일스톤 브랜치명 복사").unwrap().0);
+
+        // Multi-repo milestone distinguishes PR labels by repo name
+        let multi_repo = MilestoneMenuContext {
+            pr_links: vec![
+                (
+                    Some("web".to_string()),
+                    Some(12),
+                    "https://github.com/acme/web/pull/12".to_string(),
+                ),
+                (
+                    Some("api".to_string()),
+                    Some(12),
+                    "https://github.com/acme/api/pull/12".to_string(),
+                ),
+            ],
+            in_detail: true,
+            ..active_list.clone()
+        };
+        let multi_items = build_milestone_menu_items(&multi_repo);
+        assert!(find_action(&multi_items, "마일스톤 PR #12 (web) 브라우저에서 열기").is_some());
+        assert!(find_action(&multi_items, "마일스톤 PR #12 (api) 브라우저에서 열기").is_some());
+    }
+
+    #[test]
+    fn release_row_menu_builder_covers_diff_ticket_history_and_commit_rows() {
+        // Staging diff card with immediate deploy, compare URL, and staging_head SHA
+        let diff_ctx = ReleaseRowMenuContext {
+            deploy_actions: vec![ReleaseDeployMenuAction::All {
+                repo: "app".to_string(),
+                source: "diff-all-ask",
+            }],
+            deploy_busy: false,
+            diff_url: Some("https://github.com/acme/app/compare/main...staging".to_string()),
+            pr_url: None,
+            pr_label: None,
+            commit_url: None,
+            commit_sha: Some("abcdef1234567890".to_string()),
+        };
+        let diff_items = build_release_row_menu_items(&diff_ctx);
+        assert_eq!(
+            action_labels(&diff_items),
+            vec![
+                "staging 전체 → prod 배포 요청",
+                "staging diff 브라우저에서 열기",
+                "커밋 SHA 복사",
+            ]
+        );
+        let (deploy_disabled, _, deploy_action) =
+            find_action(&diff_items, "staging 전체 → prod 배포 요청").unwrap();
+        assert!(!deploy_disabled);
+        assert!(matches!(
+            deploy_action,
+            ContextMenuAction::RequestReleaseDeploy(ReleaseDeployMenuAction::All { repo, .. })
+            if repo == "app"
+        ));
+        let (sha_disabled, _, sha_action) = find_action(&diff_items, "커밋 SHA 복사").unwrap();
+        assert!(!sha_disabled);
+        assert!(matches!(
+            sha_action,
+            ContextMenuAction::CopyText { text, .. } if text == "abcdef1234567890"
+        ));
+
+        // Ticket deploy candidate with staging + direct actions while busy
+        let ticket_ctx = ReleaseRowMenuContext {
+            deploy_actions: vec![
+                ReleaseDeployMenuAction::TicketStaging {
+                    ticket_gid: "t-1".to_string(),
+                    pr_url: "https://github.com/acme/app/pull/10".to_string(),
+                    is_preview: false,
+                },
+                ReleaseDeployMenuAction::TicketDirect {
+                    ticket_gid: "t-1".to_string(),
+                    pr_url: "https://github.com/acme/app/pull/10".to_string(),
+                },
+            ],
+            deploy_busy: true,
+            diff_url: Some("https://github.com/acme/app/compare/main...staging".to_string()),
+            pr_url: Some("https://github.com/acme/app/pull/10".to_string()),
+            pr_label: Some("PR #10 브라우저에서 열기".to_string()),
+            commit_url: None,
+            commit_sha: Some("1234567890abcdef".to_string()),
+        };
+        let ticket_items = build_release_row_menu_items(&ticket_ctx);
+        assert_eq!(
+            action_labels(&ticket_items),
+            vec![
+                "staging 머지 배포 요청",
+                "prod 직행 배포 요청",
+                "staging diff 브라우저에서 열기",
+                "PR #10 브라우저에서 열기",
+                "커밋 SHA 복사",
+            ]
+        );
+        assert!(find_action(&ticket_items, "staging 머지 배포 요청").unwrap().0);
+        assert!(find_action(&ticket_items, "prod 직행 배포 요청").unwrap().0);
+
+        // History row without merge_sha disables SHA copy
+        let history_no_sha = ReleaseRowMenuContext {
+            deploy_actions: Vec::new(),
+            deploy_busy: false,
+            diff_url: None,
+            pr_url: Some("https://github.com/acme/app/pull/11".to_string()),
+            pr_label: Some("배포 PR #11 브라우저에서 열기".to_string()),
+            commit_url: None,
+            commit_sha: None,
+        };
+        let hist_items = build_release_row_menu_items(&history_no_sha);
+        assert_eq!(
+            action_labels(&hist_items),
+            vec!["배포 PR #11 브라우저에서 열기", "커밋 SHA 복사"]
+        );
+        assert!(find_action(&hist_items, "커밋 SHA 복사").unwrap().0);
+
+        // Diff item commit row opens commit URL and copies SHA
+        let commit_item = ReleaseRowMenuContext {
+            deploy_actions: Vec::new(),
+            deploy_busy: false,
+            diff_url: None,
+            pr_url: None,
+            pr_label: None,
+            commit_url: Some("https://github.com/acme/app/commit/deadbeef".to_string()),
+            commit_sha: Some("deadbeef".to_string()),
+        };
+        let commit_items = build_release_row_menu_items(&commit_item);
+        assert_eq!(
+            action_labels(&commit_items),
+            vec!["커밋 브라우저에서 열기", "커밋 SHA 복사"]
+        );
+        assert!(!find_action(&commit_items, "커밋 SHA 복사").unwrap().0);
     }
 }

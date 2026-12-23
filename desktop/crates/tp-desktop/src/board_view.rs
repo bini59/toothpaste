@@ -1,4 +1,7 @@
-use crate::context_menu::{TextInputTarget, with_text_input_context_menu};
+use crate::context_menu::{
+    MilestoneMenuContext, TextInputTarget, TicketMenuContext, build_milestone_menu_items,
+    build_ticket_menu_items, with_text_input_context_menu,
+};
 use crate::shell::{DesktopShell, NavRoute, ProjectTab};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
@@ -15,7 +18,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, Context, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Rems, RenderOnce, ScrollHandle,
+    MouseButton, MouseDownEvent, ParentElement as _, Rems, RenderOnce, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, Window, div, hsla,
     prelude::FluentBuilder as _, px, relative, rems,
 };
@@ -971,6 +974,7 @@ fn render_milestone_card(
         ));
     }
 
+    let parent_gid_menu = group.parent_gid.clone();
     v_flex()
         .w_full()
         .min_w_0()
@@ -984,6 +988,30 @@ fn render_milestone_card(
         })
         .bg(palette.surface)
         .p_4()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                if let Some(dashboard) = this.dashboard_state.as_ref()
+                    && let Some(milestone) = tp_core::find_milestone(dashboard, &parent_gid_menu)
+                {
+                    let action_busy = this.milestones_state.done_busy_gid.as_deref()
+                        == Some(milestone.gid.as_str());
+                    let menu_ctx = MilestoneMenuContext::from_milestone(
+                        &milestone,
+                        dashboard,
+                        action_busy,
+                        false,
+                    );
+                    this.open_context_menu(
+                        ev.position,
+                        build_milestone_menu_items(&menu_ctx),
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            }),
+        )
         .child(top_row)
         .child(
             div()
@@ -1674,6 +1702,13 @@ pub(crate) fn render_ticket_card(
         );
     }
 
+    let ticket_menu_ctx = TicketMenuContext::from_ticket(
+        ticket,
+        &ctx,
+        resolve_ticket_project_id(dashboard, projects, ticket),
+        is_busy,
+    );
+
     v_flex()
         .w_full()
         .min_w_0()
@@ -1687,6 +1722,18 @@ pub(crate) fn render_ticket_card(
         })
         .bg(palette.surface)
         .p_4()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.open_context_menu(
+                    ev.position,
+                    build_ticket_menu_items(&ticket_menu_ctx),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
         .child(top_row)
         .child(
             div()
