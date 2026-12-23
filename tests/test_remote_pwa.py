@@ -381,6 +381,9 @@ class RemotePwaTest(unittest.TestCase):
         self.assertEqual(hdrs.get("Cache-Control"), "private, no-store")
         self.assertEqual(hdrs.get("Referrer-Policy"), "no-referrer")
         self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(hdrs.get("X-Frame-Options"), "DENY")
+        self.assertEqual(hdrs.get_all("X-Content-Type-Options"), ["nosniff"])
+        self.assertEqual(hdrs.get_all("Referrer-Policy"), ["no-referrer"])
 
         # Token is scoped to exact file & endpoint
         self.assertEqual(self.call("GET", f"/api/chat/file?id={cid}&name=other.png&ft={ft}")[0], 401)

@@ -1,24 +1,26 @@
+use crate::context_menu::{
+    MilestoneMenuContext, TextInputTarget, TicketMenuContext, build_milestone_menu_items,
+    build_ticket_menu_items, with_text_input_context_menu,
+};
 use crate::shell::{DesktopShell, NavRoute, ProjectTab};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
-    PillTone, SegmentedOption, format_relative_time, pill_badge, segmented_control,
-    server_color_badge, text_secondary_size,
+    HorizontalScrollRow, PillTone, SegmentedOption, format_relative_time, pill_badge,
+    segmented_control, server_color_badge, text_secondary_size,
 };
 use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarAxis};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Rems, RenderOnce, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, Window, div, hsla,
+    AnyElement, Context, Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, hsla,
     prelude::FluentBuilder as _, px, relative, rems,
 };
-use std::rc::Rc;
 use tp_core::{
     BoardColumnData, BoardColumnId, BoardItem, BoardMilestoneGroup, DONE_KEEP_DAYS, DashboardState,
     Project, Review, ServerProfile, StageTone, Ticket, board_hidden_done_link,
@@ -153,92 +155,6 @@ pub fn render_project_board_view(
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     render_board_inner(shell, profile, Some(project), None, None, reply_input, cx)
-}
-
-/// Horizontal-only scrolling row for kanban columns that does NOT intercept
-/// plain vertical mouse-wheel events.
-///
-/// `gpui-component`'s `overflow_x_scrollbar()` installs `ScrollableMask::vertical_wheel`
-/// in the capture phase, which hijacks vertical wheel events into horizontal scrolling
-/// and stops propagation before an ancestor vertical scroller can receive them.
-#[derive(IntoElement)]
-struct HorizontalScrollRow {
-    id: ElementId,
-    gap: Rems,
-    pb: Rems,
-    children: Vec<AnyElement>,
-}
-
-impl HorizontalScrollRow {
-    fn new(id: impl Into<ElementId>, gap: Rems, pb: Rems) -> Self {
-        Self {
-            id: id.into(),
-            gap,
-            pb,
-            children: Vec::new(),
-        }
-    }
-
-    fn child(mut self, child: impl IntoElement) -> Self {
-        self.children.push(child.into_any_element());
-        self
-    }
-}
-
-impl RenderOnce for HorizontalScrollRow {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let scroll_handle = window
-            .use_keyed_state((self.id.clone(), "scroll-handle"), cx, |_, _| {
-                ScrollHandle::default()
-            })
-            .read(cx)
-            .clone();
-
-        let area_id = (self.id.clone(), "area");
-        let content_id = (self.id.clone(), "content");
-        let scrollbar_id = (self.id.clone(), "scrollbar");
-
-        let content = h_flex()
-            .id(content_id)
-            .flex_none()
-            .w_auto()
-            .min_w_full()
-            .items_start()
-            .gap(self.gap)
-            .pb(self.pb)
-            .children(self.children);
-
-        let scroll_area = Scrollbar::bind_scroll_parent(
-            div()
-                .id(area_id)
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .overflow_x_scroll()
-                .restrict_scroll_to_axis()
-                .track_scroll(&scroll_handle)
-                .child(content),
-            Rc::new(scroll_handle.clone()),
-            ScrollbarAxis::Horizontal,
-        );
-
-        div()
-            .id(self.id)
-            .relative()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .overflow_x_hidden()
-            .child(scroll_area)
-            .child(
-                div().absolute().inset_0().child(
-                    Scrollbar::horizontal(&scroll_handle)
-                        .id(scrollbar_id)
-                        .viewport_from_layout(),
-                ),
-            )
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -506,8 +422,9 @@ fn render_board_inner(
         let lanes = build_board_project_lanes(&snapshot);
         let mut lanes_col = v_flex().w_full().flex_shrink_0().gap_5().pb_4();
         for (lane_idx, lane) in lanes.iter().enumerate() {
-            let mut lane_row =
-                HorizontalScrollRow::new(("board-lane-cols", lane_idx), rems(0.875), rems(0.5));
+            let mut lane_row = HorizontalScrollRow::new(("board-lane-cols", lane_idx))
+                .gap(rems(0.875))
+                .pb(rems(0.5));
             for (col_idx, col) in lane.columns.iter().enumerate() {
                 lane_row = lane_row.child(render_board_column(
                     lane_idx * 100 + col_idx,
@@ -554,8 +471,9 @@ fn render_board_inner(
         }
         lanes_col.into_any_element()
     } else {
-        let mut columns_row =
-            HorizontalScrollRow::new("board-columns-scroll", rems(0.875), rems(0.75));
+        let mut columns_row = HorizontalScrollRow::new("board-columns-scroll")
+            .gap(rems(0.875))
+            .pb(rems(0.75));
 
         for (col_idx, col) in snapshot.columns.iter().enumerate() {
             columns_row = columns_row.child(render_board_column(
@@ -970,6 +888,7 @@ fn render_milestone_card(
         ));
     }
 
+    let parent_gid_menu = group.parent_gid.clone();
     v_flex()
         .w_full()
         .min_w_0()
@@ -983,6 +902,30 @@ fn render_milestone_card(
         })
         .bg(palette.surface)
         .p_4()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                if let Some(dashboard) = this.dashboard_state.as_ref()
+                    && let Some(milestone) = tp_core::find_milestone(dashboard, &parent_gid_menu)
+                {
+                    let action_busy = this.milestones_state.done_busy_gid.as_deref()
+                        == Some(milestone.gid.as_str());
+                    let menu_ctx = MilestoneMenuContext::from_milestone(
+                        &milestone,
+                        dashboard,
+                        action_busy,
+                        false,
+                    );
+                    this.open_context_menu(
+                        ev.position,
+                        build_milestone_menu_items(&menu_ctx),
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            }),
+        )
         .child(top_row)
         .child(
             div()
@@ -1495,7 +1438,11 @@ pub(crate) fn render_ticket_card(
                     .border_color(palette.border)
                     .bg(palette.grey.s50)
                     .p_2p5()
-                    .child(Textarea::new(reply_input).h(rems(5.)))
+                    .child(with_text_input_context_menu(
+                        TextInputTarget::BoardReply,
+                        Textarea::new(reply_input).h(rems(5.)),
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .gap_2()
@@ -1669,6 +1616,13 @@ pub(crate) fn render_ticket_card(
         );
     }
 
+    let ticket_menu_ctx = TicketMenuContext::from_ticket(
+        ticket,
+        &ctx,
+        resolve_ticket_project_id(dashboard, projects, ticket),
+        is_busy,
+    );
+
     v_flex()
         .w_full()
         .min_w_0()
@@ -1682,6 +1636,18 @@ pub(crate) fn render_ticket_card(
         })
         .bg(palette.surface)
         .p_4()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.open_context_menu(
+                    ev.position,
+                    build_ticket_menu_items(&ticket_menu_ctx),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
         .child(top_row)
         .child(
             div()
@@ -1814,7 +1780,11 @@ pub fn render_board_override_modal(
                 .text_color(palette.text_muted)
                 .child(description),
         )
-        .child(Textarea::new(reason_input).h(rems(5.5)))
+        .child(with_text_input_context_menu(
+            TextInputTarget::BoardOverride,
+            Textarea::new(reason_input).h(rems(5.5)),
+            cx,
+        ))
         .when_some(modal.error.clone(), |col, err| {
             col.child(
                 div()

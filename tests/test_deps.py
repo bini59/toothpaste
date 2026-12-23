@@ -17,7 +17,7 @@ RULES = {"20_Docs": {"modes": ["staging", "direct"], "staging": {"branch": "dev"
                       "prod": {"branch": "main", "workflow": "deploy.yml"}},
          "30_Api": {"train": True, "modes": ["staging"], "staging": {"branch": "staging"}, "prod": {"branch": "main"}},
          "31_Web": {"train": True, "modes": ["staging"], "staging": {"branch": "staging"}, "prod": {"branch": "main"}},
-         "32_Ticket_pilot": {"modes": ["staging"], "staging": {"branch": "main"}, "prod": {"branch": "main"}}}
+         "ticket-pilot": {"modes": ["staging"], "staging": {"branch": "main"}, "prod": {"branch": "main"}}}
 
 
 class DepsTest(unittest.TestCase):
@@ -26,7 +26,7 @@ class DepsTest(unittest.TestCase):
         self.con.row_factory = sqlite3.Row
         self.con.executescript(schema.SCHEMA)
         storage_db._migrate(self.con)
-        self.con.execute("INSERT INTO repos(name) VALUES ('20_Docs'), ('32_Ticket_pilot')")
+        self.con.execute("INSERT INTO repos(name) VALUES ('20_Docs'), ('ticket-pilot')")
         config_io.write_config(self.con, {"settings": {"deploy": {"repos": RULES}}, "project_map": {}})
         self.p = mock.patch.object(config_runtime, "_config_con", lambda: self.con)
         self.p.start()
@@ -69,9 +69,9 @@ class DepsTest(unittest.TestCase):
         self.assertEqual(self.stage("B"), "waiting_dep")
 
     def test_dep_other_repo(self):
-        self.ticket("A", repo="32_Ticket_pilot")
+        self.ticket("A", repo="ticket-pilot")
         self.ticket("B", ["A"])
-        self.pr("A", "MERGED", repo="32_Ticket_pilot")
+        self.pr("A", "MERGED", repo="ticket-pilot")
         self.assertEqual(self.stage("B"), "waiting_dep")
 
     def test_dep_merged_into_other_branch(self):
@@ -85,9 +85,9 @@ class DepsTest(unittest.TestCase):
         self.assertEqual(self.stage("B"), "waiting_dep")
 
     def test_no_feature_base_repo_waits_for_asana(self):
-        self.ticket("A", repo="32_Ticket_pilot")
-        self.ticket("B", ["A"], repo="32_Ticket_pilot")
-        self.pr("A", "MERGED", base="main", repo="32_Ticket_pilot")
+        self.ticket("A", repo="ticket-pilot")
+        self.ticket("B", ["A"], repo="ticket-pilot")
+        self.pr("A", "MERGED", base="main", repo="ticket-pilot")
         self.assertEqual(self.stage("B"), "waiting_dep")
 
     def test_blocked_agent_with_unreviewed_pr(self):

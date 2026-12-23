@@ -2,15 +2,19 @@
 
 extern crate gpui_kit as gpui;
 
+mod app_menu;
 mod automations_view;
 mod blocked_view;
 mod board_view;
 mod chat_view;
+mod clarify_card;
 mod command_palette;
 mod compat_banner;
+mod context_menu;
 mod gardener_view;
 mod global_chat_view;
 mod help_view;
+mod image_viewer;
 mod inbox_view;
 mod milestones_view;
 mod model_eval_view;
@@ -33,6 +37,7 @@ mod ui;
 mod usage_card;
 mod webview_preview;
 
+use crate::app_menu::{app_menu_key_bindings, register_global_menu_actions};
 use crate::shell::{
     DESKTOP_SHELL_KEY_CONTEXT, DesktopShell, NavigateBack, NavigateForward, OpenCommandPalette,
     PasteChatClipboard, SwitchProfile1, SwitchProfile2, SwitchProfile3, SwitchProfile4,
@@ -181,6 +186,7 @@ fn main() {
     app.run(move |cx| {
         gpui_kit::init(cx);
         cx.set_app_identity("dev.toothpaste.desktop", "toothpaste");
+        cx.bind_keys(app_menu_key_bindings());
         cx.bind_keys(zoom_key_bindings());
         cx.bind_keys(command_palette_key_bindings());
         cx.bind_keys(chat_paste_key_bindings());
@@ -198,19 +204,9 @@ fn main() {
                 Some(window),
                 cx,
             );
+            let main_window = window.window_handle();
             let shell = cx.new(|cx| DesktopShell::new(window, cx));
-            let back_shell = shell.downgrade();
-            cx.on_action(move |_: &NavigateBack, cx| {
-                let _ = back_shell.update(cx, |this, cx| {
-                    this.navigate_back_from_global_action(cx);
-                });
-            });
-            let forward_shell = shell.downgrade();
-            cx.on_action(move |_: &NavigateForward, cx| {
-                let _ = forward_shell.update(cx, |this, cx| {
-                    this.navigate_forward_from_global_action(cx);
-                });
-            });
+            register_global_menu_actions(&shell, main_window, cx);
             shell
         })
         .detach_and_log_err(cx);

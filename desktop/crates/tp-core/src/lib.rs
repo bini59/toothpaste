@@ -2,6 +2,7 @@ pub mod automations;
 pub mod board;
 pub mod capabilities;
 pub mod chat;
+pub mod clarify;
 pub mod client;
 pub mod error;
 pub mod gardener;
@@ -77,6 +78,12 @@ pub use chat::{
     merge_latest_thread, merge_older_thread_page, new_chat_repo_path_ok, parse_btw_command,
     parse_markdown_segments, parse_search_snippet_highlights, plan_chat_thread_sync,
     project_supports_new_chat_repo_picker, resolve_new_chat_repo, validate_draft_attachments,
+};
+pub use clarify::{
+    ClarifyBlock, ClarifyOption, ClarifyQuestion, ClarifyQuestionSelection, ClarifySelectionState,
+    DEFAULT_CLARIFY_TITLE, MAX_CLARIFY_OPTIONS, MAX_CLARIFY_QUESTIONS, MIN_CLARIFY_OPTIONS,
+    MIN_CLARIFY_QUESTIONS, ParsedClarifyMarkdown, format_clarify_answers, parse_clarify_blocks,
+    parse_clarify_blocks_with_streaming, parse_clarify_object,
 };
 pub use client::TpClient;
 pub use error::CoreError;
@@ -156,15 +163,16 @@ pub use notifications::{
 };
 pub use global_chat::{
     GLOBAL_CHAT_EXAMPLES, GLOBAL_CHAT_MAX_TEXT, GlobalChatChatResponse, GlobalChatConversation,
-    GlobalChatConversationsResponse, GlobalChatDeleteResponse, GlobalChatMessage,
-    GlobalChatMessagesResponse, GlobalChatNewResponse, GlobalChatSendResponse,
-    GlobalChatStreamDone, GlobalChatStreamEvent, GlobalChatStreamReady, ParsedGlobalChatMarkdown,
-    ParsedProjectDraftBlock, ProjectDraft, ProjectDraftCreateRepo, ProjectDraftRepo,
-    ProjectDraftSummary, apply_done_to_global_thread, apply_global_stream_event_to_live_turn,
-    canonical_draft_key, extract_latest_project_draft, parse_project_draft_blocks,
-    parse_project_draft_object, resolve_deleted_global_conversation_fallback,
-    resolve_draft_create_repo_spec, resolve_global_draft, summarize_project_draft,
-    upsert_global_conversation,
+    GlobalChatConversationsResponse, GlobalChatDeleteResponse, GlobalChatMainResponse,
+    GlobalChatMessage, GlobalChatMessagesResponse, GlobalChatNewResponse,
+    GlobalChatResetResponse, GlobalChatSendResponse, GlobalChatStreamDone, GlobalChatStreamEvent,
+    GlobalChatStreamReady, ParsedGlobalChatMarkdown, ParsedProjectDraftBlock, ProjectDraft,
+    ProjectDraftCreateRepo, ProjectDraftRepo, ProjectDraftSummary, apply_done_to_global_thread,
+    apply_global_stream_event_to_live_turn, archived_global_conversations, canonical_draft_key,
+    extract_latest_project_draft, filter_archived_global_conversations, main_global_conversation,
+    parse_global_chat_file_params, parse_project_draft_blocks, parse_project_draft_object,
+    resolve_deleted_global_conversation_fallback, resolve_draft_create_repo_spec,
+    resolve_global_draft, summarize_project_draft, upsert_global_conversation,
 };
 pub use onboard::{
     ConfigUpdateItem, MAX_CREATE_REPO_DESCRIPTION_LEN, MAX_CREATE_REPO_NAME_LEN,
@@ -203,12 +211,12 @@ pub use release::{
 };
 pub use request_slot::{RequestSeq, RequestSlot, RequestToken};
 pub use profile::{
-    ApiClientConfig, ConfigBackend, DEFAULT_KEYRING_SERVICE, DEFAULT_MINIMIZE_TO_TRAY,
-    DEFAULT_NATIVE_NOTIFICATIONS_ENABLED, DEFAULT_UI_SCALE_PERCENT, FileConfigBackend,
-    FileTokenStore, KeyringTokenStore, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT,
-    MemoryConfigBackend, MemoryTokenStore, ProfileColor, ProfileStore, ServerProfile, TokenStore,
-    UI_SCALE_STEP_PERCENT, UpsertProfileInput, format_profile_host, is_loopback_url,
-    normalize_profile_url, normalize_ui_scale_percent, sort_projects_with_stars,
+    ApiClientConfig, ConfigBackend, DEFAULT_ALWAYS_SHOW_TRAY_ICON, DEFAULT_KEYRING_SERVICE,
+    DEFAULT_MINIMIZE_TO_TRAY, DEFAULT_NATIVE_NOTIFICATIONS_ENABLED, DEFAULT_UI_SCALE_PERCENT,
+    FileConfigBackend, FileTokenStore, KeyringTokenStore, MAX_UI_SCALE_PERCENT,
+    MIN_UI_SCALE_PERCENT, MemoryConfigBackend, MemoryTokenStore, ProfileColor, ProfileStore,
+    ServerProfile, TokenStore, UI_SCALE_STEP_PERCENT, UpsertProfileInput, format_profile_host,
+    is_loopback_url, normalize_profile_url, normalize_ui_scale_percent, sort_projects_with_stars,
     step_ui_scale_down, step_ui_scale_up,
 };
 pub use session::{ActiveProfileSession, ActiveProfileStreamEvent};

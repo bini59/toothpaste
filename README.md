@@ -229,6 +229,9 @@ To mount host agent instructions and skills read-only without leaking credential
 
 A native Rust + GPUI desktop client (`desktop/`) connects to one or more local or remote `toothpaste` servers with full dashboard parity, OS native notifications with deep-linking, system tray / macOS menu bar residency, keyboard shortcuts, and in-app auto-updates.
 
+> [!NOTE]
+> Prebuilt desktop release binaries (`.dmg`, `.msi`, `.zip`) are currently **unsigned / unnotarized beta builds**. For the smoothest setup, prefer the **Host Install** or **Docker Mode** web dashboard above, or build the desktop client from source below.
+
 - **Install (macOS Apple Silicon `arm64`)**: Download `toothpaste-<version>-macos-arm64.dmg` from [GitHub Releases](https://github.com/bini59/toothpaste/releases), open the disk image, and drag `toothpaste.app` into `Applications`.
   - Release `.dmg` builds are ad-hoc signed (not Apple notarized yet). On first launch, right-click `toothpaste.app` → **Open** (or run `xattr -dr com.apple.quarantine /Applications/toothpaste.app`).
 - **Install (Windows `x64`)**: Download `toothpaste-<version>-windows-x64.msi` (per-user installer, installs to `%LOCALAPPDATA%\Programs\toothpaste` with a Start Menu shortcut) or the portable `toothpaste-<version>-windows-x64.zip` from [GitHub Releases](https://github.com/bini59/toothpaste/releases).
@@ -287,10 +290,11 @@ bin/tp check --repo <name> --ref origin/main       # test check commands on base
 | [docs/architecture.md](docs/architecture.md) | `tp tick`/`tp wake`, stages, handoff snapshots, `tp check`, deploy/train, milestones, cleanup, `tp doctor`, Gardener, usage bars, SQLite schema |
 | [docs/operations.md](docs/operations.md) | Host install, Docker mode, Cloudflare Tunnel, `tp mode`, `tp migrate`, Asana/GitHub/Notion setup, `tp update`, settings & full CLI reference |
 | [docs/guide.md](docs/guide.md) | In-app Korean user manual (`tp guide [topic]`) |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Local dev setup, preflight checks, issue/PR workflow |
 | [SECURITY.md](SECURITY.md) | Threat model, local/LAN/Docker auth boundaries, secret storage, vulnerability reporting |
 
 ---
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Before publishing or exporting snapshots, run `scripts/oss-check.sh` (or `scripts/export-public.sh <dir>`) to verify zero personal names, hardcoded home paths, or token-shaped strings appear in tracked files.
+MIT — see [LICENSE](LICENSE). Before publishing or exporting snapshots, run `scripts/oss-check.sh` (or `scripts/export-public.sh <dir>`) to verify zero hardcoded home paths, token-shaped strings, or PEM private keys appear in tracked files (set `OSS_CHECK_EXTRA_PATTERN_FILE` for additional custom patterns).

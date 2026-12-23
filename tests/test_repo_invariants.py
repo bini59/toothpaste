@@ -717,6 +717,147 @@ def check_compose_data_volume(compose_text: str) -> list[str]:
     return errors
 
 
+REQUIRED_DEPENDABOT_ECOSYSTEMS: tuple[tuple[str, str], ...] = (
+    ("npm", "/web"),
+    ("cargo", "/desktop"),
+    ("github-actions", "/"),
+    ("docker", "/docker"),
+)
+
+
+def check_dependabot_config(dependabot_yml: str) -> list[str]:
+    """Ensure .github/dependabot.yml configures weekly updates with PR limits for all ecosystems."""
+    lines = [_strip_yaml_comment(ln).rstrip() for ln in dependabot_yml.splitlines()]
+    lines = [ln for ln in lines if ln.strip()]
+
+    version: str | None = None
+    in_updates = False
+    updates: list[dict[str, str]] = []
+    cur: dict[str, str] | None = None
+    updates_item_indent: int | None = None
+    in_schedule = False
+    schedule_indent: int | None = None
+
+    for raw in lines:
+        indent = len(raw) - len(raw.lstrip(" "))
+        stripped = raw.strip()
+        if indent == 0:
+            in_schedule = False
+            schedule_indent = None
+            cur = None
+            updates_item_indent = None
+            if stripped.startswith("version:"):
+                version = _unquote_yaml(stripped.split(":", 1)[1])
+                in_updates = False
+            elif stripped == "updates:":
+                in_updates = True
+            else:
+                in_updates = False
+            continue
+
+        if not in_updates:
+            continue
+
+        if stripped.startswith("- ") and (updates_item_indent is None or indent == updates_item_indent):
+            in_schedule = False
+            schedule_indent = None
+            cur = {}
+            updates.append(cur)
+            updates_item_indent = indent
+            rest = stripped[2:].strip()
+            if ":" in rest:
+                k, v = rest.split(":", 1)
+                cur[k.strip()] = _unquote_yaml(v)
+            continue
+
+        if cur is None or updates_item_indent is None:
+            continue
+
+        if in_schedule and schedule_indent is not None and indent > schedule_indent:
+            if ":" in stripped:
+                k, v = stripped.split(":", 1)
+                cur[f"schedule.{k.strip()}"] = _unquote_yaml(v)
+            continue
+
+        in_schedule = False
+        schedule_indent = None
+        if indent > updates_item_indent and ":" in stripped:
+            k, v = stripped.split(":", 1)
+            key = k.strip()
+            val = _unquote_yaml(v)
+            if key == "schedule" and not val:
+                in_schedule = True
+                schedule_indent = indent
+            else:
+                cur[key] = val
+
+    errors: list[str] = []
+    if version != "2":
+        errors.append(f".github/dependabot.yml: version must be 2, got {version!r}")
+
+    by_key: dict[tuple[str, str], dict[str, str]] = {}
+    for entry in updates:
+        eco = entry.get("package-ecosystem", "")
+        directory = entry.get("directory", "")
+        if (eco, directory) in by_key:
+            errors.append(f".github/dependabot.yml: duplicate entry for ({eco!r}, {directory!r})")
+        by_key[(eco, directory)] = entry
+
+    for eco, directory in REQUIRED_DEPENDABOT_ECOSYSTEMS:
+        entry = by_key.get((eco, directory))
+        if entry is None:
+            errors.append(f".github/dependabot.yml: missing entry for package-ecosystem={eco!r} directory={directory!r}")
+            continue
+        if entry.get("schedule.interval") != "weekly":
+            errors.append(
+                f".github/dependabot.yml: ({eco}, {directory}) schedule.interval must be 'weekly', got {entry.get('schedule.interval')!r}"
+            )
+        if entry.get("target-branch") != "staging":
+            errors.append(
+                f".github/dependabot.yml: ({eco}, {directory}) target-branch must be 'staging', got {entry.get('target-branch')!r}"
+            )
+        limit_raw = entry.get("open-pull-requests-limit", "")
+        if not limit_raw.isdigit() or int(limit_raw) <= 0:
+            errors.append(
+                f".github/dependabot.yml: ({eco}, {directory}) open-pull-requests-limit must be a positive integer, got {limit_raw!r}"
+            )
+    return errors
+
+
+def check_dockerfile_hardening(dockerfile_text: str) -> list[str]:
+    """Ensure docker/Dockerfile keeps toolchains non-world-writable and pins/verifies supply-chain inputs."""
+    errors: list[str] = []
+    active_lines = [ln for ln in dockerfile_text.splitlines() if not ln.lstrip().startswith("#")]
+    active = "\n".join(active_lines)
+
+    if re.search(r"chmod\b[^\n]*(?:a\+r?wX?|[ao]\+w|777)[^\n]*/usr/local/(?:rustup|cargo)", active):
+        errors.append("docker/Dockerfile: /usr/local/rustup and /usr/local/cargo must not be world-writable")
+    if not re.search(r"chmod\s+-R\s+(?:go-w,a\+rX|a\+rX,go-w)\s+/usr/local/rustup\s+/usr/local/cargo", active):
+        errors.append("docker/Dockerfile: must set read-only non-world-writable permissions on /usr/local/rustup and /usr/local/cargo")
+    if "sh.rustup.rs" in active:
+        errors.append("docker/Dockerfile: must not execute unverified sh.rustup.rs installer script")
+    if "static.rust-lang.org/rustup/archive/" not in active or "sha256sum -c -" not in active:
+        errors.append("docker/Dockerfile: must download rustup-init from official archive and verify SHA-256")
+
+    for arg_name in (
+        "RUSTUP_VERSION",
+        "RUSTUP_INIT_SHA256_AMD64",
+        "RUSTUP_INIT_SHA256_ARM64",
+        "CLAUDE_CODE_VERSION",
+        "CODEX_VERSION",
+    ):
+        if not re.search(rf"^ARG\s+{arg_name}=\S+", active, re.MULTILINE):
+            errors.append(f"docker/Dockerfile: missing pinned default ARG {arg_name}=<value>")
+
+    if '"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"' not in active:
+        errors.append("docker/Dockerfile: @anthropic-ai/claude-code must be pinned with CLAUDE_CODE_VERSION ARG")
+    if '"@openai/codex@${CODEX_VERSION}"' not in active:
+        errors.append("docker/Dockerfile: @openai/codex must be pinned with CODEX_VERSION ARG")
+    if not re.search(r"^USER\s+node\s*$", active, re.MULTILINE):
+        errors.append("docker/Dockerfile: must run as non-root USER node")
+    return errors
+
+
 def check_fixed_port_bindings(rel_path: str, source: str) -> list[str]:
     tree = ast.parse(source, rel_path)
     errors: list[str] = []
@@ -1608,6 +1749,77 @@ def _strip_rust_comments_keep_strings(text: str) -> str:
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+def check_desktop_horizontal_scroll_and_layout_invariants(
+    desktop_src_files: dict[str, str],
+) -> list[str]:
+    """Enforce shared HorizontalScrollRow and computed min_w layout helpers in tp-desktop.
+
+    `gpui-component`'s `.overflow_x_scrollbar()` installs `ScrollableMask::vertical_wheel`
+    in the capture phase, hijacking vertical wheel events inside ancestor
+    `.overflow_y_scrollbar()` containers. All horizontal scrollers in `tp-desktop` must go
+    through `crate::ui::HorizontalScrollRow`, and fixed-canvas cards / multi-column tables
+    must compute `min_w` from content + padding/border/column sums.
+    """
+    errors: list[str] = []
+    overflow_x_scrollbar_re = re.compile(r"\.overflow_x_scrollbar\s*\(")
+    overflow_x_scroll_re = re.compile(r"\.overflow_x_scroll\s*\(")
+
+    for rel_path, source in sorted(desktop_src_files.items()):
+        code = _strip_rust_comments_keep_strings(source)
+        basename = Path(rel_path).name
+
+        for m in overflow_x_scrollbar_re.finditer(code):
+            line_no = code.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"{rel_path}:{line_no}: direct `.overflow_x_scrollbar()` intercepts vertical wheel events; "
+                "use `crate::ui::HorizontalScrollRow`"
+            )
+
+        if basename != "ui.rs":
+            for m in overflow_x_scroll_re.finditer(code):
+                line_no = code.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"{rel_path}:{line_no}: raw `.overflow_x_scroll()` bypasses `HorizontalScrollRow` "
+                    "axis restriction & scrollbar binding; use `crate::ui::HorizontalScrollRow`"
+                )
+
+    ui_rs = desktop_src_files.get("desktop/crates/tp-desktop/src/ui.rs")
+    if ui_rs is not None:
+        ui_code = _strip_rust_comments_keep_strings(ui_rs)
+        if "pub struct HorizontalScrollRow" not in ui_code:
+            errors.append("desktop/crates/tp-desktop/src/ui.rs: missing `pub struct HorizontalScrollRow`")
+        else:
+            for required in (
+                ".overflow_x_scroll()",
+                ".restrict_scroll_to_axis()",
+                "Scrollbar::bind_scroll_parent(",
+            ):
+                if required not in ui_code:
+                    errors.append(
+                        f"desktop/crates/tp-desktop/src/ui.rs: HorizontalScrollRow missing `{required}`"
+                    )
+        if "pub fn table_min_width(" not in ui_code:
+            errors.append("desktop/crates/tp-desktop/src/ui.rs: missing `pub fn table_min_width(` helper")
+        if "pub const fn card_min_width_px(" not in ui_code:
+            errors.append(
+                "desktop/crates/tp-desktop/src/ui.rs: missing `pub const fn card_min_width_px(` helper"
+            )
+
+    model_eval_rs = desktop_src_files.get("desktop/crates/tp-desktop/src/model_eval_view.rs")
+    if model_eval_rs is not None:
+        me_code = _strip_rust_comments_keep_strings(model_eval_rs)
+        if "card_min_width_px(" not in me_code:
+            errors.append(
+                "desktop/crates/tp-desktop/src/model_eval_view.rs: chart cards must compute min_w via `card_min_width_px(...)`"
+            )
+        if "table_min_width(" not in me_code:
+            errors.append(
+                "desktop/crates/tp-desktop/src/model_eval_view.rs: tables must compute min_w via `table_min_width(...)`"
+            )
+
+    return errors
 
 
 def check_desktop_api_and_enum_invariants(desktop_src_files: dict[str, str]) -> list[str]:
@@ -2949,6 +3161,23 @@ class RepoInvariantsTest(unittest.TestCase):
         )
         self.assertTrue(check_compose_data_volume(missing_top))
 
+    def test_dependabot_config_and_negative_self_test(self):
+        dependabot = (ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+        self.assertEqual(check_dependabot_config(dependabot), [])
+        self.assertTrue(check_dependabot_config(dependabot.replace('interval: "weekly"', 'interval: "daily"', 1)))
+        self.assertTrue(check_dependabot_config(dependabot.replace('directory: "/desktop"', 'directory: "/other"', 1)))
+        self.assertTrue(check_dependabot_config(dependabot.replace("open-pull-requests-limit: 5", "open-pull-requests-limit: 0", 1)))
+        self.assertTrue(check_dependabot_config(dependabot.replace('target-branch: "staging"', 'target-branch: "main"', 1)))
+
+    def test_dockerfile_hardening_and_negative_self_test(self):
+        dockerfile = (ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
+        self.assertEqual(check_dockerfile_hardening(dockerfile), [])
+        self.assertTrue(check_dockerfile_hardening(dockerfile.replace("chmod -R go-w,a+rX /usr/local/rustup /usr/local/cargo", "chmod -R a+rwX /usr/local/rustup")))
+        self.assertTrue(check_dockerfile_hardening(dockerfile.replace("static.rust-lang.org/rustup/archive/", "sh.rustup.rs/")))
+        self.assertTrue(check_dockerfile_hardening(dockerfile.replace("sha256sum -c -", "true")))
+        self.assertTrue(check_dockerfile_hardening(dockerfile.replace('"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"', "@anthropic-ai/claude-code")))
+        self.assertTrue(check_dockerfile_hardening(dockerfile.replace('"@openai/codex@${CODEX_VERSION}"', "@openai/codex")))
+
     def test_test_hygiene_invariants(self):
         without_rowid_tables = discover_without_rowid_tables(TICKET_PILOT_DIR)
         self.assertIn("ticket_history_event_details", without_rowid_tables)
@@ -3218,6 +3447,47 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertFalse(any("before checking /btw" in e for e in edge_errs), edge_errs)
         self.assertTrue(any("before send completes" in e for e in edge_errs), edge_errs)
         self.assertTrue(any("settings_actions.rs" in e and "project_draft.notion =" in e for e in edge_errs), edge_errs)
+
+    def test_desktop_horizontal_scroll_and_layout_invariants(self):
+        tp_desktop_src = ROOT / "desktop" / "crates" / "tp-desktop" / "src"
+        desktop_files = {
+            f"desktop/crates/tp-desktop/src/{p.name}": p.read_text(encoding="utf-8")
+            for p in sorted(tp_desktop_src.glob("*.rs"))
+        }
+        self.assertEqual(check_desktop_horizontal_scroll_and_layout_invariants(desktop_files), [])
+
+        bad_files = {
+            "desktop/crates/tp-desktop/src/release_view.rs": (
+                "fn render() { div().overflow_x_scrollbar().child(table_inner); }\n"
+            ),
+            "desktop/crates/tp-desktop/src/milestones_view.rs": (
+                "fn render() { h_flex().overflow_x_scroll().child(col); }\n"
+            ),
+            "desktop/crates/tp-desktop/src/ui.rs": (
+                "pub struct HorizontalScrollRow {}\n"
+                "// missing restrict_scroll_to_axis and helpers\n"
+            ),
+            "desktop/crates/tp-desktop/src/model_eval_view.rs": (
+                "fn render_scatter_card() { v_flex().min_w(px(360.0)); }\n"
+            ),
+        }
+        errs = check_desktop_horizontal_scroll_and_layout_invariants(bad_files)
+        self.assertTrue(any("release_view.rs" in e and ".overflow_x_scrollbar()" in e for e in errs), errs)
+        self.assertTrue(any("milestones_view.rs" in e and ".overflow_x_scroll()" in e for e in errs), errs)
+        self.assertTrue(any("ui.rs" in e and "restrict_scroll_to_axis" in e for e in errs), errs)
+        self.assertTrue(any("ui.rs" in e and "table_min_width" in e for e in errs), errs)
+        self.assertTrue(any("model_eval_view.rs" in e and "card_min_width_px" in e for e in errs), errs)
+        self.assertTrue(any("model_eval_view.rs" in e and "table_min_width" in e for e in errs), errs)
+
+        # Comments mentioning .overflow_x_scrollbar() must not trigger false positives.
+        comment_only = {
+            "desktop/crates/tp-desktop/src/release_view.rs": (
+                "// Do not use .overflow_x_scrollbar() here.\n"
+                "/* Also avoid .overflow_x_scroll() directly. */\n"
+                "fn render() { HorizontalScrollRow::new(\"ok\"); }\n"
+            ),
+        }
+        self.assertEqual(check_desktop_horizontal_scroll_and_layout_invariants(comment_only), [])
 
     def test_desktop_api_and_enum_invariants(self):
         tp_desktop_src = ROOT / "desktop" / "crates" / "tp-desktop" / "src"

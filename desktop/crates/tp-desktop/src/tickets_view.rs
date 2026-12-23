@@ -1,4 +1,7 @@
 use crate::board_view::tone_to_pill;
+use crate::context_menu::{
+    TextInputTarget, TicketMenuContext, build_ticket_menu_items, with_text_input_context_menu,
+};
 use crate::shell::{DesktopShell, NavRoute};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
@@ -13,24 +16,27 @@ use gpui_kit::component::{
     Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, rems,
+    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div,
+    prelude::FluentBuilder as _, rems,
 };
 use tp_core::{
     BLOCKED_STAGES, Project, ServerProfile, TicketSortMode, TicketTableFilter, TicketTableRow,
     available_ticket_projects, available_ticket_repos, available_ticket_stages,
-    build_ticket_table_rows, format_ticket_done_date, resolve_ticket_project_id,
-    stage_meta,
+    build_ticket_table_rows, compute_ticket_card_context, format_ticket_done_date,
+    resolve_ticket_project_id, stage_meta,
 };
 
 #[derive(Debug, Clone, Default)]
 pub struct TicketsViewState {
     pub filter: TicketTableFilter,
+    pub action_notice: Option<String>,
 }
 
 impl TicketsViewState {
     pub fn reset_for_profile_switch(&mut self) {
         self.filter = TicketTableFilter::default();
+        self.action_notice = None;
     }
 }
 
@@ -118,7 +124,15 @@ pub fn render_tickets_view(
         .flex_wrap()
         .items_center()
         .gap_2()
-        .child(div().w(rems(16.0)).child(Input::new(search_input)));
+        .child(
+            div()
+                .w(rems(16.0))
+                .child(with_text_input_context_menu(
+                    TextInputTarget::TicketsSearch,
+                    Input::new(search_input),
+                    cx,
+                )),
+        );
 
     for sort_mode in TicketSortMode::ALL {
         let active = state.filter.sort == sort_mode;
@@ -326,6 +340,37 @@ pub fn render_tickets_view(
         .child(table_header)
         .child(table_body);
 
+    let notice_banner = state.action_notice.as_ref().map(|msg| {
+        h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette.success.s200)
+            .bg(palette.success.s50)
+            .px_3p5()
+            .py_2p5()
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.success.s800)
+                    .child(msg.clone()),
+            )
+            .child(
+                Button::new("tickets-notice-dismiss")
+                    .ghost()
+                    .small()
+                    .label("닫기")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tickets_state.action_notice = None;
+                        cx.notify();
+                    })),
+            )
+    });
+
     v_flex()
         .id("tickets-view-scroll")
         .flex_1()
@@ -335,6 +380,7 @@ pub fn render_tickets_view(
         .p_6()
         .gap_4()
         .when_some(header, |col, h| col.child(h))
+        .when_some(notice_banner, |col, b| col.child(b))
         .child(top_controls)
         .child(filter_rows)
         .child(table_card)
@@ -390,6 +436,9 @@ fn render_ticket_row(
         .map(format_relative_time)
         .unwrap_or_else(|| "-".to_string());
 
+    let ticket_gid_menu = t.gid.clone();
+    let scoped_project_id_menu = scoped_project.map(|p| p.id.clone());
+
     h_flex()
         .id(("tickets-row", idx))
         .w_full()
@@ -400,6 +449,36 @@ fn render_ticket_row(
         .px_3p5()
         .py_2p5()
         .hover(|s| s.bg(palette.grey.s50))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                let Some(dashboard) = this.dashboard_state.as_ref() else {
+                    return;
+                };
+                let Some(ticket) = dashboard
+                    .tickets
+                    .iter()
+                    .find(|item| item.gid == ticket_gid_menu)
+                else {
+                    return;
+                };
+                let card_ctx = compute_ticket_card_context(dashboard, ticket);
+                let project_id = scoped_project_id_menu.clone().or_else(|| {
+                    resolve_ticket_project_id(dashboard, &this.chat_state.projects, ticket)
+                });
+                let is_busy =
+                    this.board_state.busy_ticket_gid.as_deref() == Some(ticket.gid.as_str());
+                let menu_ctx =
+                    TicketMenuContext::from_ticket(ticket, &card_ctx, project_id, is_busy);
+                this.open_context_menu(
+                    ev.position,
+                    build_ticket_menu_items(&menu_ctx),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
         .child(
             div()
                 .w(rems(6.5))

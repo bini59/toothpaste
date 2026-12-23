@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Badge, Button, Card, SegmentedControl, cn, type ButtonProps } from "../ui";
@@ -204,6 +205,10 @@ function itemLine(i: DiffItem, github: string) {
 }
 
 export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
+  const [openDiffNotes, setOpenDiffNotes] = useState<Record<string, boolean>>({});
+  const [openDiffItems, setOpenDiffItems] = useState<Record<string, boolean>>({});
+  const toggleDiffNote = (repo: string) => setOpenDiffNotes((prev) => ({ ...prev, [repo]: !prev[repo] }));
+  const toggleDiffItems = (repo: string) => setOpenDiffItems((prev) => ({ ...prev, [repo]: !prev[repo] }));
   const rules = s.meta.rules ?? {};
   const modes = s.meta.modes ?? ({} as Record<Mode, string>);
   const rel = s.meta.settings.release as { at: string } | undefined;
@@ -386,7 +391,7 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
           <span className="text-xs text-text-muted">마지막 비교 {ago(s.meta.last_diff_scan)} · 10분마다 (tp tick "ticket-pilot: staging diff")</span>
         </div>
         {diffs.length ? (
-          <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+          <Table head={["레포", "상태", "변경 요약", "상세", "배포"]}>
             {diffs.map((d) => {
               const r = rules[d.repo];
               const items = JSON.parse(d.items_json || "[]") as DiffItem[];
@@ -395,59 +400,116 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
               const kinds = (k: string) => pending.filter((i) => i.kind === k).length;
               const [vl, vs] = DIFF_VERDICT[d.verdict];
               const noteFresh = !!d.note_md && d.note_head === d.staging_head;
+              const noteOpen = !!openDiffNotes[d.repo] && !!d.note_md;
+              const itemsOpen = !!openDiffItems[d.repo] && items.length > 0;
+              const expanded = noteOpen || itemsOpen;
               return (
-                <Card key={d.repo} className="flex min-w-0 flex-col gap-2.5 px-5 py-4">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <p className="mr-1 text-sm font-bold text-text-main">{d.repo}</p>
-                    <Badge status={pending.length || d.verdict === "error" ? vs : "draft"}>
-                      {pending.length || d.verdict === "error" ? vl : "새로 나갈 것 없음"}
-                    </Badge>
-                    {d.note_level && noteFresh && <Badge status={NOTE_LEVEL[d.note_level][1]}>{NOTE_LEVEL[d.note_level][0]}</Badge>}
-                    {d.note_md && !noteFresh && <Badge status="draft">AI 메모는 이전 staging 기준</Badge>}
-                  </div>
-                  {d.verdict === "error" ? (
-                    <p className="text-xs font-medium text-danger-700">{d.error}</p>
-                  ) : (
-                    <p className="text-xs leading-relaxed text-text-muted">
-                      <a href={`https://github.com/${d.github}/compare/${d.prod_branch}...${d.staging_branch}`} target="_blank" rel="noreferrer" className={link}>
-                        {d.prod_branch}...{d.staging_branch}
-                      </a>{" "}
-                      커밋 {d.ahead} · 나갈 것 {pending.length} (티켓 {kinds("ticket")} · PR {kinds("pr")} · 직접 커밋 {kinds("commit")})
-                      {liveN > 0 && ` · cherry-pick으로 이미 반영 ${liveN}`}
-                      {d.oldest_at && ` · 가장 오래된 커밋 ${ago(d.oldest_at)}`}
-                      {d.pipeline && ` · staging 파이프라인 ${d.pipeline}`}
-                    </p>
-                  )}
-                  {!!d.hotfixes && d.hotfixes > 0 && (
-                    <p className="text-xs font-medium text-warning-700">
-                      {d.prod_branch}에만 있는 커밋 {d.hotfixes}개 (staging에 없음): 전체 배포 전에 충돌 여부를 확인하세요
-                    </p>
-                  )}
-                  {!!d.via_ahead && <p className="text-xs font-medium text-warning-700">{r?.via}에 {d.prod_branch} 미반영 커밋 {d.via_ahead}개</p>}
-                  {d.note_md && (
-                    <details className="rounded-lg border border-border bg-surface px-3 py-2" open={noteFresh && d.note_level !== "ok"}>
-                      <summary className="cursor-pointer text-xs font-semibold text-text-main">AI 메모 ({ago(d.note_at)})</summary>
-                      <div data-md className="mt-2 text-xs leading-relaxed text-text-main wrap-anywhere [&>:first-child]:mt-0 [&>:last-child]:mb-0">
-                        <Markdown remarkPlugins={[remarkGfm]} components={md}>{d.note_md}</Markdown>
+                <Fragment key={d.repo}>
+                  <tr>
+                    <td className="whitespace-nowrap font-bold text-text-main">{d.repo}</td>
+                    <td className="min-w-[10rem]">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge status={pending.length || d.verdict === "error" ? vs : "draft"}>
+                          {pending.length || d.verdict === "error" ? vl : "새로 나갈 것 없음"}
+                        </Badge>
+                        {d.note_level && noteFresh && <Badge status={NOTE_LEVEL[d.note_level][1]}>{NOTE_LEVEL[d.note_level][0]}</Badge>}
+                        {d.note_md && !noteFresh && <Badge status="draft">AI 메모는 이전 staging 기준</Badge>}
                       </div>
-                    </details>
+                    </td>
+                    <td className="min-w-[18rem]">
+                      {d.verdict === "error" ? (
+                        <p className="text-xs font-medium text-danger-700">{d.error}</p>
+                      ) : (
+                        <p className="text-xs leading-relaxed text-text-muted">
+                          <a href={`https://github.com/${d.github}/compare/${d.prod_branch}...${d.staging_branch}`} target="_blank" rel="noreferrer" className={link}>
+                            {d.prod_branch}...{d.staging_branch}
+                          </a>{" "}
+                          커밋 {d.ahead} · 나갈 것 {pending.length} (티켓 {kinds("ticket")} · PR {kinds("pr")} · 직접 커밋 {kinds("commit")})
+                          {liveN > 0 && ` · cherry-pick으로 이미 반영 ${liveN}`}
+                          {d.oldest_at && ` · 가장 오래된 커밋 ${ago(d.oldest_at)}`}
+                          {d.pipeline && ` · staging 파이프라인 ${d.pipeline}`}
+                        </p>
+                      )}
+                      {!!d.hotfixes && d.hotfixes > 0 && (
+                        <p className="mt-1 text-xs font-medium text-warning-700">
+                          {d.prod_branch}에만 있는 커밋 {d.hotfixes}개 (staging에 없음): 전체 배포 전에 충돌 여부를 확인하세요
+                        </p>
+                      )}
+                      {!!d.via_ahead && (
+                        <p className="mt-1 text-xs font-medium text-warning-700">
+                          {r?.via}에 {d.prod_branch} 미반영 커밋 {d.via_ahead}개
+                        </p>
+                      )}
+                    </td>
+                    <td className="whitespace-nowrap">
+                      {d.note_md || items.length > 0 ? (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {d.note_md && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              aria-expanded={noteOpen}
+                              onClick={() => toggleDiffNote(d.repo)}
+                              className="gap-1"
+                            >
+                              {noteOpen ? <ChevronDown className="h-3.5 w-3.5" aria-hidden /> : <ChevronRight className="h-3.5 w-3.5" aria-hidden />}
+                              <span>AI 메모 ({ago(d.note_at)})</span>
+                            </Button>
+                          )}
+                          {items.length > 0 && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              aria-expanded={itemsOpen}
+                              onClick={() => toggleDiffItems(d.repo)}
+                              className="gap-1"
+                            >
+                              {itemsOpen ? <ChevronDown className="h-3.5 w-3.5" aria-hidden /> : <ChevronRight className="h-3.5 w-3.5" aria-hidden />}
+                              <span>포함 항목 {items.length}</span>
+                            </Button>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-xs text-text-muted">-</span>
+                      )}
+                    </td>
+                    <td className="min-w-[12rem]">
+                      {pending.length > 0 && r ? (
+                        <div className="flex flex-col items-start gap-1.5">
+                          <span className="text-xs text-text-muted">{r.train ? `평일 ${rel?.at} 자동 배포 대상` : "자동 배포 없음"}</span>
+                          {allButton(d.repo, r)}
+                        </div>
+                      ) : (
+                        <span className="text-xs text-text-muted">-</span>
+                      )}
+                    </td>
+                  </tr>
+                  {expanded && (
+                    <tr>
+                      <td colSpan={5} className="bg-grey-50">
+                        <div className="flex flex-col gap-3">
+                          {noteOpen && d.note_md && (
+                            <div className="rounded-lg border border-border bg-surface px-3.5 py-2.5">
+                              <p className="mb-1.5 text-xs font-semibold text-text-main">AI 메모 ({ago(d.note_at)})</p>
+                              <div data-md className="text-xs leading-relaxed text-text-main wrap-anywhere [&>:first-child]:mt-0 [&>:last-child]:mb-0">
+                                <Markdown remarkPlugins={[remarkGfm]} components={md}>{d.note_md}</Markdown>
+                              </div>
+                            </div>
+                          )}
+                          {itemsOpen && items.length > 0 && (
+                            <div className="rounded-lg border border-border bg-surface px-3.5 py-2.5">
+                              <p className="mb-1.5 text-xs font-semibold text-text-main">포함 항목 {items.length}</p>
+                              <ul className="flex flex-col gap-1">{items.map((i) => itemLine(i, d.github))}</ul>
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
                   )}
-                  {items.length > 0 && (
-                    <details>
-                      <summary className="cursor-pointer text-xs font-semibold text-text-main">포함 항목 {items.length}</summary>
-                      <ul className="mt-2 flex flex-col gap-1">{items.map((i) => itemLine(i, d.github))}</ul>
-                    </details>
-                  )}
-                  {pending.length > 0 && r && (
-                    <div className="mt-auto flex items-center justify-between gap-2 pt-1">
-                      <span className="text-xs text-text-muted">{r.train ? `평일 ${rel?.at} 자동 배포 대상` : "자동 배포 없음"}</span>
-                      {allButton(d.repo, r)}
-                    </div>
-                  )}
-                </Card>
+                </Fragment>
               );
             })}
-          </div>
+          </Table>
         ) : (
           <Card className="p-5 text-center text-sm text-text-muted">
             {s.meta.last_diff_scan ? "모든 레포의 staging이 프로덕션과 같아요." : "아직 비교 전이에요. 자동화(tp tick)가 10분마다 비교해요."}

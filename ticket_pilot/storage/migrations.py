@@ -139,6 +139,9 @@ _COLUMNS = {
     # TOOTHPASTE-521: agent_json = optional per-conversation agent override JSON ({tool, model, effort, ultracode})
     "chat_conversations": {"project_id": "TEXT", "read_id": "INTEGER", "is_main": "INTEGER NOT NULL DEFAULT 0",
                            "agent_json": "TEXT"},
+    # TOOTHPASTE-628: single main global chat conversation (0 = read-only archive) and attachments
+    "global_chat_conversations": {"is_main": "INTEGER NOT NULL DEFAULT 0"},
+    "global_chat_messages": {"attachments": "TEXT"},
     # TOOTHPASTE-123: metric token totals split into input / cache read / cache write / output (tokens = the sum).
     # Executions measured before the split are read again by metrics_usage.collect; split_unreadable = 1 once that
     # re-read found no session file or a different total (the row keeps its earlier total only). Review shares keep
@@ -248,6 +251,7 @@ _NOTION_KEY_OBJECTS = frozenset(
 _CHAT_FTS_TRIGGER_NAMES = frozenset(name for name, _ in CHAT_FTS_TRIGGERS)
 _EVENTS_INDEXES = frozenset({"events_tick_id", "events_run_id"})
 _CHAT_MAIN_INDEX = "chat_conversations_project_main"
+_GLOBAL_CHAT_MAIN_INDEX = "global_chat_conversations_main"
 
 
 def _ensure_tables(con, ddl_sql: str, objects: frozenset[str]):
@@ -434,7 +438,7 @@ _EXPECTED_CHECKS: dict[str, tuple[str, ...]] = {
         sql_check_in("status", RoutineRunStatus, nullable=False),
     ),
     "routine_builder_messages": ("CHECK (role IN ('user', 'assistant'))",),
-    "global_chat_messages": ("CHECK (role IN ('user', 'assistant'))",),
+    "global_chat_messages": ("CHECK (role IN ('user', 'assistant', 'reset'))",),
     "review_findings": (sql_check_in("status", ReviewFindingStatus, nullable=False),),
     "gardener_runs": (
         sql_check_in("trigger", TriggerSource, nullable=False),
@@ -547,7 +551,7 @@ def _sanitize_legacy_data(con) -> None:
     con.execute(f"UPDATE routine_runs SET trigger='schedule' WHERE trigger NOT IN ({_enum_vals(TriggerSource)})")
     con.execute(f"UPDATE routine_runs SET status='failed' WHERE status NOT IN ({_enum_vals(RoutineRunStatus)})")
     con.execute("UPDATE routine_builder_messages SET role='assistant' WHERE role NOT IN ('user', 'assistant')")
-    con.execute("UPDATE global_chat_messages SET role='assistant' WHERE role NOT IN ('user', 'assistant')")
+    con.execute("UPDATE global_chat_messages SET role='assistant' WHERE role NOT IN ('user', 'assistant', 'reset')")
     con.execute(f"UPDATE review_findings SET status='open' WHERE status NOT IN ({_enum_vals(ReviewFindingStatus)})")
     con.execute(f"UPDATE gardener_runs SET trigger='schedule' WHERE trigger NOT IN ({_enum_vals(TriggerSource)})")
     con.execute(f"UPDATE gardener_runs SET status='failed' WHERE status NOT IN ({_enum_vals(GardenerRunStatus)})")
@@ -685,10 +689,30 @@ def migrate_schema(con, refresh_project_map):
                 "ON chat_conversations(project_id) WHERE is_main = 1"
             )
     _migrate_constraints(con)
+    if _GLOBAL_CHAT_MAIN_INDEX not in {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='index'")}:
+        with _write(con):
+            _promote_global_chat_main(con)
+            con.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS global_chat_conversations_main "
+                "ON global_chat_conversations(is_main) WHERE is_main = 1"
+            )
     _ensure_chat_fts(con)
 
 
+def _promote_global_chat_main(con) -> None:
+    """Promote the most recently updated global chat conversation to is_main=1 when none is marked main."""
+    if con.execute("SELECT 1 FROM global_chat_conversations WHERE is_main = 1 LIMIT 1").fetchone():
+        return
+    latest = con.execute(
+        "SELECT id FROM global_chat_conversations ORDER BY updated_at DESC, rowid DESC LIMIT 1"
+    ).fetchone()
+    if latest is not None:
+        con.execute("UPDATE global_chat_conversations SET is_main = 1 WHERE id = ?", (latest[0],))
+
+
 def _backfill(con, added):
+    if ("global_chat_conversations", "is_main") in added:
+        _promote_global_chat_main(con)
     if ("chat_conversations", "project_id") in added:
         # a repo's conversations go to the first project (settings order) that has the repo, else 미분류
         con.execute(f"""UPDATE chat_conversations SET project_id=COALESCE(

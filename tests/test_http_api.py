@@ -1902,3 +1902,111 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/projects")[1]["notifications_summary"],
                          {"total": 0, "urgent": 0, "action": 0, "info": 0, "actionable": 0})
         self.assertEqual(self.call("POST", "/api/notifications/read-all", {"priority": "bad"})[0], 400)
+
+    def test_local_mode_cors_host_validation_and_security_headers(self):
+        same_origin = f"http://127.0.0.1:{self.srv.server_port}"
+
+        def assert_security_headers(hdr_list):
+            lower = [(k.lower(), v) for k, v in hdr_list]
+            for name, expected in (
+                ("x-content-type-options", "nosniff"),
+                ("x-frame-options", "DENY"),
+                ("referrer-policy", "no-referrer"),
+            ):
+                vals = [v for k, v in lower if k == name]
+                self.assertEqual(vals, [expected], f"{name}: {vals}")
+
+        def raw_call(method, path, body=None, **headers):
+            if body is not None:
+                body = json.dumps(body)
+                headers["Content-Type"] = "application/json"
+            with closing(http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=5)) as conn:
+                conn.request(method, path, body, headers)
+                resp = conn.getresponse()
+                resp.read()
+                return resp.status, resp.getheaders()
+
+        # Other local ports are rejected in unauthenticated local mode (POST/PUT/DELETE/OPTIONS), and GET omits ACAO.
+        for method in ("POST", "PUT", "DELETE"):
+            code, hdrs = raw_call(method, "/api/view", {"tab": "board"}, Origin="http://localhost:3000")
+            self.assertEqual(code, 403, method)
+            self.assertNotIn("access-control-allow-origin", {k.lower() for k, _ in hdrs})
+            assert_security_headers(hdrs)
+
+        code, hdrs = raw_call("OPTIONS", "/api/state", Origin="http://localhost:3000")
+        self.assertEqual(code, 403)
+        self.assertNotIn("access-control-allow-origin", {k.lower() for k, _ in hdrs})
+        assert_security_headers(hdrs)
+
+        code, hdrs = raw_call("POST", "/api/view", {"tab": "board"}, Origin="")
+        self.assertEqual(code, 403)
+        assert_security_headers(hdrs)
+
+        code, hdrs = raw_call("GET", "/api/state", Origin="http://localhost:3000")
+        self.assertEqual(code, 200)
+        self.assertNotIn("access-control-allow-origin", {k.lower() for k, _ in hdrs})
+        assert_security_headers(hdrs)
+
+        # Same-origin and Vite dev proxy (Host == Origin on localhost) pass.
+        for host, origin in (
+            (f"127.0.0.1:{self.srv.server_port}", same_origin),
+            ("localhost:5173", "http://localhost:5173"),
+            ("[::1]:43032", "http://[::1]:43032"),
+        ):
+            code, hdrs = raw_call("OPTIONS", "/api/state", Host=host, Origin=origin)
+            self.assertEqual(code, 204, (host, origin))
+            self.assertEqual(dict((k.lower(), v) for k, v in hdrs).get("access-control-allow-origin"), origin)
+            assert_security_headers(hdrs)
+            code, hdrs = raw_call("POST", "/api/view", {"tab": "board"}, Host=host, Origin=origin)
+            self.assertEqual(code, 200, (host, origin))
+            assert_security_headers(hdrs)
+
+        # Explicitly configured TP_CORS_ORIGINS and global.cors_origins still work in local mode.
+        with mock.patch.dict(os.environ, TP_CORS_ORIGINS="http://localhost:3000"):
+            code, hdrs = raw_call("OPTIONS", "/api/state", Origin="http://localhost:3000")
+            self.assertEqual(code, 204)
+            self.assertEqual(dict((k.lower(), v) for k, v in hdrs).get("access-control-allow-origin"), "http://localhost:3000")
+            code, hdrs = raw_call("POST", "/api/view", {"tab": "board"}, Origin="http://localhost:3000")
+            self.assertEqual(code, 200)
+        config.update("global", {"cors_origins": ["http://127.0.0.1:4173"]}, actor="cli")
+        code, hdrs = raw_call("OPTIONS", "/api/state", Origin="http://127.0.0.1:4173")
+        self.assertEqual(code, 204)
+        self.assertEqual(dict((k.lower(), v) for k, v in hdrs).get("access-control-allow-origin"), "http://127.0.0.1:4173")
+
+        # DNS rebinding: non-local Host headers are rejected with 403 on all methods.
+        for bad_host in (
+            "evil.example:43032",
+            "evil.example",
+            "127.0.0.1.evil.example:43032",
+            "user@127.0.0.1:43032",
+            "127.0.0.1:43032/path",
+            "0.0.0.0:43032",
+            "127.0.0.1:",
+        ):
+            for method in ("GET", "POST", "OPTIONS"):
+                code, hdrs = raw_call(
+                    method,
+                    "/api/state" if method != "POST" else "/api/view",
+                    {"tab": "board"} if method == "POST" else None,
+                    Host=bad_host,
+                    Origin=f"http://{bad_host}",
+                )
+                self.assertEqual(code, 403, (method, bad_host))
+                assert_security_headers(hdrs)
+
+        # Static HTML response includes security headers.
+        dist = self.root / "web" / "dist"
+        dist.mkdir(parents=True, exist_ok=True)
+        (dist / "index.html").write_text("<!doctype html><html><body>ok</body></html>", encoding="utf-8")
+        code, hdrs = raw_call("GET", "/")
+        self.assertEqual(code, 200)
+        assert_security_headers(hdrs)
+
+        # SSE stream response includes security headers.
+        with closing(http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=5)) as conn:
+            conn.request("GET", "/api/stream")
+            resp = conn.getresponse()
+            self.addCleanup(resp.close)
+            self.assertEqual(resp.status, 200)
+            assert_security_headers(resp.getheaders())
+            resp.close()

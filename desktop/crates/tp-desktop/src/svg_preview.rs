@@ -79,6 +79,22 @@ pub fn compute_svg_raster_dimensions(w: f32, h: f32, max_dim: u32) -> Option<(u3
     Some((out_w, out_h))
 }
 
+/// Safely parse `.svg` natural dimensions `(width, height)` under the same size,
+/// SVGZ, and external-resource restrictions as inline rasterization.
+pub fn safe_svg_dimensions(svg_bytes: &[u8]) -> Option<(f32, f32)> {
+    if svg_bytes.is_empty()
+        || svg_bytes.len() > SVG_PREVIEW_MAX_INPUT_BYTES
+        || svg_bytes.starts_with(&[0x1f, 0x8b])
+    {
+        return None;
+    }
+    let options = safe_usvg_options();
+    let tree = resvg::usvg::Tree::from_data(svg_bytes, &options).ok()?;
+    let size = tree.size();
+    let (w, h) = (size.width(), size.height());
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
+}
+
 /// Safely parse and rasterize `.svg` bytes into a PNG preview bounded by
 /// `SVG_PREVIEW_MAX_INPUT_BYTES` and `SVG_PREVIEW_MAX_DIMENSION_PX`.
 pub fn rasterize_svg_preview(svg_bytes: &[u8]) -> Result<RasterizedSvg, String> {

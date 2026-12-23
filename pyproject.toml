@@ -43,6 +43,7 @@ strict = [
   "ticket_pilot/agent_env.py",
   "ticket_pilot/agent_fallback.py",
   "ticket_pilot/agents/base.py",
+  "ticket_pilot/chat_attachments.py",
   "ticket_pilot/cli_common.py",
   "ticket_pilot/cli_config.py",
   "ticket_pilot/cli_eval.py",
