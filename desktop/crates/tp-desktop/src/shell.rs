@@ -1,3 +1,4 @@
+use crate::app_menu::{AppMenuState, install_app_menus};
 use crate::automations_view::{
     AutomationsSubView, AutomationsViewState, ROUTINE_RUNS_PAGE_LIMIT, RoutineBuilderMode,
     RoutineBuilderPaneMode, RoutineInputs, render_automations_view,
@@ -68,11 +69,11 @@ use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths,
-    FocusHandle, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, NavigationDirection, ParentElement as _, PathPromptOptions, Pixels, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification, Window, div,
-    prelude::FluentBuilder as _, px, rems,
+    AnyElement, App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity,
+    ExternalPaths, FocusHandle, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, NavigationDirection, ParentElement as _, PathPromptOptions, Pixels,
+    Render, StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification, Window,
+    div, prelude::FluentBuilder as _, px, rems,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -1060,6 +1061,7 @@ pub struct DesktopShell {
     pub(crate) minimize_to_tray: bool,
     pub(crate) native_notifications_enabled: bool,
     allow_close_quit: bool,
+    last_menu_state: Option<AppMenuState>,
     notification_tracker: NativeNotificationTracker,
     tray_controller: TrayController,
     webview_preview: WebViewPreviewController,
@@ -1254,28 +1256,10 @@ impl DesktopShell {
         {
             let entity = cx.entity().downgrade();
             window.on_window_should_close(cx, move |window, cx| {
-                let keep_in_tray = entity
-                    .read_with(cx, |shell, _| {
-                        !shell.allow_close_quit
-                            && shell.minimize_to_tray
-                            && TrayController::is_supported()
-                    })
-                    .unwrap_or(false);
-                if keep_in_tray {
-                    #[cfg(target_os = "macos")]
-                    {
-                        let _ = window;
-                        cx.hide();
-                    }
-                    #[cfg(target_os = "windows")]
-                    window.minimize_window();
-                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                    let _ = (window, cx);
-                    false
-                } else {
-                    cx.quit();
-                    true
-                }
+                let (allow_close_quit, minimize_to_tray) = entity
+                    .read_with(cx, |shell, _| (shell.allow_close_quit, shell.minimize_to_tray))
+                    .unwrap_or((true, false));
+                apply_window_close_policy(allow_close_quit, minimize_to_tray, window, cx)
             });
         }
 
@@ -1690,6 +1674,7 @@ impl DesktopShell {
             minimize_to_tray,
             native_notifications_enabled,
             allow_close_quit: false,
+            last_menu_state: None,
             notification_tracker,
             tray_controller,
             webview_preview: WebViewPreviewController::new(),
@@ -1744,7 +1729,33 @@ impl DesktopShell {
             shell.fetch_gardener_overview_data(cx);
         }
         shell.check_for_app_update(cx);
+        shell.sync_app_menus(cx);
         shell
+    }
+
+    pub(crate) fn sync_app_menus(&mut self, cx: &App) {
+        let next = AppMenuState::from_shell(self);
+        if self.last_menu_state.as_ref() != Some(&next) {
+            install_app_menus(&next, cx);
+            self.last_menu_state = Some(next);
+        }
+    }
+
+    pub(crate) fn quit_app(&mut self, cx: &mut Context<Self>) {
+        self.allow_close_quit = true;
+        cx.quit();
+    }
+
+    pub(crate) fn close_or_hide_main_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        apply_window_close_policy(self.allow_close_quit, self.minimize_to_tray, window, cx);
+    }
+
+    pub(crate) fn close_webview_preview(&self, cx: &mut App) {
+        self.webview_preview.close(cx);
     }
 
     pub(crate) fn profile_inputs(&self) -> &[MultiInboxProfileInput] {
@@ -1851,6 +1862,7 @@ impl DesktopShell {
                         ) {
                             self.refresh_cached_profile_inputs();
                             self.sync_hub_profiles();
+                            self.sync_app_menus(cx);
                         }
                     }
                     ActiveProfileStreamEvent::StateUpdated { state, .. } => {
@@ -4622,6 +4634,7 @@ impl DesktopShell {
                 ) {
                     self.refresh_cached_profile_inputs();
                     self.sync_hub_profiles();
+                    self.sync_app_menus(cx);
                     cx.notify();
                 }
             }
@@ -4884,7 +4897,7 @@ impl DesktopShell {
         }
     }
 
-    fn switch_profile_by_shortcut(
+    pub(crate) fn switch_profile_by_shortcut(
         &mut self,
         one_based_index: usize,
         window: &mut Window,
@@ -4940,6 +4953,62 @@ impl DesktopShell {
         self.switch_profile_by_shortcut(9, window, cx);
     }
 
+    pub(crate) fn refresh_active_view(&mut self, cx: &mut Context<Self>) {
+        self.refresh_scoped_inbox(cx);
+        match &self.route {
+            NavRoute::Inbox => {}
+            NavRoute::Blocked { .. } => {
+                self.refresh_board_state(cx);
+                self.reload_selected_blocked_history(cx);
+            }
+            NavRoute::Project {
+                tab: ProjectTab::Blocked,
+                ..
+            } => {
+                self.refresh_sidebar_projects(cx);
+                self.refresh_board_state(cx);
+                self.reload_selected_blocked_history(cx);
+            }
+            NavRoute::Project {
+                tab:
+                    ProjectTab::Board
+                    | ProjectTab::Tickets
+                    | ProjectTab::Milestones,
+                ..
+            } => {
+                self.refresh_sidebar_projects(cx);
+                self.refresh_board_state(cx);
+            }
+            NavRoute::Board { .. }
+            | NavRoute::Tickets
+            | NavRoute::Milestones { .. }
+            | NavRoute::Release
+            | NavRoute::WebRoute { .. } => {
+                self.refresh_board_state(cx);
+            }
+            NavRoute::Project {
+                tab: ProjectTab::Chat,
+                ..
+            } => {
+                self.refresh_chat_view(cx);
+            }
+            NavRoute::Project {
+                tab: ProjectTab::Settings,
+                ..
+            } => {
+                self.load_global_config(cx);
+                self.refresh_sidebar_projects(cx);
+            }
+            NavRoute::Settings => {
+                self.load_global_config(cx);
+                self.reload_active_route_data(cx);
+            }
+            _ => {
+                self.reload_active_route_data(cx);
+            }
+        }
+    }
+
     fn reload_active_route_data(&mut self, cx: &mut Context<Self>) {
         match active_route_reload_plan(&self.route) {
             ActiveRouteReload::None => {}
@@ -4987,6 +5056,7 @@ impl DesktopShell {
                 self.reload_active_route_data(cx);
             }
         }
+        self.sync_app_menus(cx);
     }
 
     pub(crate) fn select_profile(
@@ -5202,6 +5272,7 @@ impl DesktopShell {
         if matches!(self.route, NavRoute::Gardener) {
             self.fetch_gardener_overview_data(cx);
         }
+        self.sync_app_menus(cx);
         cx.notify();
     }
 
@@ -5740,6 +5811,7 @@ impl DesktopShell {
         } else {
             self.chat_state.drafts.remove_profile(&editing_id);
             self.usage_state.remove_profile(&editing_id);
+            self.sync_app_menus(cx);
         }
         cx.notify();
     }
@@ -6025,6 +6097,7 @@ impl DesktopShell {
         if plan.switched_profile {
             // Ensure routes from the previous profile never leak into the newly selected profile's history.
             self.route_history.clear();
+            self.sync_app_menus(cx);
         }
 
         if let Ok(cfg) = self.store.client_config(target.profile_id()) {
@@ -13321,6 +13394,41 @@ pub(crate) fn extract_chat_clipboard_attachments(
     (drafts, paths)
 }
 
+pub(crate) fn should_keep_in_tray_on_close(
+    allow_close_quit: bool,
+    minimize_to_tray: bool,
+    tray_supported: bool,
+) -> bool {
+    !allow_close_quit && minimize_to_tray && tray_supported
+}
+
+fn apply_window_close_policy(
+    allow_close_quit: bool,
+    minimize_to_tray: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    if should_keep_in_tray_on_close(
+        allow_close_quit,
+        minimize_to_tray,
+        TrayController::is_supported(),
+    ) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = window;
+            cx.hide();
+        }
+        #[cfg(target_os = "windows")]
+        window.minimize_window();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = (window, cx);
+        false
+    } else {
+        cx.quit();
+        true
+    }
+}
+
 /// Resolve a 1-based profile shortcut (`Cmd+1`..`Cmd+9` / `Ctrl+1`..`Ctrl+9`) to a target
 /// profile ID. Returns `None` when out of range or when the target profile is already active.
 pub(crate) fn resolve_profile_id_by_shortcut<'a>(
@@ -13865,6 +13973,18 @@ mod tests {
         state.reset();
         assert_eq!(state.active_key(), None);
         assert!(!state.clear_if_generation(gen3));
+    }
+
+    #[test]
+    fn should_keep_in_tray_on_close_respects_quit_override_and_tray_support() {
+        // Cmd+W while minimize_to_tray is enabled and supported keeps resident in tray.
+        assert!(should_keep_in_tray_on_close(false, true, true));
+        // Cmd+Q sets allow_close_quit = true, so it always quits even with minimize_to_tray.
+        assert!(!should_keep_in_tray_on_close(true, true, true));
+        // Disabled setting or unsupported OS quits on close.
+        assert!(!should_keep_in_tray_on_close(false, false, true));
+        assert!(!should_keep_in_tray_on_close(false, true, false));
+        assert!(!should_keep_in_tray_on_close(true, false, false));
     }
 
     #[test]
