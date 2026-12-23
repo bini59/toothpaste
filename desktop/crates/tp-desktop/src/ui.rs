@@ -1,14 +1,157 @@
 use crate::theme::{TpPalette, TpTheme, profile_color_tokens};
 use chrono::{DateTime, Utc};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{IconName, StyledExt as _, h_flex};
 use gpui_kit::{
     AnyElement, App, ClickEvent, ElementId, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Rems, SharedString, StatefulInteractiveElement as _, StyleRefinement,
-    Styled as _, Window, div, prelude::FluentBuilder as _, rems,
+    ParentElement as _, Rems, RenderOnce, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window, div,
+    prelude::FluentBuilder as _, rems,
 };
 use std::rc::Rc;
 use tp_core::ProfileColor;
+
+/// Horizontal-only scrolling container that does NOT intercept plain vertical
+/// mouse-wheel events.
+///
+/// `gpui-component`'s `overflow_x_scrollbar()` installs `ScrollableMask::vertical_wheel`
+/// in the capture phase, which hijacks vertical wheel events into horizontal scrolling
+/// and stops propagation before an ancestor vertical scroller can receive them.
+///
+/// Always use `HorizontalScrollRow` instead of `.overflow_x_scrollbar()` or raw
+/// `.overflow_x_scroll()` so vertical wheel events continue reaching ancestor
+/// `.overflow_y_scrollbar()` containers.
+#[derive(IntoElement)]
+pub struct HorizontalScrollRow {
+    id: ElementId,
+    gap: Option<Rems>,
+    padding: Option<Rems>,
+    pb: Option<Rems>,
+    children: Vec<AnyElement>,
+}
+
+impl HorizontalScrollRow {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Self {
+            id: id.into(),
+            gap: None,
+            padding: None,
+            pb: None,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn gap(mut self, gap: Rems) -> Self {
+        self.gap = Some(gap);
+        self
+    }
+
+    pub fn p(mut self, padding: Rems) -> Self {
+        self.padding = Some(padding);
+        self
+    }
+
+    pub fn pb(mut self, pb: Rems) -> Self {
+        self.pb = Some(pb);
+        self
+    }
+
+    pub fn child(mut self, child: impl IntoElement) -> Self {
+        self.children.push(child.into_any_element());
+        self
+    }
+}
+
+impl RenderOnce for HorizontalScrollRow {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let scroll_handle = window
+            .use_keyed_state((self.id.clone(), "scroll-handle"), cx, |_, _| {
+                ScrollHandle::default()
+            })
+            .read(cx)
+            .clone();
+
+        let area_id = (self.id.clone(), "area");
+        let content_id = (self.id.clone(), "content");
+        let scrollbar_id = (self.id.clone(), "scrollbar");
+
+        let mut content = h_flex()
+            .id(content_id)
+            .flex_none()
+            .w_auto()
+            .min_w_full()
+            .items_start();
+        if let Some(gap) = self.gap {
+            content = content.gap(gap);
+        }
+        if let Some(padding) = self.padding {
+            content = content.p(padding);
+        }
+        if let Some(pb) = self.pb {
+            content = content.pb(pb);
+        }
+        let content = content.children(self.children);
+
+        let scroll_area = Scrollbar::bind_scroll_parent(
+            div()
+                .id(area_id)
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&scroll_handle)
+                .child(content),
+            Rc::new(scroll_handle.clone()),
+            ScrollbarAxis::Horizontal,
+        );
+
+        div()
+            .id(self.id)
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .overflow_x_hidden()
+            .child(scroll_area)
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::horizontal(&scroll_handle)
+                        .id(scrollbar_id)
+                        .viewport_from_layout(),
+                ),
+            )
+    }
+}
+
+/// Compute the minimum table width (in `px` or `rems`, matching the inputs) from
+/// column widths, inter-column gap, and per-side horizontal row padding so that
+/// columns never clip inside a horizontal scroll container.
+pub fn table_min_width(columns: &[f32], gap: f32, horizontal_padding: f32) -> f32 {
+    let cols_sum: f32 = columns.iter().copied().sum();
+    let gaps_sum = if columns.len() > 1 {
+        gap * (columns.len() - 1) as f32
+    } else {
+        0.0
+    };
+    cols_sum + gaps_sum + horizontal_padding * 2.0
+}
+
+/// Compute the minimum outer width (in `px`) of a bordered card with symmetric
+/// horizontal padding so that a fixed-width child (e.g. a chart canvas) never
+/// overflows the card's inner width when the card shrinks to its `min_w`.
+pub const fn card_min_width_px(content_w: f32, horizontal_padding: f32, border: f32) -> f32 {
+    content_w + horizontal_padding * 2.0 + border * 2.0
+}
+
+/// Compute the inner content width (in `px`) available inside a bordered card
+/// with symmetric horizontal padding at a given outer width.
+#[cfg(test)]
+pub const fn card_inner_width_px(card_width: f32, horizontal_padding: f32, border: f32) -> f32 {
+    card_width - horizontal_padding * 2.0 - border * 2.0
+}
 
 /// Tracks pending model -> GPUI `InputState`/`TextareaState` synchronization
 /// when async handlers mutate input-backed fields without `&mut Window`.
@@ -613,5 +756,23 @@ mod tests {
         assert!(!sync.is_pending());
         assert!(!sync.is_syncing());
         assert!(!sync.should_ignore_change());
+    }
+
+    #[test]
+    fn table_min_width_sums_columns_gaps_and_padding() {
+        // Matches PR #624 staging diffs table columns (8 + 10.5 + 16 + 11.5 + 11 = 57rem),
+        // 4 gaps of 0.75rem (3rem), and px_3p5 = 0.875rem per side (1.75rem) => 61.75rem.
+        let staging_diffs = table_min_width(&[8.0, 10.5, 16.0, 11.5, 11.0], 0.75, 0.875);
+        assert!((staging_diffs - 61.75).abs() < 1e-4);
+
+        assert_eq!(table_min_width(&[], 0.75, 0.5), 1.0);
+        assert_eq!(table_min_width(&[100.0], 8.0, 12.0), 124.0);
+    }
+
+    #[test]
+    fn card_min_width_px_preserves_inner_content_width() {
+        let card_w = card_min_width_px(320.0, 16.0, 1.0);
+        assert_eq!(card_w, 354.0);
+        assert_eq!(card_inner_width_px(card_w, 16.0, 1.0), 320.0);
     }
 }

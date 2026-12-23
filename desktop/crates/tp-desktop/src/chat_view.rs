@@ -5,8 +5,8 @@ use crate::clarify_card::{
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
-    PendingInputSync, PillTone, format_relative_time, pill_badge, selectable_code_block,
-    text_secondary_size,
+    HorizontalScrollRow, PendingInputSync, PillTone, format_relative_time, pill_badge,
+    selectable_code_block, text_secondary_size,
 };
 use chrono::Local;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -4507,10 +4507,8 @@ fn render_markdown_body(
                                 ),
                         )
                         .child(
-                            div()
-                                .id((scroll_id, elem_idx))
-                                .p_3p5()
-                                .overflow_x_scrollbar()
+                            HorizontalScrollRow::new((scroll_id, elem_idx))
+                                .p(rems(0.875))
                                 .child(selectable_code_block(
                                     (text_id, elem_idx),
                                     &code,
