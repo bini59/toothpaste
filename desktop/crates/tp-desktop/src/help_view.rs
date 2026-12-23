@@ -1,6 +1,8 @@
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{selectable_code_block, text_badge_size, text_secondary_size};
+use crate::ui::{
+    HorizontalScrollRow, selectable_code_block, text_badge_size, text_secondary_size,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
@@ -349,12 +351,8 @@ fn render_guide_section_card(
                                 ),
                         )
                         .child(
-                            div()
-                                .id(scroll_id)
-                                .w_full()
-                                .min_w_0()
-                                .p_3()
-                                .overflow_x_scrollbar()
+                            HorizontalScrollRow::new(scroll_id)
+                                .p(rems(0.75))
                                 .child(selectable_code_block(
                                     text_id,
                                     &code,

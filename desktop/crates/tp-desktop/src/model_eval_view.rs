@@ -1,7 +1,8 @@
 use crate::shell::DesktopShell;
 use crate::theme::TpPalette;
 use crate::ui::{
-    PillTone, SegmentedOption, pill_badge, segmented_control, text_badge_size, text_secondary_size,
+    HorizontalScrollRow, PillTone, SegmentedOption, card_min_width_px, pill_badge,
+    segmented_control, table_min_width, text_badge_size, text_secondary_size,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
@@ -34,6 +35,45 @@ pub const LIVE_DAYS_OPTIONS: [ModelEvalDays; 4] = [
     ModelEvalDays::Days(90),
     ModelEvalDays::All,
 ];
+
+const CHART_CARD_PADDING_PX: f32 = 16.0;
+const CHART_CARD_BORDER_PX: f32 = 1.0;
+const RADAR_BOX_W: f32 = 320.0;
+const RADAR_BOX_H: f32 = 276.0;
+const RADAR_PADDING: f32 = 48.0;
+const RADAR_CARD_MIN_W: f32 =
+    card_min_width_px(RADAR_BOX_W, CHART_CARD_PADDING_PX, CHART_CARD_BORDER_PX);
+
+const SCATTER_BOX_W: f32 = 400.0;
+const SCATTER_BOX_H: f32 = 250.0;
+const SCATTER_CARD_MIN_W: f32 =
+    card_min_width_px(SCATTER_BOX_W, CHART_CARD_PADDING_PX, CHART_CARD_BORDER_PX);
+
+const DETAIL_TABLE_MODEL_COL_PX: f32 = 210.0;
+const DETAIL_TABLE_METRIC_COL_PX: f32 = 92.0;
+const DETAIL_TABLE_ROW_PX: f32 = 12.0;
+
+const CASE_MATRIX_CASE_COL_PX: f32 = 230.0;
+const CASE_MATRIX_SUITE_COL_PX: f32 = 100.0;
+const CASE_MATRIX_VERDICT_COL_PX: f32 = 110.0;
+const CASE_MATRIX_CAND_COL_PX: f32 = 150.0;
+const CASE_MATRIX_ROW_PX: f32 = 12.0;
+
+fn detail_table_min_width_px(metric_col_count: usize) -> f32 {
+    let mut cols = Vec::with_capacity(metric_col_count + 1);
+    cols.push(DETAIL_TABLE_MODEL_COL_PX);
+    cols.resize(metric_col_count + 1, DETAIL_TABLE_METRIC_COL_PX);
+    table_min_width(&cols, 0.0, DETAIL_TABLE_ROW_PX)
+}
+
+fn case_matrix_min_width_px(candidate_count: usize) -> f32 {
+    let mut cols = Vec::with_capacity(candidate_count + 3);
+    cols.push(CASE_MATRIX_CASE_COL_PX);
+    cols.push(CASE_MATRIX_SUITE_COL_PX);
+    cols.push(CASE_MATRIX_VERDICT_COL_PX);
+    cols.resize(candidate_count + 3, CASE_MATRIX_CAND_COL_PX);
+    table_min_width(&cols, 0.0, CASE_MATRIX_ROW_PX)
+}
 
 pub const BENCHMARK_FORMULA: &str = "종합 점수 = 100 × (0.45 × 정확도 + 0.25 × 재현율 + 0.20 × 특이도(1 - FP율) + 0.10 × 형식 준수율). 5축 레이더의 효율성 축은 선택된 모델 중 최소 평균 토큰·소요시간 대비 상대 비율 평균(0~100)으로 정규화해요.";
 
@@ -2239,12 +2279,9 @@ fn render_radar_card(
             .any(|a| s.radar.get(&a.key).copied().flatten().is_none_or(|v| !v.is_finite()))
     });
 
-    const BOX_W: f32 = 340.0;
-    const BOX_H: f32 = 276.0;
-    const RADAR_PADDING: f32 = 48.0;
-    let cx_pt = BOX_W * 0.5;
-    let cy_pt = BOX_H * 0.5;
-    let radius: f32 = (BOX_W.min(BOX_H) * 0.5 - RADAR_PADDING).max(40.0);
+    let cx_pt = RADAR_BOX_W * 0.5;
+    let cy_pt = RADAR_BOX_H * 0.5;
+    let radius: f32 = (RADAR_BOX_W.min(RADAR_BOX_H) * 0.5 - RADAR_PADDING).max(40.0);
 
     let axis_count = axes.len();
     let endpoints = radar_axis_endpoints(axis_count);
@@ -2377,8 +2414,8 @@ fn render_radar_card(
     // Axis label overlays positioned around the radar ring
     let mut chart_box = div()
         .relative()
-        .w(px(BOX_W))
-        .h(px(BOX_H))
+        .w(px(RADAR_BOX_W))
+        .h(px(RADAR_BOX_H))
         .child(radar_canvas);
 
     // Level ring numeric ticks (25/50/75/100) along top axis
@@ -2415,8 +2452,8 @@ fn render_radar_card(
         chart_box = chart_box.child(
             div()
                 .absolute()
-                .left(px((lx + offset_x).clamp(2.0, BOX_W - 82.0)))
-                .top(px((ly - 8.0).clamp(2.0, BOX_H - 18.0)))
+                .left(px((lx + offset_x).clamp(2.0, RADAR_BOX_W - 82.0)))
+                .top(px((ly - 8.0).clamp(2.0, RADAR_BOX_H - 18.0)))
                 .w(px(80.0))
                 .text_size(rems(0.7))
                 .font_semibold()
@@ -2442,13 +2479,13 @@ fn render_radar_card(
     v_flex()
         .w(rems(24.0))
         .flex_grow(1.0)
-        .min_w(px(340.0))
+        .min_w(px(RADAR_CARD_MIN_W))
         .gap_3()
         .rounded_xl()
         .border_1()
         .border_color(palette.border)
         .bg(palette.surface)
-        .p_4()
+        .p(px(CHART_CARD_PADDING_PX))
         .child(
             v_flex()
                 .gap_0p5()
@@ -2519,8 +2556,8 @@ fn render_scatter_card(
         .collect();
     let plot_data = normalize_scatter_points(&inputs);
 
-    let box_w: f32 = 420.0;
-    let box_h: f32 = 250.0;
+    let box_w: f32 = SCATTER_BOX_W;
+    let box_h: f32 = SCATTER_BOX_H;
     let pad_l: f32 = 48.0;
     let pad_r: f32 = 22.0;
     let pad_t: f32 = 16.0;
@@ -2821,13 +2858,13 @@ fn render_scatter_card(
     v_flex()
         .w(rems(28.0))
         .flex_grow(1.2)
-        .min_w(px(360.0))
+        .min_w(px(SCATTER_CARD_MIN_W))
         .gap_3()
         .rounded_xl()
         .border_1()
         .border_color(palette.border)
         .bg(palette.surface)
-        .p_4()
+        .p(px(CHART_CARD_PADDING_PX))
         .child(
             v_flex()
                 .gap_0p5()
@@ -2902,6 +2939,7 @@ fn render_grouped_bar_card(
 
     let plot_h_px: f32 = 168.0;
     let mut groups_row = h_flex()
+        .flex_1()
         .w_full()
         .items_end()
         .justify_around()
@@ -3064,13 +3102,7 @@ fn render_grouped_bar_card(
                     cx,
                 )),
         )
-        .child(
-            div()
-                .id("eval-bar-table-x")
-                .w_full()
-                .overflow_x_scroll()
-                .child(groups_row),
-        )
+        .child(HorizontalScrollRow::new("eval-bar-table-x").child(groups_row))
         .when_some(hover_row, |col, (label, detail, color)| {
             col.child(
                 h_flex()
@@ -3187,7 +3219,7 @@ fn render_live_detail_table(
         .py_2()
         .child(
             div()
-                .w(px(210.0))
+                .w(px(DETAIL_TABLE_MODEL_COL_PX))
                 .flex_shrink_0()
                 .text_size(text_badge_size())
                 .font_semibold()
@@ -3210,7 +3242,7 @@ fn render_live_detail_table(
         header_row = header_row.child(
             div()
                 .id(("eval-live-sort", idx))
-                .w(px(92.0))
+                .w(px(DETAIL_TABLE_METRIC_COL_PX))
                 .flex_grow(1.0)
                 .flex_shrink_0()
                 .cursor_pointer()
@@ -3251,7 +3283,7 @@ fn render_live_detail_table(
             .py_2()
             .child(
                 h_flex()
-                    .w(px(210.0))
+                    .w(px(DETAIL_TABLE_MODEL_COL_PX))
                     .flex_shrink_0()
                     .items_center()
                     .gap_1p5()
@@ -3314,7 +3346,7 @@ fn render_live_detail_table(
             };
             r_el = r_el.child(
                 div()
-                    .w(px(92.0))
+                    .w(px(DETAIL_TABLE_METRIC_COL_PX))
                     .flex_grow(1.0)
                     .flex_shrink_0()
                     .rounded_sm()
@@ -3339,6 +3371,7 @@ fn render_live_detail_table(
         "열 헤더를 눌러 정렬할 수 있어요. 표본 수가 부족한 모델은 경고 아이콘으로 표시돼요.",
         header_row.into_any_element(),
         body.into_any_element(),
+        detail_table_min_width_px(cols.len()),
         palette,
     )
 }
@@ -3393,7 +3426,7 @@ fn render_bench_detail_table(
         .py_2()
         .child(
             div()
-                .w(px(210.0))
+                .w(px(DETAIL_TABLE_MODEL_COL_PX))
                 .flex_shrink_0()
                 .text_size(text_badge_size())
                 .font_semibold()
@@ -3416,7 +3449,7 @@ fn render_bench_detail_table(
         header_row = header_row.child(
             div()
                 .id(("eval-bench-sort", idx))
-                .w(px(92.0))
+                .w(px(DETAIL_TABLE_METRIC_COL_PX))
                 .flex_grow(1.0)
                 .flex_shrink_0()
                 .cursor_pointer()
@@ -3456,7 +3489,7 @@ fn render_bench_detail_table(
             .py_2()
             .child(
                 h_flex()
-                    .w(px(210.0))
+                    .w(px(DETAIL_TABLE_MODEL_COL_PX))
                     .flex_shrink_0()
                     .items_center()
                     .gap_1p5()
@@ -3508,7 +3541,7 @@ fn render_bench_detail_table(
             };
             r_el = r_el.child(
                 div()
-                    .w(px(92.0))
+                    .w(px(DETAIL_TABLE_METRIC_COL_PX))
                     .flex_grow(1.0)
                     .flex_shrink_0()
                     .rounded_sm()
@@ -3533,6 +3566,7 @@ fn render_bench_detail_table(
         "열 헤더를 눌러 정렬할 수 있어요. 정확도·재현율·오탐률·효율을 비교해 보세요.",
         header_row.into_any_element(),
         body.into_any_element(),
+        detail_table_min_width_px(cols.len()),
         palette,
     )
 }
@@ -3542,6 +3576,7 @@ fn detail_table_card(
     subtitle: &str,
     header_row: AnyElement,
     body: AnyElement,
+    min_width_px: f32,
     palette: &TpPalette,
 ) -> AnyElement {
     v_flex()
@@ -3582,17 +3617,14 @@ fn detail_table_card(
                 .child(pill_badge("항목별 최고값 강조", PillTone::Success, palette, None)),
         )
         .child(
-            div()
-                .id(("eval-table-x", hash_id(title)))
-                .w_full()
-                .overflow_x_scroll()
-                .child(
-                    v_flex()
-                        .min_w(px(760.0))
-                        .w_full()
-                        .child(header_row)
-                        .child(body),
-                ),
+            HorizontalScrollRow::new(("eval-table-x", hash_id(title))).child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(min_width_px))
+                    .w_full()
+                    .child(header_row)
+                    .child(body),
+            ),
         )
         .into_any_element()
 }
@@ -4090,7 +4122,7 @@ fn render_case_comparison_table(
         .py_2()
         .child(
             div()
-                .w(px(230.0))
+                .w(px(CASE_MATRIX_CASE_COL_PX))
                 .flex_shrink_0()
                 .text_size(text_badge_size())
                 .font_semibold()
@@ -4099,7 +4131,7 @@ fn render_case_comparison_table(
         )
         .child(
             div()
-                .w(px(100.0))
+                .w(px(CASE_MATRIX_SUITE_COL_PX))
                 .flex_shrink_0()
                 .text_size(text_badge_size())
                 .font_semibold()
@@ -4108,7 +4140,7 @@ fn render_case_comparison_table(
         )
         .child(
             div()
-                .w(px(110.0))
+                .w(px(CASE_MATRIX_VERDICT_COL_PX))
                 .flex_shrink_0()
                 .text_size(text_badge_size())
                 .font_semibold()
@@ -4120,7 +4152,7 @@ fn render_case_comparison_table(
         let dot_color = series_color_at(palette, *color_idx);
         header = header.child(
             h_flex()
-                .w(px(150.0))
+                .w(px(CASE_MATRIX_CAND_COL_PX))
                 .flex_grow(1.0)
                 .flex_shrink_0()
                 .items_center()
@@ -4169,7 +4201,7 @@ fn render_case_comparison_table(
             }))
             .child(
                 v_flex()
-                    .w(px(230.0))
+                    .w(px(CASE_MATRIX_CASE_COL_PX))
                     .flex_shrink_0()
                     .gap_0p5()
                     .child(
@@ -4209,7 +4241,7 @@ fn render_case_comparison_table(
             )
             .child(
                 div()
-                    .w(px(100.0))
+                    .w(px(CASE_MATRIX_SUITE_COL_PX))
                     .flex_shrink_0()
                     .text_size(text_badge_size())
                     .text_color(palette.text_muted)
@@ -4217,7 +4249,7 @@ fn render_case_comparison_table(
             )
             .child(
                 div()
-                    .w(px(110.0))
+                    .w(px(CASE_MATRIX_VERDICT_COL_PX))
                     .flex_shrink_0()
                     .child(match entry.expected_verdict.as_deref() {
                         Some(v) => pill_badge(
@@ -4243,7 +4275,7 @@ fn render_case_comparison_table(
             let (label, tone) = case_cell_badge(cell);
             row = row.child(
                 h_flex()
-                    .w(px(150.0))
+                    .w(px(CASE_MATRIX_CAND_COL_PX))
                     .flex_grow(1.0)
                     .flex_shrink_0()
                     .flex_wrap()
@@ -4490,17 +4522,14 @@ fn render_case_comparison_table(
                 )),
         )
         .child(
-            div()
-                .id("eval-case-table-x")
-                .w_full()
-                .overflow_x_scroll()
-                .child(
-                    v_flex()
-                        .min_w(px(760.0))
-                        .w_full()
-                        .child(header)
-                        .child(body),
-                ),
+            HorizontalScrollRow::new("eval-case-table-x").child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(case_matrix_min_width_px(candidates.len())))
+                    .w_full()
+                    .child(header)
+                    .child(body),
+            ),
         )
         .into_any_element()
 }
@@ -4509,7 +4538,33 @@ fn render_case_comparison_table(
 mod tests {
     use super::*;
     use crate::theme::{dark_palette, light_palette};
+    use crate::ui::card_inner_width_px;
     use tp_core::AgentModel;
+
+    #[test]
+    fn chart_cards_min_width_accommodates_fixed_canvas_and_chrome() {
+        assert!(
+            card_inner_width_px(RADAR_CARD_MIN_W, CHART_CARD_PADDING_PX, CHART_CARD_BORDER_PX)
+                >= RADAR_BOX_W,
+            "radar card inner width must fit radar canvas ({RADAR_BOX_W}px)"
+        );
+        assert!(
+            card_inner_width_px(SCATTER_CARD_MIN_W, CHART_CARD_PADDING_PX, CHART_CARD_BORDER_PX)
+                >= SCATTER_BOX_W,
+            "scatter card inner width must fit scatter canvas ({SCATTER_BOX_W}px)"
+        );
+    }
+
+    #[test]
+    fn detail_and_case_tables_min_width_covers_columns_and_padding() {
+        // 8 benchmark metric columns + 1 model column + 24px row padding = 970px.
+        let bench_w = detail_table_min_width_px(8);
+        assert_eq!(bench_w, 210.0 + 8.0 * 92.0 + 24.0);
+
+        // 3 candidates + 3 fixed columns (230 + 100 + 110) + 24px padding = 914px.
+        let matrix_w = case_matrix_min_width_px(3);
+        assert_eq!(matrix_w, 230.0 + 100.0 + 110.0 + 3.0 * 150.0 + 24.0);
+    }
 
     #[test]
     fn series_color_palette_has_distinct_colors_in_light_and_dark() {

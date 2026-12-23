@@ -1610,6 +1610,77 @@ def _strip_rust_comments_keep_strings(text: str) -> str:
     return "".join(out)
 
 
+def check_desktop_horizontal_scroll_and_layout_invariants(
+    desktop_src_files: dict[str, str],
+) -> list[str]:
+    """Enforce shared HorizontalScrollRow and computed min_w layout helpers in tp-desktop.
+
+    `gpui-component`'s `.overflow_x_scrollbar()` installs `ScrollableMask::vertical_wheel`
+    in the capture phase, hijacking vertical wheel events inside ancestor
+    `.overflow_y_scrollbar()` containers. All horizontal scrollers in `tp-desktop` must go
+    through `crate::ui::HorizontalScrollRow`, and fixed-canvas cards / multi-column tables
+    must compute `min_w` from content + padding/border/column sums.
+    """
+    errors: list[str] = []
+    overflow_x_scrollbar_re = re.compile(r"\.overflow_x_scrollbar\s*\(")
+    overflow_x_scroll_re = re.compile(r"\.overflow_x_scroll\s*\(")
+
+    for rel_path, source in sorted(desktop_src_files.items()):
+        code = _strip_rust_comments_keep_strings(source)
+        basename = Path(rel_path).name
+
+        for m in overflow_x_scrollbar_re.finditer(code):
+            line_no = code.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"{rel_path}:{line_no}: direct `.overflow_x_scrollbar()` intercepts vertical wheel events; "
+                "use `crate::ui::HorizontalScrollRow`"
+            )
+
+        if basename != "ui.rs":
+            for m in overflow_x_scroll_re.finditer(code):
+                line_no = code.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"{rel_path}:{line_no}: raw `.overflow_x_scroll()` bypasses `HorizontalScrollRow` "
+                    "axis restriction & scrollbar binding; use `crate::ui::HorizontalScrollRow`"
+                )
+
+    ui_rs = desktop_src_files.get("desktop/crates/tp-desktop/src/ui.rs")
+    if ui_rs is not None:
+        ui_code = _strip_rust_comments_keep_strings(ui_rs)
+        if "pub struct HorizontalScrollRow" not in ui_code:
+            errors.append("desktop/crates/tp-desktop/src/ui.rs: missing `pub struct HorizontalScrollRow`")
+        else:
+            for required in (
+                ".overflow_x_scroll()",
+                ".restrict_scroll_to_axis()",
+                "Scrollbar::bind_scroll_parent(",
+            ):
+                if required not in ui_code:
+                    errors.append(
+                        f"desktop/crates/tp-desktop/src/ui.rs: HorizontalScrollRow missing `{required}`"
+                    )
+        if "pub fn table_min_width(" not in ui_code:
+            errors.append("desktop/crates/tp-desktop/src/ui.rs: missing `pub fn table_min_width(` helper")
+        if "pub const fn card_min_width_px(" not in ui_code:
+            errors.append(
+                "desktop/crates/tp-desktop/src/ui.rs: missing `pub const fn card_min_width_px(` helper"
+            )
+
+    model_eval_rs = desktop_src_files.get("desktop/crates/tp-desktop/src/model_eval_view.rs")
+    if model_eval_rs is not None:
+        me_code = _strip_rust_comments_keep_strings(model_eval_rs)
+        if "card_min_width_px(" not in me_code:
+            errors.append(
+                "desktop/crates/tp-desktop/src/model_eval_view.rs: chart cards must compute min_w via `card_min_width_px(...)`"
+            )
+        if "table_min_width(" not in me_code:
+            errors.append(
+                "desktop/crates/tp-desktop/src/model_eval_view.rs: tables must compute min_w via `table_min_width(...)`"
+            )
+
+    return errors
+
+
 def check_desktop_api_and_enum_invariants(desktop_src_files: dict[str, str]) -> list[str]:
     """Enforce shared tp-core domain enums and non-empty Option<String> checks in tp-desktop."""
     errors: list[str] = []
@@ -3218,6 +3289,47 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertFalse(any("before checking /btw" in e for e in edge_errs), edge_errs)
         self.assertTrue(any("before send completes" in e for e in edge_errs), edge_errs)
         self.assertTrue(any("settings_actions.rs" in e and "project_draft.notion =" in e for e in edge_errs), edge_errs)
+
+    def test_desktop_horizontal_scroll_and_layout_invariants(self):
+        tp_desktop_src = ROOT / "desktop" / "crates" / "tp-desktop" / "src"
+        desktop_files = {
+            f"desktop/crates/tp-desktop/src/{p.name}": p.read_text(encoding="utf-8")
+            for p in sorted(tp_desktop_src.glob("*.rs"))
+        }
+        self.assertEqual(check_desktop_horizontal_scroll_and_layout_invariants(desktop_files), [])
+
+        bad_files = {
+            "desktop/crates/tp-desktop/src/release_view.rs": (
+                "fn render() { div().overflow_x_scrollbar().child(table_inner); }\n"
+            ),
+            "desktop/crates/tp-desktop/src/milestones_view.rs": (
+                "fn render() { h_flex().overflow_x_scroll().child(col); }\n"
+            ),
+            "desktop/crates/tp-desktop/src/ui.rs": (
+                "pub struct HorizontalScrollRow {}\n"
+                "// missing restrict_scroll_to_axis and helpers\n"
+            ),
+            "desktop/crates/tp-desktop/src/model_eval_view.rs": (
+                "fn render_scatter_card() { v_flex().min_w(px(360.0)); }\n"
+            ),
+        }
+        errs = check_desktop_horizontal_scroll_and_layout_invariants(bad_files)
+        self.assertTrue(any("release_view.rs" in e and ".overflow_x_scrollbar()" in e for e in errs), errs)
+        self.assertTrue(any("milestones_view.rs" in e and ".overflow_x_scroll()" in e for e in errs), errs)
+        self.assertTrue(any("ui.rs" in e and "restrict_scroll_to_axis" in e for e in errs), errs)
+        self.assertTrue(any("ui.rs" in e and "table_min_width" in e for e in errs), errs)
+        self.assertTrue(any("model_eval_view.rs" in e and "card_min_width_px" in e for e in errs), errs)
+        self.assertTrue(any("model_eval_view.rs" in e and "table_min_width" in e for e in errs), errs)
+
+        # Comments mentioning .overflow_x_scrollbar() must not trigger false positives.
+        comment_only = {
+            "desktop/crates/tp-desktop/src/release_view.rs": (
+                "// Do not use .overflow_x_scrollbar() here.\n"
+                "/* Also avoid .overflow_x_scroll() directly. */\n"
+                "fn render() { HorizontalScrollRow::new(\"ok\"); }\n"
+            ),
+        }
+        self.assertEqual(check_desktop_horizontal_scroll_and_layout_invariants(comment_only), [])
 
     def test_desktop_api_and_enum_invariants(self):
         tp_desktop_src = ROOT / "desktop" / "crates" / "tp-desktop" / "src"
