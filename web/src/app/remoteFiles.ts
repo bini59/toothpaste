@@ -28,15 +28,22 @@ export function clearRemoteObjectUrls(): void {
   objectUrlCache.clear();
 }
 
-/** Extract { id, name } from a /api/chat/file?id=...&name=... URL when present. */
-function parseChatFileQuery(url: string): { id: string; name: string } | null {
+/** Extract { id, name, tokenPath } from a /api/chat/file or /api/global-chat/file URL when present. */
+function parseChatFileQuery(url: string): { id: string; name: string; tokenPath: string } | null {
   try {
     const parsed = new URL(url, "http://placeholder.local");
-    if (!parsed.pathname.endsWith("/api/chat/file")) return null;
+    let tokenPath: string;
+    if (parsed.pathname.endsWith("/api/global-chat/file")) {
+      tokenPath = "/api/global-chat/file-token";
+    } else if (parsed.pathname.endsWith("/api/chat/file")) {
+      tokenPath = "/api/chat/file-token";
+    } else {
+      return null;
+    }
     const id = parsed.searchParams.get("id") || "";
     const name = parsed.searchParams.get("name") || "";
     if (!id || !name) return null;
-    return { id, name };
+    return { id, name, tokenPath };
   } catch {
     return null;
   }
@@ -161,7 +168,10 @@ export async function openRemoteFile(
     if (supportsFileToken && chatFile) {
       try {
         const api = createApiClient(client);
-        const issued = await api.postJson<{ url: string }>("/api/chat/file-token", chatFile);
+        const issued = await api.postJson<{ url: string }>(chatFile.tokenPath, {
+          id: chatFile.id,
+          name: chatFile.name,
+        });
         targetUrl = resolveApiUrl(issued.url, client);
       } catch {
         // Fall through to Bearer Object URL

@@ -252,7 +252,7 @@ test("globalChat helpers, project-draft parsing, navigation #chat, and SSR rende
     assert.match(agentHtml, /#settings\/agents/);
     assert.match(agentHtml, /설정에서 변경/);
 
-    // 9. Optimistic conversation insert & deleted-conversation fallback (prevents create bounce-back)
+    // 9. Helper factory for conversation fixtures
     const conv = (id, title = id) => ({
       id,
       title,
@@ -262,74 +262,157 @@ test("globalChat helpers, project-draft parsing, navigation #chat, and SSR rende
       created_at: "2026-12-21T00:00:00Z",
       updated_at: "2026-12-21T00:00:00Z",
     });
-    const existing = [conv("gc_1", "First"), conv("gc_2", "Second")];
-    const created = conv("gc_3", "New");
-    // Before optimistic insert, fallback would bounce gc_3 back to gc_1
-    assert.equal(helpers.resolveDeletedConversationFallback(existing, "gc_3"), "gc_1");
-    // After optimistic insert, gc_3 stays selected while reloadList() is still in flight
-    const afterInsert = helpers.upsertGlobalConversation(existing, created);
-    assert.deepEqual(afterInsert.map((c) => c.id), ["gc_3", "gc_1", "gc_2"]);
-    assert.deepEqual(existing.map((c) => c.id), ["gc_1", "gc_2"]);
-    assert.equal(helpers.resolveDeletedConversationFallback(afterInsert, "gc_3"), null);
-    // Deduplicates and promotes when id already exists, and handles null initial list
-    assert.deepEqual(
-      helpers.upsertGlobalConversation(existing, conv("gc_2", "Second Updated")).map((c) => [c.id, c.title]),
-      [["gc_2", "Second Updated"], ["gc_1", "First"]],
-    );
-    const fromNull = helpers.upsertGlobalConversation(null, created);
-    assert.deepEqual(fromNull.map((c) => c.id), ["gc_3"]);
-    assert.equal(helpers.resolveDeletedConversationFallback(fromNull, "gc_3"), null);
-    // Still falls back when a conversation is genuinely deleted elsewhere, or is still loading
-    assert.equal(helpers.resolveDeletedConversationFallback(null, "gc_1"), null);
-    assert.equal(helpers.resolveDeletedConversationFallback(existing, ""), null);
-    assert.equal(helpers.resolveDeletedConversationFallback([conv("gc_2")], "gc_1"), "gc_2");
-    assert.equal(helpers.resolveDeletedConversationFallback([], "gc_1"), "");
 
-    // 10. pollChat reload() aborts an earlier stale GET so it cannot overwrite the optimistic create
-    const { pollChat } = await vite.ssrLoadModule("/src/views/chat/pollChat.ts");
-    const calls = [];
-    const applied = [];
-    let listState = existing;
-    const poller = pollChat(
-      (signal) =>
-        new Promise((resolve, reject) => {
-          const entry = { signal, resolve };
-          calls.push(entry);
-          signal.addEventListener("abort", () => reject(new Error("aborted")));
+    // 10. splitGlobalMainAndArchive separates main conversation from read-only archives
+    const mainConv = { ...conv("gc_main", "Main"), is_main: true };
+    const arch1 = { ...conv("gc_arch_1", "Arch 1"), is_main: false };
+    const arch2 = { ...conv("gc_arch_2", "Arch 2"), is_main: false };
+    const split = helpers.splitGlobalMainAndArchive([mainConv, arch1, arch2], "gc_main");
+    assert.equal(split.main?.id, "gc_main");
+    assert.deepEqual(split.archives.map((c) => c.id), ["gc_arch_1", "gc_arch_2"]);
+    assert.deepEqual(helpers.splitGlobalMainAndArchive([arch1, arch2], "gc_arch_1").archives.map((c) => c.id), ["gc_arch_2"]);
+    assert.deepEqual(helpers.splitGlobalMainAndArchive(null), { main: null, archives: [] });
+
+    // 12. GlobalChatMessage renders role='reset' divider and attachments
+    const resetHtmlDefault = renderToStaticMarkup(
+      createElement(GlobalChatMessage, {
+        message: {
+          id: 10,
+          conversation_id: "gc_main",
+          role: "reset",
+          text: "새 세션으로 시작했어요",
+          ts: "2026-12-23T00:00:00Z",
+          agent: null,
+          failed: false,
+          finished_at: "2026-12-23T00:00:00Z",
+        },
+        busy: null,
+        liveTurn: null,
+        activeDraftKey: "",
+        onReconnectStream: () => {},
+        onOpenDraft: () => {},
+      }),
+    );
+    assert.match(resetHtmlDefault, /role="status"/);
+    assert.match(resetHtmlDefault, /새 컨텍스트 시작/);
+
+    const resetHtmlReason = renderToStaticMarkup(
+      createElement(GlobalChatMessage, {
+        message: {
+          id: 11,
+          conversation_id: "gc_main",
+          role: "reset",
+          text: "배포 이슈 논의",
+          ts: "2026-12-23T00:00:00Z",
+          agent: null,
+          failed: false,
+          finished_at: "2026-12-23T00:00:00Z",
+        },
+        busy: null,
+        liveTurn: null,
+        activeDraftKey: "",
+        onReconnectStream: () => {},
+        onOpenDraft: () => {},
+      }),
+    );
+    assert.match(resetHtmlReason, /새 컨텍스트 시작 · 배포 이슈 논의/);
+
+    const attachHtml = renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(GlobalChatMessage, {
+          message: {
+            id: 12,
+            conversation_id: "gc_main",
+            role: "user",
+            text: "첨부 확인",
+            ts: "2026-12-23T00:00:00Z",
+            agent: null,
+            failed: false,
+            finished_at: null,
+            attachments: [
+              {
+                name: "screen.png",
+                size: 2048,
+                type: "image/png",
+                image: true,
+                url: "/api/global-chat/file?id=gc_main&name=1-screen.png",
+              },
+              {
+                name: "notes.txt",
+                size: 512,
+                type: "text/plain",
+                image: false,
+                url: "/api/global-chat/file?id=gc_main&name=2-notes.txt",
+              },
+            ],
+          },
+          busy: null,
+          liveTurn: null,
+          activeDraftKey: "",
+          onReconnectStream: () => {},
+          onOpenDraft: () => {},
+          onOpenImage: () => {},
         }),
-      (next) => {
-        listState = next;
-        applied.push(next.map((c) => c.id));
-      },
-      () => {},
-      () => 60_000,
+      ),
     );
-    const staleReq = poller.reload();
-    listState = helpers.upsertGlobalConversation(listState, created);
-    const freshReq = poller.reload();
-    assert.equal(calls.length, 2);
-    assert.equal(calls[0].signal.aborted, true);
-    assert.equal(calls[1].signal.aborted, false);
-    calls[0].resolve(existing);
-    calls[1].resolve([created, ...existing]);
-    await Promise.all([staleReq, freshReq]);
-    poller.dispose();
-    assert.deepEqual(applied, [["gc_3", "gc_1", "gc_2"]]);
-    assert.equal(helpers.resolveDeletedConversationFallback(listState, "gc_3"), null);
+    assert.match(attachHtml, /screen\.png 크게 보기/);
+    assert.match(attachHtml, /notes\.txt/);
+    assert.match(attachHtml, /\/api\/global-chat\/file\?id=gc_main/);
 
-    // 11. Hook & view guards for both review findings
+    // 13. applyDoneToGlobalThread preserves existing attachments on completed message
+    const withAttThread = {
+      ...baseThread,
+      messages: [
+        baseThread.messages[0],
+        {
+          ...baseThread.messages[1],
+          attachments: [
+            {
+              name: "reply.png",
+              size: 1024,
+              type: "image/png",
+              image: true,
+              url: "/api/global-chat/file?id=gc_1&name=reply.png",
+            },
+          ],
+        },
+      ],
+    };
+    const doneWithAtt = helpers.applyDoneToGlobalThread(withAttThread, {
+      conversation_id: "gc_1",
+      message: {
+        id: 2,
+        role: "assistant",
+        text: "완료",
+        ts: "2026-12-21T00:00:01Z",
+        agent: "claude",
+        failed: false,
+        finished_at: "2026-12-21T00:00:10Z",
+      },
+    });
+    assert.equal(doneWithAtt.messages[1].attachments.length, 1);
+    assert.equal(doneWithAtt.messages[1].attachments[0].name, "reply.png");
+
+    // 14. Hook & view guards for single main timeline, archive drawer, full width & attachments
     const hookSrc = readFileSync(new URL("./useGlobalChat.ts", import.meta.url), "utf8");
-    assert.match(hookSrc, /setValue:\s*setConversations/);
-    assert.match(hookSrc, /upsertGlobalConversation/);
-    assert.match(hookSrc, /resolveDeletedConversationFallback/);
-    assert.match(hookSrc, /pendingRouteConvIdRef/);
-    assert.match(hookSrc, /const createConversation[\s\S]*?applyCreatedConversation\(res\)/);
-    assert.match(hookSrc, /const send[\s\S]*?applyCreatedConversation\(created\)/);
+    assert.match(hookSrc, /getGlobalMain/);
+    assert.match(hookSrc, /splitGlobalMainAndArchive/);
+    assert.match(hookSrc, /resetGlobalChat/);
+    assert.match(hookSrc, /sendGlobalMessage\(mainId,\s*clean,\s*files\)/);
+    assert.match(hookSrc, /setArchiveOpen\(true\)/);
 
     const viewSrc = readFileSync(new URL("../GlobalChat.tsx", import.meta.url), "utf8");
+    assert.doesNotMatch(viewSrc, /ConversationSidebar/, "left conversation sidebar must be removed");
+    assert.match(viewSrc, /data-chat-drop-zone="true"/, "chat area must support file drag-and-drop");
+    assert.match(viewSrc, /allowAttachments/, "composer must enable file attachments");
+    assert.match(viewSrc, /새 주제/, "header must include reset button");
+    assert.match(viewSrc, /아카이브/, "header must include archive drawer button");
+    assert.match(viewSrc, /GlobalChatArchiveDrawer/, "view must mount read-only archive drawer");
     assert.match(
       viewSrc,
-      /role="tablist"[\s\S]*?lg:hidden/,
+      /className="[^"]*lg:hidden[^"]*"\s+role="tablist"/,
       "mobile tablist must stay hidden on desktop",
     );
     assert.match(
