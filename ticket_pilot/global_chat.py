@@ -4,16 +4,18 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
 import uuid
 from collections.abc import Callable, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, cast
+from urllib.parse import quote
 
-from . import config_runtime, runner, runtime
+from . import chat_attachments, config_runtime, runner, runtime
 from .project_layout import project_layout
 from .storage.config_io import PROJECT_SOURCES
 from .storage.migrations import UNSORTED, project_slug
@@ -24,9 +26,14 @@ ROOT = runtime.ROOT
 MAX_TEXT = 32_000
 REPLY_LIMIT = 200_000
 DEFAULT_TITLE = "새 전역 대화"
+RESET_DEFAULT_TEXT = "새 세션으로 시작했어요"
 MAX_ADD_DIRS = 12
 ADD_DIRS_CAPABLE_TOOLS = frozenset({"claude", "codex", "agy"})
 ADD_DIRS_RESUME_CAPABLE_TOOLS = frozenset({"claude", "agy"})
+MAX_FILE = chat_attachments.MAX_FILE
+MAX_FILES = chat_attachments.MAX_FILES
+IMAGES = chat_attachments.IMAGES
+GLOBAL_CHAT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 PROJECT_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 REPO_KEY_RE = re.compile(r"[A-Za-z0-9_.-]+")
@@ -118,6 +125,23 @@ def _work_dir() -> Path:
     d = DATA / "global-chat-work"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def _uploads_root() -> Path:
+    return DATA / "global-chat-uploads"
+
+
+def _upload_dir(chat_id: str) -> Path:
+    if GLOBAL_CHAT_ID_RE.fullmatch(chat_id or "") is None:
+        raise GlobalChatError("잘못된 전역 대화 ID예요")
+    return _uploads_root() / chat_id
+
+
+def file_path(chat_id: str, name: str) -> Path | None:
+    """Return a validated uploaded file path inside DATA/global-chat-uploads/<chat_id>, or None."""
+    if GLOBAL_CHAT_ID_RE.fullmatch(chat_id) is None:
+        return None
+    return chat_attachments.safe_file_path(_uploads_root() / chat_id, name)
 
 
 def _was_stopped(handle: str | None) -> bool:
@@ -542,14 +566,30 @@ def _projects_context(layout: Sequence[dict[str, Any]]) -> str:
     return "\n".join(lines) if lines else "(등록된 프로젝트·레포가 없어요 — 새 프로젝트를 `project-draft`로 제안할 수 있어요)"
 
 
-def _prior_history_note(con: sqlite3.Connection, cid: str, exclude_user_text: str) -> str:
+def _prior_history_note(
+    con: sqlite3.Connection,
+    cid: str,
+    exclude_user_text: str,
+    *,
+    before_id: int | None = None,
+) -> str:
+    reset_clause = " AND id < ?" if before_id is not None else ""
+    reset_params: tuple[Any, ...] = (cid, before_id) if before_id is not None else (cid,)
+    reset_row = con.execute(
+        f"SELECT MAX(id) FROM global_chat_messages WHERE conversation_id=? AND role='reset'{reset_clause}",
+        reset_params,
+    ).fetchone()
+    after_id = int(reset_row[0]) if (reset_row and reset_row[0] is not None) else 0
+    msg_clause = " AND id < ?" if before_id is not None else ""
+    msg_params: tuple[Any, ...] = (cid, after_id, before_id) if before_id is not None else (cid, after_id)
     rows = con.execute(
-        """SELECT role, text FROM global_chat_messages
-           WHERE conversation_id=? AND text IS NOT NULL ORDER BY id ASC""",
-        (cid,),
+        f"""SELECT role, text FROM global_chat_messages
+            WHERE conversation_id=? AND id > ? AND role IN ('user', 'assistant') AND text IS NOT NULL{msg_clause}
+            ORDER BY id ASC""",
+        msg_params,
     ).fetchall()
     history = list(rows)
-    if history and history[-1]["role"] == "user" and history[-1]["text"] == exclude_user_text:
+    if before_id is None and history and history[-1]["role"] == "user" and history[-1]["text"] == exclude_user_text:
         history = history[:-1]
     if not history:
         return ""
@@ -557,9 +597,13 @@ def _prior_history_note(con: sqlite3.Connection, cid: str, exclude_user_text: st
     for r in history[-12:]:
         label = "User" if r["role"] == "user" else "Assistant"
         snippet = str(r["text"] or "").strip()
+        if not snippet:
+            continue
         if len(snippet) > 1200:
             snippet = snippet[:1200] + "..."
         lines.append(f"- {label}: {snippet}")
+    if len(lines) == 1:
+        return ""
     return "\n".join(lines) + "\n\n"
 
 
@@ -585,10 +629,11 @@ def _render_prompt(
     *,
     layout: Sequence[dict[str, Any]],
     add_dirs_note: str,
+    before_id: int | None = None,
 ) -> str:
     template = (ROOT / "prompts" / "global_chat.md").read_text(encoding="utf-8")
     cid = str(chat_row["id"])
-    history_note = _prior_history_note(con, cid, text)
+    history_note = _prior_history_note(con, cid, text, before_id=before_id)
     replacements = {
         "OWNER": str(config_runtime.settings().get("owner_name", "the user")),
         "PROJECTS_CONTEXT": _projects_context(layout),
@@ -614,6 +659,7 @@ def _row_to_chat(row: sqlite3.Row, *, running: bool = False) -> dict[str, Any]:
         "title": str(row["title"]),
         "tool": cast(str | None, row["tool"]),
         "draft": draft,
+        "is_main": bool(row["is_main"]),
         "running": bool(running),
         "created_at": str(row["created_at"]),
         "updated_at": str(row["updated_at"]),
@@ -643,7 +689,17 @@ def _finalize_row(con: sqlite3.Connection, row: sqlite3.Row, *, clock: datetime 
         return False
 
     reply = (runner.last_message(handle, REPLY_LIMIT) or "").strip()
-    failed = (code != 0) or (not reply)
+    failed = code != 0
+    if not reply and not failed:
+        att_row = con.execute("SELECT attachments FROM global_chat_messages WHERE id=?", (row["id"],)).fetchone()
+        has_atts = False
+        if att_row and att_row["attachments"]:
+            try:
+                parsed_atts: object = json.loads(str(att_row["attachments"]))
+                has_atts = isinstance(parsed_atts, list) and bool(cast(list[Any], parsed_atts))
+            except ValueError:
+                has_atts = False
+        failed = not has_atts
     if not reply and failed:
         reply = f"(답을 받지 못했어요: exit {code})"
         err = _tail(handle, 1500).strip()
@@ -718,10 +774,10 @@ def list_chats(con: sqlite3.Connection, *, finalize: bool = True, clock: datetim
                   EXISTS(SELECT 1 FROM global_chat_messages m
                          WHERE m.conversation_id=c.id AND m.role='assistant' AND m.text IS NULL) AS _running,
                   COALESCE((SELECT substr(m.text, 1, 140) FROM global_chat_messages m
-                            WHERE m.conversation_id=c.id AND m.text IS NOT NULL
+                            WHERE m.conversation_id=c.id AND m.role != 'reset' AND m.text IS NOT NULL
                             ORDER BY m.id DESC LIMIT 1), '') AS _preview
            FROM global_chat_conversations c
-           ORDER BY c.updated_at DESC, c.rowid DESC"""
+           ORDER BY COALESCE(c.is_main, 0) DESC, c.updated_at DESC, c.rowid DESC"""
     ).fetchall()
     out: list[dict[str, Any]] = []
     for row in rows:
@@ -731,17 +787,105 @@ def list_chats(con: sqlite3.Connection, *, finalize: bool = True, clock: datetim
     return out
 
 
-def create_chat(con: sqlite3.Connection, title: str | None = None, *, clock: datetime | ClockFn | None = None) -> dict[str, Any]:
+def create_chat(
+    con: sqlite3.Connection,
+    title: str | None = None,
+    *,
+    is_main: bool | None = None,
+    clock: datetime | ClockFn | None = None,
+) -> dict[str, Any]:
     clean_title = _optional_str(title, "title", max_len=80) or DEFAULT_TITLE
     now_iso = _now_iso(clock)
     chat_id = f"gc_{uuid.uuid4().hex[:12]}"
     with _write(con):
+        if is_main is None:
+            has_main = (
+                con.execute("SELECT 1 FROM global_chat_conversations WHERE is_main=1 LIMIT 1").fetchone() is not None
+            )
+            row_is_main = 0 if has_main else 1
+        else:
+            row_is_main = 1 if is_main else 0
         con.execute(
-            """INSERT INTO global_chat_conversations(id, title, session, tool, draft_json, created_at, updated_at)
-               VALUES(?,?,?,?,?,?,?)""",
-            (chat_id, clean_title, None, None, None, now_iso, now_iso),
+            """INSERT INTO global_chat_conversations(id, title, session, tool, draft_json, created_at, updated_at, is_main)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (chat_id, clean_title, None, None, None, now_iso, now_iso, row_is_main),
         )
     return get_chat(con, chat_id, finalize=False, clock=clock)
+
+
+def main_chat(
+    con: sqlite3.Connection,
+    *,
+    finalize: bool = True,
+    clock: datetime | ClockFn | None = None,
+) -> dict[str, Any]:
+    """Return the single main global chat, promoting the latest existing conversation or auto-creating one."""
+    row = con.execute("SELECT id FROM global_chat_conversations WHERE is_main=1 LIMIT 1").fetchone()
+    if row is None:
+        with _write(con):
+            row = con.execute("SELECT id FROM global_chat_conversations WHERE is_main=1 LIMIT 1").fetchone()
+            if row is None:
+                latest = con.execute(
+                    "SELECT id FROM global_chat_conversations ORDER BY updated_at DESC, rowid DESC LIMIT 1"
+                ).fetchone()
+                if latest is not None:
+                    chat_id = str(latest["id"])
+                    con.execute("UPDATE global_chat_conversations SET is_main=1 WHERE id=?", (chat_id,))
+                else:
+                    chat_id = f"gc_{uuid.uuid4().hex[:12]}"
+                    now_iso = _now_iso(clock)
+                    con.execute(
+                        """INSERT INTO global_chat_conversations(id, title, session, tool, draft_json, created_at, updated_at, is_main)
+                           VALUES(?,?,?,?,?,?,?,1)""",
+                        (chat_id, DEFAULT_TITLE, None, None, None, now_iso, now_iso),
+                    )
+            else:
+                chat_id = str(row["id"])
+    else:
+        chat_id = str(row["id"])
+    return get_chat(con, chat_id, finalize=finalize, clock=clock)
+
+
+def reset_chat(
+    con: sqlite3.Connection,
+    chat_id: str,
+    reason: str | None = None,
+    *,
+    clock: datetime | ClockFn | None = None,
+) -> dict[str, Any]:
+    """Clear the main conversation's active session and record a role='reset' boundary divider."""
+    cid = _require_chat_id(chat_id)
+    marker_text = _optional_str(reason, "reason", max_len=500) or RESET_DEFAULT_TEXT
+    c0 = _load_chat_row(con, cid)
+    if not bool(c0.get("is_main")):
+        raise GlobalChatConflict("아카이브된 대화는 읽기 전용이에요")
+    _finalize_chat(con, cid, clock=clock)
+    now_iso = _now_iso(clock)
+    with _write(con):
+        c = _load_chat_row(con, cid)
+        if not bool(c.get("is_main")):
+            raise GlobalChatConflict("아카이브된 대화는 읽기 전용이에요")
+        if con.execute(
+            "SELECT 1 FROM global_chat_messages WHERE conversation_id=? AND role='assistant' AND text IS NULL LIMIT 1",
+            (cid,),
+        ).fetchone():
+            raise GlobalChatConflict("이전 답을 기다리는 중이에요")
+        con.execute(
+            "UPDATE global_chat_conversations SET session=NULL, draft_json=NULL, updated_at=? WHERE id=?",
+            (now_iso, cid),
+        )
+        cur = con.execute(
+            """INSERT INTO global_chat_messages(conversation_id, role, text, ts, finished_at)
+               VALUES(?, 'reset', ?, ?, ?)""",
+            (cid, marker_text, now_iso, now_iso),
+        )
+        marker_id = int(cur.lastrowid or 0)
+    return {
+        "ok": True,
+        "id": cid,
+        "message_id": marker_id,
+        "chat": get_chat(con, cid, finalize=False, clock=clock),
+    }
 
 
 def get_chat(
@@ -790,19 +934,52 @@ def rename_chat(
     return get_chat(con, cid, finalize=False, clock=clock)
 
 
+def _serialize_attachments(cid: str, raw_attachments: object) -> list[dict[str, Any]]:
+    if not isinstance(raw_attachments, str) or not raw_attachments:
+        return []
+    try:
+        parsed: object = json.loads(raw_attachments)
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in cast(list[Any], parsed):
+        if not isinstance(item, dict):
+            continue
+        a = cast(dict[str, Any], item)
+        name = str(a.get("name") or "")
+        stored = str(a.get("file") or "")
+        if not name or not stored:
+            continue
+        raw_type = str(a.get("type") or "")
+        mime = raw_type if raw_type and raw_type != "application/octet-stream" else chat_attachments.mime_type(name)
+        out.append({
+            "name": name,
+            "file": stored,
+            "size": int(a.get("size") or 0),
+            "type": mime,
+            "image": mime in IMAGES,
+            "url": f"/api/global-chat/file?id={quote(cid, safe='')}&name={quote(stored, safe='')}",
+        })
+    return out
+
+
 def _serialize_message(row: sqlite3.Row) -> dict[str, Any]:
     handle = cast(str | None, row["handle"])
     role = str(row["role"])
+    cid = str(row["conversation_id"])
     agent = runner.settings_of(handle).get("agent") if role == "assistant" and handle else None
     return {
         "id": int(row["id"]),
-        "conversation_id": str(row["conversation_id"]),
+        "conversation_id": cid,
         "role": role,
         "text": cast(str | None, row["text"]),
         "ts": str(row["ts"]),
         "agent": agent,
         "failed": bool(row["failed"]),
         "finished_at": cast(str | None, row["finished_at"]),
+        "attachments": _serialize_attachments(cid, row["attachments"]),
     }
 
 
@@ -814,7 +991,7 @@ def messages(
 ) -> dict[str, Any]:
     chat = get_chat(con, chat_id, finalize=True, clock=clock)
     rows = con.execute(
-        """SELECT id, conversation_id, role, text, ts, handle, failed, finished_at
+        """SELECT id, conversation_id, role, text, ts, handle, failed, finished_at, attachments
            FROM global_chat_messages WHERE conversation_id=? ORDER BY id ASC""",
         (chat["id"],),
     ).fetchall()
@@ -848,7 +1025,7 @@ def turn_state(
     if finalize:
         _finalize_chat(con, cid, clock=clock)
 
-    cols = "id, conversation_id, role, text, ts, handle, failed, finished_at"
+    cols = "id, conversation_id, role, text, ts, handle, failed, finished_at, attachments"
     if turn_id is not None:
         row = con.execute(
             f"SELECT {cols} FROM global_chat_messages WHERE conversation_id=? AND id=? AND role='assistant'",
@@ -919,59 +1096,100 @@ def send(
     con: sqlite3.Connection,
     chat_id: str,
     text: object,
+    files: object = None,
     *,
     clock: datetime | ClockFn | None = None,
 ) -> dict[str, Any]:
-    if not isinstance(text, str):
+    if text is None:
+        clean_text = ""
+    elif isinstance(text, str):
+        clean_text = text.strip()
+    else:
         raise GlobalChatError(f"메시지는 1~{MAX_TEXT}자로 입력해 주세요")
-    clean_text = text.strip()
-    if not clean_text or len(clean_text) > MAX_TEXT:
+    if files is not None and not isinstance(files, list):
+        raise GlobalChatError("files는 목록이어야 해요")
+    file_list: list[Any] = cast(list[Any], files) if files is not None else []
+    has_files = bool(file_list)
+    if (not clean_text and not has_files) or len(clean_text) > MAX_TEXT:
         raise GlobalChatError(f"메시지는 1~{MAX_TEXT}자로 입력해 주세요")
 
     cid = _require_chat_id(chat_id)
-    _load_chat_row(con, cid)
+    c0 = _load_chat_row(con, cid)
+    if not bool(c0.get("is_main")):
+        raise GlobalChatConflict("아카이브된 대화는 읽기 전용이에요")
     _finalize_chat(con, cid, clock=clock)
+    if con.execute(
+        "SELECT 1 FROM global_chat_messages WHERE conversation_id=? AND role='assistant' AND text IS NULL LIMIT 1",
+        (cid,),
+    ).fetchone():
+        raise GlobalChatConflict("이전 답을 기다리는 중이에요")
+
+    try:
+        prepared = chat_attachments.prepare_files(file_list, max_file=MAX_FILE, max_files=MAX_FILES)
+    except chat_attachments.AttachmentError as err:
+        raise GlobalChatError(str(err), 400) from None
 
     tool = str(runner.resolve(None, role="chat")["tool"])
     now_iso = _now_iso(clock)
 
-    with _write(con):
-        c = _load_chat_row(con, cid)
-        if con.execute(
-            "SELECT 1 FROM global_chat_messages WHERE conversation_id=? AND role='assistant' AND text IS NULL LIMIT 1",
-            (cid,),
-        ).fetchone():
-            raise GlobalChatConflict("이전 답을 기다리는 중이에요")
-
-        resume = cast(str | None, c["session"]) if c["session"] and c["tool"] == tool else None
-        if (
-            not con.execute(
-                "SELECT 1 FROM global_chat_messages WHERE conversation_id=? AND role='user' LIMIT 1",
+    with ExitStack() as rollback:
+        with _write(con):
+            c = _load_chat_row(con, cid)
+            if not bool(c.get("is_main")):
+                raise GlobalChatConflict("아카이브된 대화는 읽기 전용이에요")
+            if con.execute(
+                "SELECT 1 FROM global_chat_messages WHERE conversation_id=? AND role='assistant' AND text IS NULL LIMIT 1",
                 (cid,),
-            ).fetchone()
-            and c["title"] == DEFAULT_TITLE
-        ):
-            new_title = " ".join(clean_text.split())[:60] or DEFAULT_TITLE
-            con.execute("UPDATE global_chat_conversations SET title=? WHERE id=?", (new_title, cid))
+            ).fetchone():
+                raise GlobalChatConflict("이전 답을 기다리는 중이에요")
 
-        con.execute(
-            "INSERT INTO global_chat_messages(conversation_id, role, text, ts) VALUES(?,?,?,?)",
-            (cid, "user", clean_text, now_iso),
-        )
-        cur = con.execute(
-            "INSERT INTO global_chat_messages(conversation_id, role, ts) VALUES(?,?,?)",
-            (cid, "assistant", now_iso),
-        )
-        turn_id = int(cur.lastrowid or 0)
-        con.execute("UPDATE global_chat_conversations SET updated_at=? WHERE id=?", (now_iso, cid))
+            try:
+                atts = chat_attachments.save_files(_upload_dir(cid), prepared, rollback)
+            except chat_attachments.AttachmentError as err:
+                raise GlobalChatError(str(err), 400) from None
+
+            resume = cast(str | None, c["session"]) if c["session"] and c["tool"] == tool else None
+            if (
+                not con.execute(
+                    "SELECT 1 FROM global_chat_messages WHERE conversation_id=? AND role='user' LIMIT 1",
+                    (cid,),
+                ).fetchone()
+                and c["title"] == DEFAULT_TITLE
+            ):
+                title_source = clean_text or " ".join(str(a["name"]) for a in atts)
+                new_title = " ".join(title_source.split())[:60] or DEFAULT_TITLE
+                con.execute("UPDATE global_chat_conversations SET title=? WHERE id=?", (new_title, cid))
+
+            user_cur = con.execute(
+                "INSERT INTO global_chat_messages(conversation_id, role, text, ts, attachments) VALUES(?,?,?,?,?)",
+                (cid, "user", clean_text, now_iso, json.dumps(atts, ensure_ascii=False) if atts else None),
+            )
+            user_msg_id = int(user_cur.lastrowid or 0)
+            cur = con.execute(
+                "INSERT INTO global_chat_messages(conversation_id, role, ts) VALUES(?,?,?)",
+                (cid, "assistant", now_iso),
+            )
+            turn_id = int(cur.lastrowid or 0)
+            con.execute("UPDATE global_chat_conversations SET updated_at=? WHERE id=?", (now_iso, cid))
+        rollback.pop_all()
 
     try:
         layout = project_layout()
         add_dirs_plan = resolve_add_dirs(tool, resume=resume, layout=layout)
+        upload_dir = _upload_dir(cid)
+        msg_with_files = chat_attachments.with_files(clean_text, upload_dir, atts) if atts else clean_text
+        images = chat_attachments.image_paths(upload_dir, atts) if atts else []
         prompt_text = (
-            clean_text
+            msg_with_files
             if resume
-            else _render_prompt(con, c, clean_text, layout=layout, add_dirs_note=add_dirs_plan.note)
+            else _render_prompt(
+                con,
+                c,
+                msg_with_files,
+                layout=layout,
+                add_dirs_note=add_dirs_plan.note,
+                before_id=user_msg_id,
+            )
         )
         add_dirs_arg = list(add_dirs_plan.dirs) if add_dirs_plan.dirs else None
         handle = runner.launch(
@@ -980,8 +1198,10 @@ def send(
             f"global-chat-{cid}",
             resume=resume,
             split_stderr=True,
+            images=images,
             add_dirs=add_dirs_arg,
             role="chat",
+            chat_turn=(cid, turn_id),
             stream_events=True,
         )
     except Exception as e:  # noqa: BLE001
@@ -1024,6 +1244,54 @@ def send(
         "chat_id": cid,
         "add_dirs_mode": add_dirs_plan.mode,
     }
+
+
+def attach(
+    con: sqlite3.Connection,
+    paths: Sequence[Path],
+    *,
+    chat_id: str | None = None,
+    turn_id: int | str | None = None,
+) -> int:
+    """Append local files to the running global chat assistant message (invoked by `tp chat attach`)."""
+    ident = chat_id if chat_id is not None else os.environ.get("TP_CHAT_ID")
+    raw_turn = turn_id if turn_id is not None else os.environ.get("TP_CHAT_TURN_ID")
+    if not ident or not raw_turn:
+        raise GlobalChatError("전역 대화에서 답변을 작성하는 중에만 첨부할 수 있어요")
+    try:
+        turn_int = int(raw_turn)
+    except (TypeError, ValueError):
+        raise GlobalChatError("잘못된 메시지 id예요") from None
+    if turn_int <= 0:
+        raise GlobalChatError("잘못된 메시지 id예요")
+
+    try:
+        prepared = chat_attachments.prepare_files(list(paths), max_file=MAX_FILE, max_files=MAX_FILES)
+    except chat_attachments.AttachmentError as err:
+        raise GlobalChatError(str(err), 400) from None
+
+    with ExitStack() as rollback:
+        with _write(con):
+            row = con.execute(
+                """SELECT attachments, handle FROM global_chat_messages
+                   WHERE conversation_id=? AND id=? AND role='assistant' AND text IS NULL""",
+                (ident, turn_int),
+            ).fetchone()
+            if not row or (row["handle"] and not runner.running(str(row["handle"]))):
+                raise GlobalChatConflict("첨부할 답변이 진행 중이 아니에요")
+            existing: list[dict[str, Any]] = json.loads(row["attachments"] or "[]")
+            try:
+                chat_attachments.check_file_count(prepared, len(existing), max_files=MAX_FILES)
+                saved = chat_attachments.save_files(_upload_dir(ident), prepared, rollback)
+            except chat_attachments.AttachmentError as err:
+                raise GlobalChatError(str(err), 400) from None
+            existing.extend(saved)
+            con.execute(
+                "UPDATE global_chat_messages SET attachments=? WHERE id=?",
+                (json.dumps(existing, ensure_ascii=False), turn_int),
+            )
+        rollback.pop_all()
+    return len(prepared)
 
 
 def stop(
@@ -1080,3 +1348,7 @@ def delete_chat(con: sqlite3.Connection, chat_id: str) -> None:
         con.execute("DELETE FROM global_chat_conversations WHERE id=?", (cid,))
     for handle in handles:
         runner.stop(handle)
+    if GLOBAL_CHAT_ID_RE.fullmatch(cid) is not None:
+        upload_dir = _uploads_root() / cid
+        if not upload_dir.is_symlink() and upload_dir.exists():
+            shutil.rmtree(upload_dir, ignore_errors=True)

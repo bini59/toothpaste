@@ -13,11 +13,8 @@ Deleting the conversation deletes both.
 """
 from __future__ import annotations
 
-import base64
-import binascii
 import html
 import json
-import mimetypes
 import os
 import re
 import shutil
@@ -30,6 +27,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from . import agent_fallback
+from . import chat_attachments
 from . import config_schema
 from . import config_validation
 from . import notion_tickets
@@ -80,11 +78,9 @@ COMPACT_PROMPT = (
 _HANDOFF_TAG_RE = re.compile(r"<handoff>\s*(.*?)\s*</handoff>", re.DOTALL | re.IGNORECASE)
 _MEMORY_TAG_RE = re.compile(r"<project_memory>\s*(.*?)\s*</project_memory>", re.DOTALL | re.IGNORECASE)
 UPLOADS = DATA / "chat-uploads"
-MAX_FILE = 20 * 1024 * 1024
-MAX_FILES = 10
-IMAGES = {"image/png", "image/jpeg", "image/gif", "image/webp"}  # what codex --image and the thumbnails take
-_ARTIFACT_TYPES = {".html": "text/html", ".htm": "text/html", ".svg": "image/svg+xml"}
-_BAD_NAME = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]')
+MAX_FILE = chat_attachments.MAX_FILE
+MAX_FILES = chat_attachments.MAX_FILES
+IMAGES = set(chat_attachments.IMAGES)  # what codex --image and the thumbnails take
 _AGENT_UNSET = object()
 
 
@@ -153,10 +149,7 @@ def _conversation_agent(conv: dict) -> tuple[dict | None, dict]:
 
 
 def _mime_type(name: str) -> str:
-    ext = Path(name).suffix.lower()
-    if ext in _ARTIFACT_TYPES:
-        return _ARTIFACT_TYPES[ext]
-    return mimetypes.guess_type(name)[0] or "application/octet-stream"
+    return chat_attachments.mime_type(name)
 
 
 def _layout() -> list[dict]:
@@ -298,37 +291,18 @@ def _dir(ident: str):
 
 
 def _check_file_count(files: list, existing: int = 0) -> None:
-    if not isinstance(files, list) or existing + len(files) > MAX_FILES:
-        raise SystemExit(f"첨부는 메시지 하나에 {MAX_FILES}개까지 보낼 수 있어요")
+    try:
+        chat_attachments.check_file_count(files, existing, max_files=MAX_FILES)
+    except chat_attachments.AttachmentError as err:
+        raise SystemExit(str(err)) from None
 
 
 def _prepare_files(files: list) -> list[tuple[str, bytes]]:
     """Validate browser uploads (base64 objects) or CLI paths before taking the database write lock."""
-    _check_file_count(files)
-    todo = []
-    for f in files:
-        if isinstance(f, Path):
-            name = f.name
-        else:
-            name = f.get("name") if isinstance(f, dict) else None
-        name = name.strip() if isinstance(name, str) else ""
-        if not name or name.startswith(".") or len(name) > 120 or _BAD_NAME.search(name):
-            raise SystemExit(f"잘못된 파일 이름이에요: {str(name)[:120]!r} (/ \\ : * ? \" < > | 와 제어 문자, "
-                             "점으로 시작하는 이름은 쓸 수 없어요)")
-        try:
-            if isinstance(f, Path):
-                if not f.is_file():
-                    raise SystemExit(f"{f}: 첨부할 일반 파일을 찾을 수 없어요")
-                with f.open("rb") as src:
-                    data = src.read(MAX_FILE + 1)
-            else:
-                data = base64.b64decode(f.get("data") or "", validate=True)
-        except (binascii.Error, OSError, ValueError, TypeError):
-            raise SystemExit(f"{name}: 파일 내용을 읽지 못했어요") from None
-        if len(data) > MAX_FILE:
-            raise SystemExit(f"{name}: 파일이 너무 커요 (파일당 {MAX_FILE // 1048576}MB까지)")
-        todo.append((name, data))
-    return todo
+    try:
+        return chat_attachments.prepare_files(files, max_file=MAX_FILE, max_files=MAX_FILES)
+    except chat_attachments.AttachmentError as err:
+        raise SystemExit(str(err)) from None
 
 
 @contextmanager
@@ -344,20 +318,10 @@ def _attachment_transaction(con):
 def _save(ident: str, files: list[tuple[str, bytes]], rollback: ExitStack) -> list[dict]:
     if not files:
         return []
-    d = _dir(ident)
-    if d.is_symlink():
-        raise SystemExit("잘못된 대화 첨부 폴더예요")
-    d.mkdir(parents=True, exist_ok=True)
-    out = []
-    for name, data in files:
-        stored = f"{uuid.uuid4().hex[:8]}-{name.replace(',', '_')}"  # codex splits --image values on commas
-        path = d / stored
-        with path.open("xb") as dest:
-            rollback.callback(path.unlink, missing_ok=True)
-            dest.write(data)
-        out.append({"name": name, "file": stored, "size": len(data),
-                    "type": _mime_type(name)})
-    return out
+    try:
+        return chat_attachments.save_files(_dir(ident), files, rollback)
+    except chat_attachments.AttachmentError as err:
+        raise SystemExit(str(err)) from None
 
 
 def attach(paths: list[Path]) -> int:
@@ -386,20 +350,14 @@ def file_path(ident: str, name: str):
         d = _dir(ident)
     except SystemExit:
         return None
-    if d.is_symlink() or not name or "/" in name or "\\" in name:
-        return None
-    f = (d / name).resolve()
-    return f if f.parent == d.resolve() and f.is_file() else None
+    return chat_attachments.safe_file_path(d, name)
 
 
 def with_files(text: str, ident: str, atts: list[dict]) -> str:
     """The message as the agent gets it: the text plus the absolute paths of the attachments."""
     if not atts:
         return text
-    d = _dir(ident).resolve()
-    lines = "\n".join(f"- {d / a['file']}" + (" (이미지)" if a["type"] in IMAGES else "") for a in atts)
-    return (f"{text}\n\n" if text else "") + ("첨부 파일 (사용자가 이 메시지에 붙인 파일, Read 도구로 직접 열어 확인하세요; "
-                                                f"이미지는 내용을 보고 답하세요):\n{lines}")
+    return chat_attachments.with_files(text, _dir(ident), atts)
 
 
 def title_of(text: str) -> str:
