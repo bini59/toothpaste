@@ -6,26 +6,26 @@ import { useStreamTopic } from "../../app/stream";
 import type { ProjectDraft } from "../../types";
 import { createChatTurnStream, createInitialLiveTurn, type ChatTurnStream } from "../chat/chatStream";
 import { pollChat } from "../chat/pollChat";
-import type { ChatLiveTurn, Draft } from "../chat/types";
+import type { ChatLiveTurn, Draft, Upload } from "../chat/types";
 import { canonicalDraftKey } from "../onboardDraft";
 import {
-  createGlobalChat,
   deleteGlobalChat,
   getGlobalConversations,
+  getGlobalMain,
   getGlobalMessages,
   globalChatStreamUrl,
   renameGlobalChat,
+  resetGlobalChat,
   sendGlobalMessage,
   stopGlobalChat,
 } from "./api";
 import {
   applyDoneToGlobalThread,
   evaluateDraftAutoOpen,
-  resolveDeletedConversationFallback,
   resolveGlobalDraft,
-  upsertGlobalConversation,
+  splitGlobalMainAndArchive,
 } from "./helpers";
-import type { GlobalChatConversation, GlobalChatMobilePane, GlobalChatThread } from "./types";
+import type { GlobalChatMobilePane, GlobalChatThread } from "./types";
 
 const IDLE_DELAY_MS = 10_000;
 const BUSY_FALLBACK_DELAY_MS = 2_500;
@@ -77,6 +77,13 @@ export function useGlobalChat(routeConvId: string) {
     metaLegacy: Boolean(profile.metaLegacy) || (Boolean(profile.url) && !profile.meta),
   }).supportsFetchSse;
 
+  const mainRead = useCallback((signal: AbortSignal) => getGlobalMain(signal), []);
+  const {
+    value: mainData,
+    error: mainError,
+    reload: reloadMain,
+  } = useGlobalResource(mainRead);
+
   const listRead = useCallback((signal: AbortSignal) => getGlobalConversations(signal), []);
   const {
     value: conversations,
@@ -84,11 +91,14 @@ export function useGlobalChat(routeConvId: string) {
     error: listError,
     reload: reloadList,
   } = useGlobalResource(listRead);
-  const conversationsRef = useRef(conversations);
-  conversationsRef.current = conversations;
 
-  const [selectedId, setSelectedId] = useState<string>(routeConvId);
-  const [creating, setCreating] = useState(false);
+  const mainChat = mainData?.chat ?? null;
+  const mainId = mainChat?.id ?? "";
+  const { archives } = splitGlobalMainAndArchive(conversations, mainId || null);
+
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [archiveConvId, setArchiveConvId] = useState<string | null>(null);
+  const [resetting, setResetting] = useState(false);
   const [actionError, setActionError] = useState("");
   const [sending, setSending] = useState<Draft | null>(null);
   const [liveTurn, setLiveTurn] = useState<ChatLiveTurn | null>(null);
@@ -101,71 +111,20 @@ export function useGlobalChat(routeConvId: string) {
   const [mobilePane, setMobilePane] = useState<GlobalChatMobilePane>("chat");
   const [hasUnreadDraftUpdate, setHasUnreadDraftUpdate] = useState(false);
 
-  // Sync URL sub-route -> selectedId only when routeConvId itself changes externally (e.g. browser back/forward or deep link).
-  const prevRouteConvIdRef = useRef(routeConvId);
-  const pendingRouteConvIdRef = useRef<string | null>(null);
-  const routeConvIdRef = useRef(routeConvId);
-  routeConvIdRef.current = routeConvId;
-
-  const commitRouteHash = useCallback((targetId: string, mode: "push" | "replace") => {
-    if (typeof location === "undefined") {
-      pendingRouteConvIdRef.current = null;
-      prevRouteConvIdRef.current = targetId;
-      return;
-    }
-    const nextHash = globalChatHref(targetId || undefined);
-    if (routeConvIdRef.current === targetId) {
-      pendingRouteConvIdRef.current = null;
-      prevRouteConvIdRef.current = targetId;
-    } else {
-      pendingRouteConvIdRef.current = targetId;
-    }
-    if (mode === "replace") {
-      location.replace(nextHash);
-    } else {
-      location.hash = nextHash;
-    }
-  }, []);
-
+  // If navigated directly to an archived conversation URL (#chat/<archiveId>),
+  // open it in the read-only archive drawer while keeping the main timeline underneath.
   useEffect(() => {
-    if (routeConvId === prevRouteConvIdRef.current) return;
-    if (pendingRouteConvIdRef.current !== null) {
-      // Wait for our own location.hash/replace update to arrive via hashchange.
-      if (routeConvId === pendingRouteConvIdRef.current) {
-        pendingRouteConvIdRef.current = null;
-        prevRouteConvIdRef.current = routeConvId;
-      }
-      return;
+    if (!routeConvId || !mainId) return;
+    if (routeConvId !== mainId) {
+      setArchiveConvId(routeConvId);
+      setArchiveOpen(true);
     }
-    prevRouteConvIdRef.current = routeConvId;
-    if (routeConvId) {
-      setSelectedId(routeConvId);
-    }
-  }, [routeConvId]);
-
-  // Auto-select the latest conversation if none is selected and conversations exist.
-  useEffect(() => {
-    if (selectedId || !conversations || conversations.length === 0) return;
-    const first = conversations[0];
-    if (first) {
-      setSelectedId(first.id);
-    }
-  }, [conversations, selectedId]);
-
-  // If the selected conversation was deleted elsewhere, fall back to the newest remaining one.
-  useEffect(() => {
-    const fallback = resolveDeletedConversationFallback(conversations, selectedId);
-    if (fallback === null || fallback === selectedId) return;
-    setSelectedId(fallback);
-    if (routeConvId === selectedId) {
-      commitRouteHash(fallback, "replace");
-    }
-  }, [commitRouteHash, conversations, routeConvId, selectedId]);
+  }, [routeConvId, mainId]);
 
   const sseLiveRef = useRef(false);
   const threadRead = useCallback(
-    (signal: AbortSignal) => getGlobalMessages(selectedId, signal),
-    [selectedId],
+    (signal: AbortSignal) => getGlobalMessages(mainId, signal),
+    [mainId],
   );
   const threadDelay = useCallback(
     (t: GlobalChatThread | null) =>
@@ -178,10 +137,10 @@ export function useGlobalChat(routeConvId: string) {
     error: loadError,
     reload: reloadThread,
     reschedule,
-  } = useGlobalResource(selectedId ? threadRead : null, threadDelay);
+  } = useGlobalResource(mainId ? threadRead : null, threadDelay);
 
-  // Guard against showing the previous conversation's snapshot while the next one loads.
-  const thread = rawThread && rawThread.chat.id === selectedId ? rawThread : null;
+  // Guard against showing a previous profile/conversation snapshot while loading.
+  const thread = rawThread && rawThread.chat.id === mainId ? rawThread : null;
 
   const busy = Boolean(thread?.busy);
   const runningMsg = busy
@@ -225,7 +184,7 @@ export function useGlobalChat(routeConvId: string) {
 
   useEffect(() => {
     void profileKey;
-    if (!selectedId || !busy || !supportsFetchSse) {
+    if (!mainId || !busy || !supportsFetchSse) {
       cancelPendingRaf();
       streamRef.current?.close();
       streamRef.current = null;
@@ -239,7 +198,7 @@ export function useGlobalChat(routeConvId: string) {
     setLiveTurn(initial);
 
     const stream = createChatTurnStream({
-      url: globalChatStreamUrl(selectedId, activeTurnId),
+      url: globalChatStreamUrl(mainId, activeTurnId),
       initial,
       onState: (next, { event, wasLive }) => {
         commitLiveTurn(next, event === "delta" || event === "log");
@@ -259,6 +218,7 @@ export function useGlobalChat(routeConvId: string) {
         setLiveTurn(null);
         setThread((cur) => applyDoneToGlobalThread(cur, done));
         void reloadThread();
+        void reloadMain();
         void reloadList();
       },
     });
@@ -297,11 +257,12 @@ export function useGlobalChat(routeConvId: string) {
     busy,
     cancelPendingRaf,
     commitLiveTurn,
+    mainId,
     profileKey,
     reloadList,
+    reloadMain,
     reloadThread,
     reschedule,
-    selectedId,
     setThread,
     supportsFetchSse,
   ]);
@@ -315,13 +276,13 @@ export function useGlobalChat(routeConvId: string) {
     streamRef.current?.reconnectNow();
   }, []);
 
-  // Derive active project draft for the currently selected conversation.
+  // Derive active project draft for the main conversation.
   // Clear any manual card override as soon as the server sends a newer draft.
   const serverOrExtractedDraft = thread ? resolveGlobalDraft(thread.draft, thread.messages) : null;
   const serverDraftKey = canonicalDraftKey(serverOrExtractedDraft);
   const validOverride =
     draftOverride &&
-    draftOverride.convId === selectedId &&
+    draftOverride.convId === mainId &&
     draftOverride.baseServerDraftKey === serverDraftKey
       ? draftOverride
       : null;
@@ -329,18 +290,18 @@ export function useGlobalChat(routeConvId: string) {
   const activeDraftKey = canonicalDraftKey(activeDraft);
 
   useEffect(() => {
-    if (draftOverride && draftOverride.convId === selectedId && draftOverride.baseServerDraftKey !== serverDraftKey) {
+    if (draftOverride && draftOverride.convId === mainId && draftOverride.baseServerDraftKey !== serverDraftKey) {
       setDraftOverride(null);
     }
-  }, [draftOverride, selectedId, serverDraftKey]);
+  }, [draftOverride, mainId, serverDraftKey]);
 
-  // Track conversation & draft transitions so we only auto-open on newly produced / updated drafts.
+  // Track draft transitions so we only auto-open on newly produced / updated drafts.
   const seenRef = useRef<{ convId: string | null; draftKey: string }>({ convId: null, draftKey: "" });
   const mobilePaneRef = useRef(mobilePane);
   mobilePaneRef.current = mobilePane;
 
   useEffect(() => {
-    if (!selectedId) {
+    if (!mainId) {
       seenRef.current = { convId: null, draftKey: "" };
       setDraftPanelOpen(false);
       setHasUnreadDraftUpdate(false);
@@ -352,15 +313,15 @@ export function useGlobalChat(routeConvId: string) {
     const prev = seenRef.current;
     const { shouldOpenDesktop, shouldMarkMobileUnread } = evaluateDraftAutoOpen({
       prevConvId: prev.convId,
-      nextConvId: selectedId,
+      nextConvId: mainId,
       prevDraftKey: prev.draftKey,
       nextDraftKey: activeDraftKey,
     });
-    const switchedConv = prev.convId !== selectedId;
-    seenRef.current = { convId: selectedId, draftKey: activeDraftKey };
+    const switchedConv = prev.convId !== mainId;
+    seenRef.current = { convId: mainId, draftKey: activeDraftKey };
 
     if (switchedConv) {
-      setDraftOverride((cur) => (cur && cur.convId === selectedId ? cur : null));
+      setDraftOverride((cur) => (cur && cur.convId === mainId ? cur : null));
       setDraftPanelOpen(false);
       setHasUnreadDraftUpdate(false);
       setMobilePane("chat");
@@ -370,74 +331,26 @@ export function useGlobalChat(routeConvId: string) {
         setHasUnreadDraftUpdate(true);
       }
     }
-  }, [activeDraftKey, selectedId, thread]);
+  }, [activeDraftKey, mainId, thread]);
 
   const wasBusy = useRef(busy);
   useEffect(() => {
     if (wasBusy.current && !busy) {
       void reloadList();
+      void reloadMain();
     }
     wasBusy.current = busy;
-  }, [busy, reloadList]);
-
-  const selectConversation = useCallback(
-    (id: string) => {
-      setActionError("");
-      setSelectedId(id);
-      commitRouteHash(id, "push");
-    },
-    [commitRouteHash],
-  );
-
-  // Optimistically insert the newly created conversation before selecting it so the deleted-fallback
-  // effect does not bounce back to an older item while reloadList() is in flight; reloadList() also
-  // aborts any stale GET started prior to creation.
-  const applyCreatedConversation = useCallback(
-    (created: { id: string; chat: GlobalChatConversation }) => {
-      const entry = created.chat.id === created.id ? created.chat : { ...created.chat, id: created.id };
-      seenRef.current = { convId: created.id, draftKey: "" };
-      setDraftOverride(null);
-      setDraftPanelOpen(false);
-      setHasUnreadDraftUpdate(false);
-      setMobilePane("chat");
-      setConversations((cur) => upsertGlobalConversation(cur, entry));
-      setSelectedId(created.id);
-      commitRouteHash(created.id, "push");
-      return reloadList();
-    },
-    [commitRouteHash, reloadList, setConversations],
-  );
-
-  const createConversation = useCallback(async (title?: string): Promise<GlobalChatConversation | null> => {
-    setCreating(true);
-    setActionError("");
-    try {
-      const res = await createGlobalChat(title);
-      await applyCreatedConversation(res);
-      return res.chat;
-    } catch (e) {
-      setActionError((e as Error).message);
-      return null;
-    } finally {
-      setCreating(false);
-    }
-  }, [applyCreatedConversation]);
+  }, [busy, reloadList, reloadMain]);
 
   const send = useCallback(
-    async (text: string): Promise<boolean> => {
+    async (text: string, files: Upload[] = []): Promise<boolean> => {
       const clean = text.trim();
-      if (!clean) return false;
+      if (!mainId || (!clean && files.length === 0)) return false;
       setActionError("");
-      setSending({ text: clean, attachments: 0 });
+      setSending({ text: clean, attachments: files.length });
       try {
-        let targetId = selectedId;
-        if (!targetId) {
-          const created = await createGlobalChat();
-          targetId = created.id;
-          void applyCreatedConversation(created);
-        }
-        await sendGlobalMessage(targetId, clean);
-        await Promise.all([reloadThread(), reloadList()]);
+        await sendGlobalMessage(mainId, clean, files);
+        await Promise.all([reloadThread(), reloadMain(), reloadList()]);
         return true;
       } catch (e) {
         setActionError((e as Error).message);
@@ -446,76 +359,100 @@ export function useGlobalChat(routeConvId: string) {
         setSending(null);
       }
     },
-    [applyCreatedConversation, reloadList, reloadThread, selectedId],
+    [mainId, reloadList, reloadMain, reloadThread],
+  );
+
+  const reset = useCallback(
+    async (reason?: string): Promise<boolean> => {
+      if (!mainId || busy || resetting) return false;
+      setResetting(true);
+      setActionError("");
+      try {
+        await resetGlobalChat(mainId, reason);
+        seenRef.current = { convId: mainId, draftKey: "" };
+        setDraftOverride(null);
+        setDraftPanelOpen(false);
+        setHasUnreadDraftUpdate(false);
+        setMobilePane("chat");
+        await Promise.all([reloadThread(), reloadMain(), reloadList()]);
+        return true;
+      } catch (e) {
+        setActionError((e as Error).message);
+        return false;
+      } finally {
+        setResetting(false);
+      }
+    },
+    [busy, mainId, reloadList, reloadMain, reloadThread, resetting],
   );
 
   const stop = useCallback(async () => {
-    if (!selectedId) return;
+    if (!mainId) return;
     setActionError("");
     try {
-      await stopGlobalChat(selectedId);
+      await stopGlobalChat(mainId);
     } catch (e) {
       setActionError((e as Error).message);
     } finally {
-      await Promise.all([reloadThread(), reloadList()]);
+      await Promise.all([reloadThread(), reloadMain(), reloadList()]);
     }
-  }, [reloadList, reloadThread, selectedId]);
+  }, [mainId, reloadList, reloadMain, reloadThread]);
 
-  const rename = useCallback(
-    async (id: string, title: string): Promise<boolean> => {
+  const renameArchive = useCallback(
+    async (id: string, title: string): Promise<string | null> => {
       const clean = title.trim();
-      if (!clean) return false;
-      setActionError("");
+      if (!clean) return null;
       try {
         await renameGlobalChat(id, clean);
-        await Promise.all([reloadList(), id === selectedId ? reloadThread() : Promise.resolve()]);
-        return true;
+        await reloadList();
+        return null;
       } catch (e) {
-        setActionError((e as Error).message);
-        return false;
+        return (e as Error).message || "대화 이름을 바꾸지 못했어요.";
       }
     },
-    [reloadList, reloadThread, selectedId],
+    [reloadList],
   );
 
-  const remove = useCallback(
-    async (id: string): Promise<boolean> => {
-      setActionError("");
+  const removeArchive = useCallback(
+    async (id: string): Promise<string | null> => {
       try {
         await deleteGlobalChat(id);
-        const remaining = conversationsRef.current
-          ? conversationsRef.current.filter((c) => c.id !== id)
-          : null;
         setConversations((cur) => (cur ? cur.filter((c) => c.id !== id) : cur));
-        if (id === selectedId) {
-          const fallback = remaining?.[0]?.id ?? "";
-          setSelectedId(fallback);
-          setDraftOverride(null);
-          setDraftPanelOpen(false);
-          setHasUnreadDraftUpdate(false);
-          setMobilePane("chat");
-          commitRouteHash(fallback, "replace");
+        if (archiveConvId === id) {
+          setArchiveConvId(null);
         }
         await reloadList();
-        return true;
+        return null;
       } catch (e) {
-        setActionError((e as Error).message);
-        return false;
+        return (e as Error).message || "대화를 삭제하지 못했어요.";
       }
     },
-    [commitRouteHash, reloadList, selectedId, setConversations],
+    [archiveConvId, reloadList, setConversations],
   );
+
+  const openArchive = useCallback((id: string | null = null) => {
+    setArchiveConvId(id);
+    setArchiveOpen(true);
+  }, []);
+
+  const closeArchive = useCallback(() => {
+    setArchiveOpen(false);
+    setArchiveConvId(null);
+    if (routeConvId && mainId && routeConvId !== mainId && typeof location !== "undefined") {
+      location.hash = globalChatHref();
+    }
+  }, [mainId, routeConvId]);
 
   const openDraftPanel = useCallback(
     (draft?: ProjectDraft) => {
-      if (draft && selectedId) {
-        setDraftOverride({ convId: selectedId, draft, baseServerDraftKey: serverDraftKey });
+      if (draft && mainId) {
+        setDraftOverride({ convId: mainId, draft, baseServerDraftKey: serverDraftKey });
       }
       setDraftPanelOpen(true);
       setMobilePane("draft");
       setHasUnreadDraftUpdate(false);
     },
-    [selectedId, serverDraftKey],
+    [mainId, serverDraftKey],
   );
 
   const closeDraftPanel = useCallback(() => {
@@ -533,28 +470,34 @@ export function useGlobalChat(routeConvId: string) {
   }, []);
 
   return {
-    conversations,
+    mainChat,
+    mainError,
+    archives,
     listError,
-    selectedId,
+    selectedId: mainId,
     thread,
     busy,
+    resetting,
     liveTurn,
     reconnectStream,
-    loadError,
+    loadError: loadError || mainError,
     actionError,
-    creating,
     sending,
     activeDraft,
     activeDraftKey,
     draftPanelOpen,
     mobilePane,
     hasUnreadDraftUpdate,
-    selectConversation,
-    createConversation,
+    archiveOpen,
+    archiveConvId,
+    setArchiveConvId,
+    openArchive,
+    closeArchive,
     send,
+    reset,
     stop,
-    rename,
-    remove,
+    renameArchive,
+    removeArchive,
     openDraftPanel,
     closeDraftPanel,
     selectMobilePane,

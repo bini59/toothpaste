@@ -356,6 +356,7 @@ export function resolveGlobalDraft(
   }
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i];
+    if (m?.role === "reset") break;
     if (m?.role !== "assistant" || m.failed || !m.text) continue;
     const extracted = extractLatestProjectDraft(m.text);
     if (extracted) return extracted;
@@ -378,23 +379,19 @@ export function summarizeProjectDraft(draft: ProjectDraft): {
   };
 }
 
-/** Insert or move a conversation to the top of the list without duplicating its id. */
-export function upsertGlobalConversation(
+/** Separate the single main global conversation from read-only archived conversations. */
+export function splitGlobalMainAndArchive(
   conversations: readonly GlobalChatConversation[] | null,
-  entry: GlobalChatConversation,
-): GlobalChatConversation[] {
-  if (!conversations) return [entry];
-  return [entry, ...conversations.filter((c) => c.id !== entry.id)];
-}
-
-/** Return the fallback conversation id when the selected conversation is missing from the loaded list, or null if no change is needed. */
-export function resolveDeletedConversationFallback(
-  conversations: readonly GlobalChatConversation[] | null,
-  selectedId: string,
-): string | null {
-  if (!selectedId || !conversations) return null;
-  if (conversations.some((c) => c.id === selectedId)) return null;
-  return conversations[0]?.id ?? "";
+  mainId?: string | null,
+): { main: GlobalChatConversation | null; archives: GlobalChatConversation[] } {
+  if (!conversations?.length) return { main: null, archives: [] };
+  const main =
+    (mainId ? conversations.find((c) => c.id === mainId) : undefined) ??
+    conversations.find((c) => c.is_main) ??
+    null;
+  const resolvedMainId = mainId ?? main?.id ?? null;
+  const archives = conversations.filter((c) => !c.is_main && c.id !== resolvedMainId);
+  return { main, archives };
 }
 
 /** Determine whether a draft update should auto-open the desktop panel / mark mobile unread. */
@@ -435,7 +432,9 @@ export function applyDoneToGlobalThread(
   if (!thread || done.conversation_id !== thread.chat.id) return thread;
   let nextMessages = thread.messages;
   let nextChat = thread.chat;
-  if (done.message && (done.message.role === "assistant" || done.message.role === "user")) {
+  if (done.message && (done.message.role === "assistant" || done.message.role === "user" || done.message.role === "reset")) {
+    const idx = nextMessages.findIndex((m) => m.id === done.message?.id);
+    const prevAttachments = idx >= 0 ? (nextMessages[idx]?.attachments ?? []) : [];
     const incoming: GlobalChatMessage = {
       id: done.message.id,
       conversation_id: thread.chat.id,
@@ -445,8 +444,8 @@ export function applyDoneToGlobalThread(
       agent: done.message.agent,
       failed: done.message.failed,
       finished_at: done.message.finished_at,
+      attachments: prevAttachments,
     };
-    const idx = nextMessages.findIndex((m) => m.id === incoming.id);
     nextMessages = idx >= 0
       ? nextMessages.map((m, i) => (i === idx ? incoming : m))
       : [...nextMessages, incoming];
