@@ -294,4 +294,4 @@ bin/tp check --repo <name> --ref origin/main       # base 브랜치에서 검사
 
 ## 라이선스
 
-MIT — [LICENSE](LICENSE)를 참고하세요. 공개 저장소 내보내기 전 `scripts/oss-check.sh`(또는 `scripts/export-public.sh <dir>`)로 개인·사내 명칭, 하드코딩된 홈 경로, 토큰 형태 문자열 유입을 차단합니다.
+MIT — [LICENSE](LICENSE)를 참고하세요. 공개 저장소 내보내기 전 `scripts/oss-check.sh`(또는 `scripts/export-public.sh <dir>`)로 하드코딩된 홈 경로, 토큰 형태 문자열, PEM 개인키 유입을 차단합니다(추가 차단 패턴은 `OSS_CHECK_EXTRA_PATTERN_FILE` 환경변수로 주입할 수 있습니다).

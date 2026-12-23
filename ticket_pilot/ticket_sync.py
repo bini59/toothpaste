@@ -60,7 +60,7 @@ def issue_repos() -> dict:
     """{repo: (key prefix, label or None)} of the repos whose GitHub issues are tickets.
     settings.github_issues (legacy): every open issue. Repos of a `source: github` project (TP-92): open issues labeled
     `tp` only; the key prefix still comes from github_issues when the repo is listed there, else from the repo name
-    (32_Ticket_pilot -> TICKETPILO) so two repos do not both make GH-<n>."""
+    (ticket-pilot -> TICKETPILO) so two repos do not both make GH-<n>."""
     gi = settings().get("github_issues") or {}
     out = {repo: (prefix, None) for repo, prefix in gi.items()}
     for p in project_map().get("projects") or []:

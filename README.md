@@ -297,4 +297,4 @@ bin/tp check --repo <name> --ref origin/main       # test check commands on base
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Before publishing or exporting snapshots, run `scripts/oss-check.sh` (or `scripts/export-public.sh <dir>`) to verify zero personal names, hardcoded home paths, or token-shaped strings appear in tracked files.
+MIT — see [LICENSE](LICENSE). Before publishing or exporting snapshots, run `scripts/oss-check.sh` (or `scripts/export-public.sh <dir>`) to verify zero hardcoded home paths, token-shaped strings, or PEM private keys appear in tracked files (set `OSS_CHECK_EXTRA_PATTERN_FILE` for additional custom patterns).

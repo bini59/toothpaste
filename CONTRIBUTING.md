@@ -65,7 +65,7 @@ Full check suite by area:
 
 | Area | Command | What it verifies |
 |---|---|---|
-| **OSS / Secret Hygiene** *(always required)* | `scripts/oss-check.sh` | No personal names, hardcoded home paths, or token-shaped strings in tracked/new files |
+| **OSS / Secret Hygiene** *(always required)* | `scripts/oss-check.sh` | No hardcoded home paths, token-shaped strings, or PEM private keys in tracked/new files (plus optional `OSS_CHECK_EXTRA_PATTERN_FILE`) |
 | **Python lint & types** | `ruff check . && pyright` | Style rules and strict typing for listed modules in `pyproject.toml` |
 | **Python unit & invariant tests** | `python3 scripts/run_unit_tests.py` *(or `--changed`)* | Unit tests, API contracts, architecture boundaries, and guide sync invariants |
 | **Web dashboard** | `cd web && npm run check` | Biome lint, Knip unused-export check, and `*.check.*` node tests (also run `npm run build` for UI changes) |
