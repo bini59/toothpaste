@@ -1,9 +1,16 @@
+use crate::chat_view::{
+    CachedAttachmentImage, ImageViewerEntry, ImageViewerModal, build_draft_images,
+    can_accept_external_paths_drop, image_format_from_mime_or_name,
+};
 use crate::clarify_card::{
     ClarifyTarget, ClarifyUiState, render_clarify_card, render_clarify_pending_card,
     resolve_global_clarify_mode,
 };
-use crate::shell::{DesktopShell, ProjectTab, SettingsCallback, ShellAsyncEvent};
-use crate::theme::TpTheme;
+use crate::shell::{
+    DesktopShell, NavRoute, ProjectTab, SettingsCallback, ShellAsyncEvent, clipboard_has_image,
+    extract_chat_clipboard_attachments,
+};
+use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{PillTone, format_relative_time, pill_badge, text_badge_size, text_secondary_size};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -14,26 +21,30 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div,
+    AnyElement, ClipboardItem, Context, Entity, ExternalPaths, Image, InteractiveElement as _,
+    IntoElement, MouseButton, ObjectFit, ParentElement as _, PathPromptOptions, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, hsla, img,
     prelude::FluentBuilder as _, px, relative, rems,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::AbortHandle;
 use tp_core::{
     CHAT_BUBBLE_MAX_WIDTH_RATIO, CHAT_FALLBACK_POLL_DELAY_MS, CHAT_RECONNECT_DELAY_MS,
-    ChatLiveTurn, ChatStreamConnection, ChatToolStatus, GLOBAL_CHAT_EXAMPLES,
-    GLOBAL_CHAT_MAX_TEXT, GlobalChatConversation, GlobalChatMessagesResponse,
-    GlobalChatStreamEvent, GlobalChatStreamDone, MarkdownSegment, ProjectDraft, RequestSlot,
-    RequestToken, apply_done_to_global_thread, apply_global_stream_event_to_live_turn,
-    canonical_draft_key, parse_clarify_blocks, parse_clarify_blocks_with_streaming,
-    parse_markdown_segments, parse_project_draft_blocks,
-    resolve_deleted_global_conversation_fallback, resolve_global_draft, summarize_project_draft,
-    upsert_global_conversation,
+    COMPOSER_MAX_FILE_BYTES, ChatAttachment, ChatLiveTurn, ChatStreamConnection, ChatToolStatus,
+    DraftAttachment, GLOBAL_CHAT_EXAMPLES, GLOBAL_CHAT_MAX_TEXT, GlobalChatConversation,
+    GlobalChatMessage, GlobalChatMessagesResponse, GlobalChatStreamDone, GlobalChatStreamEvent,
+    MarkdownSegment, ProjectDraft, RequestSlot, RequestToken, apply_done_to_global_thread,
+    apply_global_stream_event_to_live_turn, archived_global_conversations, build_chat_send_files,
+    canonical_draft_key, filter_archived_global_conversations, format_artifact_size,
+    infer_content_type, is_image_filename, main_global_conversation, parse_clarify_blocks,
+    parse_clarify_blocks_with_streaming, parse_global_chat_file_params, parse_markdown_segments,
+    parse_project_draft_blocks, resolve_global_draft, summarize_project_draft,
+    upsert_global_conversation, validate_draft_attachments,
 };
 
-const GLOBAL_CHAT_SIDEBAR_WIDTH: f32 = 256.0;
 const GLOBAL_CHAT_IDLE_POLL_MS: u64 = 10_000;
 
 fn source_label_ko(source: &str) -> &'static str {
@@ -51,7 +62,9 @@ pub struct GlobalChatViewState {
     pub conversations_loaded: bool,
     pub list_req: RequestSlot<()>,
     pub list_error: Option<String>,
-    pub creating: bool,
+
+    pub main_id: Option<String>,
+    pub main_req: RequestSlot<()>,
 
     pub selected_id: Option<String>,
     pub thread: Option<GlobalChatMessagesResponse>,
@@ -61,16 +74,28 @@ pub struct GlobalChatViewState {
 
     pub sending: bool,
     pub stopping: bool,
+    pub resetting: bool,
+    pub reset_notice: Option<String>,
     pub pending_user_text: Option<String>,
+    pub pending_user_attachments: Vec<DraftAttachment>,
+    pub pending_user_images: Vec<Option<Arc<Image>>>,
 
     pub live_turn: Option<ChatLiveTurn>,
     pub stream_slot: RequestSlot<()>,
     pub stream_abort: Option<AbortHandle>,
     pub poll_abort: Option<AbortHandle>,
 
+    pub archive_modal_open: bool,
+    pub archive_search_query: String,
     pub renaming_id: Option<String>,
     pub confirm_delete_id: Option<String>,
     pub expanded_draft_json: HashSet<String>,
+
+    pub draft_attachments: Vec<DraftAttachment>,
+    pub draft_images: Vec<Option<Arc<Image>>>,
+    pub cached_images: HashMap<String, CachedAttachmentImage>,
+    pub image_viewer: Option<ImageViewerModal>,
+    pub attachment_notice: Option<String>,
 
     pub saved_project_banner: Option<(String, String)>,
     pub timeline_scroll: ScrollHandle,
@@ -84,7 +109,8 @@ impl Default for GlobalChatViewState {
             conversations_loaded: false,
             list_req: RequestSlot::default(),
             list_error: None,
-            creating: false,
+            main_id: None,
+            main_req: RequestSlot::default(),
             selected_id: None,
             thread: None,
             thread_req: RequestSlot::default(),
@@ -92,14 +118,25 @@ impl Default for GlobalChatViewState {
             action_error: None,
             sending: false,
             stopping: false,
+            resetting: false,
+            reset_notice: None,
             pending_user_text: None,
+            pending_user_attachments: Vec::new(),
+            pending_user_images: Vec::new(),
             live_turn: None,
             stream_slot: RequestSlot::default(),
             stream_abort: None,
             poll_abort: None,
+            archive_modal_open: false,
+            archive_search_query: String::new(),
             renaming_id: None,
             confirm_delete_id: None,
             expanded_draft_json: HashSet::new(),
+            draft_attachments: Vec::new(),
+            draft_images: Vec::new(),
+            cached_images: HashMap::new(),
+            image_viewer: None,
+            attachment_notice: None,
             saved_project_banner: None,
             timeline_scroll: ScrollHandle::new(),
             clarify_ui: ClarifyUiState::default(),
@@ -148,6 +185,9 @@ impl GlobalChatViewState {
         if let Some(thread) = self.thread.as_mut().filter(|t| t.chat.id == conversation_id) {
             apply_done_to_global_thread(thread, done);
             let chat_copy = thread.chat.clone();
+            if chat_copy.is_main {
+                self.main_id = Some(chat_copy.id.clone());
+            }
             self.conversations = upsert_global_conversation(&self.conversations, chat_copy);
         }
         self.clarify_ui.clear_custom_inputs();
@@ -155,8 +195,54 @@ impl GlobalChatViewState {
         true
     }
 
+    pub fn is_viewing_archive(&self) -> bool {
+        if let Some(thread) = self.active_thread() {
+            return !thread.chat.is_main;
+        }
+        if let Some(sel) = self.selected_id.as_deref() {
+            if let Some(main_id) = self.main_id.as_deref() {
+                return sel != main_id;
+            }
+            if let Some(conv) = self.conversations.iter().find(|c| c.id == sel) {
+                return !conv.is_main;
+            }
+        }
+        false
+    }
+
+    pub fn archived_count(&self) -> usize {
+        archived_global_conversations(&self.conversations).len()
+    }
+
+    pub fn can_reset(&self) -> bool {
+        !self.is_viewing_archive()
+            && !self.resetting
+            && !self.sending
+            && !self.is_busy()
+            && self.live_turn.is_none()
+            && !self.stopping
+            && self.pending_user_text.is_none()
+            && (self.selected_id.is_some() || self.main_id.is_some())
+    }
+
+    pub fn can_send(&self) -> bool {
+        !self.is_viewing_archive()
+            && !self.resetting
+            && !self.sending
+            && !self.is_busy()
+            && self.live_turn.is_none()
+            && !self.stopping
+            && self.pending_user_text.is_none()
+    }
+
+    pub fn can_accept_file_drop(&self) -> bool {
+        self.can_send() && self.image_viewer.is_none() && !self.archive_modal_open
+    }
+
     pub fn is_active_clarify_card_key(&self, card_key: &str) -> bool {
-        if self.sending
+        if self.is_viewing_archive()
+            || self.resetting
+            || self.sending
             || self.is_busy()
             || self.live_turn.is_some()
             || self.pending_user_text.is_some()
@@ -192,26 +278,54 @@ impl GlobalChatViewState {
         self.active_thread().is_some_and(|t| t.busy.is_some())
     }
 
+    pub fn clear_pending_user_turn(&mut self) {
+        self.pending_user_text = None;
+        self.pending_user_attachments.clear();
+        self.pending_user_images.clear();
+    }
+
+    pub fn clear_draft_attachments(&mut self) {
+        self.draft_attachments.clear();
+        self.draft_images.clear();
+    }
+
+    pub fn clear_transient_ui(&mut self) {
+        self.archive_modal_open = false;
+        self.image_viewer = None;
+        self.attachment_notice = None;
+        self.renaming_id = None;
+        self.confirm_delete_id = None;
+    }
+
     pub fn reset_for_profile_switch(&mut self) {
         self.abort_stream();
         self.abort_poll();
         self.list_req.invalidate();
+        self.main_req.invalidate();
         self.thread_req.invalidate();
         self.conversations.clear();
         self.conversations_loaded = false;
         self.list_error = None;
-        self.creating = false;
+        self.main_id = None;
         self.selected_id = None;
         self.thread = None;
         self.thread_error = None;
         self.action_error = None;
         self.sending = false;
         self.stopping = false;
-        self.pending_user_text = None;
+        self.resetting = false;
+        self.reset_notice = None;
+        self.clear_pending_user_turn();
         self.live_turn = None;
+        self.archive_modal_open = false;
+        self.archive_search_query.clear();
         self.renaming_id = None;
         self.confirm_delete_id = None;
         self.expanded_draft_json.clear();
+        self.clear_draft_attachments();
+        self.cached_images.clear();
+        self.image_viewer = None;
+        self.attachment_notice = None;
         self.saved_project_banner = None;
         self.clarify_ui.reset();
     }
@@ -219,6 +333,7 @@ impl GlobalChatViewState {
     pub fn leave_view(&mut self) {
         self.abort_stream();
         self.abort_poll();
+        self.clear_transient_ui();
     }
 
     pub fn scroll_to_bottom(&self) {
@@ -237,7 +352,7 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) {
         let target_id = conversation_id.filter(|s| !s.trim().is_empty());
-        let needs_thread = if let Some(ref cid) = target_id {
+        if let Some(cid) = target_id {
             let changed = self.global_chat_state.selected_id.as_deref() != Some(cid.as_str());
             if changed {
                 self.global_chat_state.abort_stream();
@@ -247,35 +362,99 @@ impl DesktopShell {
                 self.global_chat_state.live_turn = None;
                 self.global_chat_state.thread_error = None;
                 self.global_chat_state.action_error = None;
-                self.global_chat_state.pending_user_text = None;
+                self.global_chat_state.reset_notice = None;
+                self.global_chat_state.clear_pending_user_turn();
                 self.global_chat_state.stopping = false;
+                self.global_chat_state.renaming_id = None;
                 self.global_chat_state.confirm_delete_id = None;
                 self.global_chat_state.expanded_draft_json.clear();
                 self.global_chat_state.clarify_ui.reset();
                 self.global_chat_state.saved_project_banner = None;
             }
-            changed || self.global_chat_state.active_thread().is_none()
+            self.load_global_chat_conversations(cx);
+            if self.global_chat_state.main_id.is_none() {
+                self.load_global_chat_main(false, cx);
+            }
+            self.load_global_chat_messages(cid, cx);
         } else {
-            false
-        };
-
-        self.load_global_chat_conversations(cx);
-        if needs_thread && let Some(cid) = target_id {
-            self.load_global_chat_messages(cid, cx);
-        } else if let Some(cid) = self.global_chat_state.selected_id.clone() {
-            self.load_global_chat_messages(cid, cx);
+            self.load_global_chat_conversations(cx);
+            if let Some(cid) = self.global_chat_state.selected_id.clone() {
+                if self.global_chat_state.main_id.is_none() {
+                    self.load_global_chat_main(false, cx);
+                }
+                self.load_global_chat_messages(cid, cx);
+            } else {
+                self.load_global_chat_main(true, cx);
+            }
         }
     }
 
     pub(crate) fn refresh_global_chat_on_topic_update(&mut self, cx: &mut Context<Self>) {
         self.load_global_chat_conversations(cx);
         if !self.global_chat_state.sending
+            && !self.global_chat_state.resetting
             && let Some(cid) = self.global_chat_state.selected_id.clone()
             && self.global_chat_state.stream_abort.is_none()
             && !self.global_chat_state.stream_slot.is_in_flight()
         {
             self.load_global_chat_messages(cid, cx);
         }
+    }
+
+    pub(crate) fn load_global_chat_main(&mut self, select_main: bool, _cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let req_token = self.global_chat_state.main_req.begin();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.fetch_global_chat_main().await;
+            let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(
+                Box::new(move |this, cx| {
+                    if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                        return;
+                    }
+                    if this.global_chat_state.main_req.finish(req_token).is_none() {
+                        return;
+                    }
+                    match res {
+                        Ok(resp) => {
+                            let main_id = resp.chat.id.clone();
+                            this.global_chat_state.main_id = Some(main_id.clone());
+                            if let Some(existing) = this
+                                .global_chat_state
+                                .conversations
+                                .iter_mut()
+                                .find(|c| c.id == main_id)
+                            {
+                                *existing = resp.chat;
+                            } else {
+                                this.global_chat_state.conversations = upsert_global_conversation(
+                                    &this.global_chat_state.conversations,
+                                    resp.chat,
+                                );
+                            }
+                            if select_main || this.global_chat_state.selected_id.is_none() {
+                                let changed = this.global_chat_state.selected_id.as_deref()
+                                    != Some(main_id.as_str());
+                                this.global_chat_state.selected_id = Some(main_id.clone());
+                                if changed {
+                                    this.global_chat_state.thread = None;
+                                    this.global_chat_state.thread_error = None;
+                                }
+                                this.load_global_chat_messages(main_id, cx);
+                            }
+                        }
+                        Err(e) => {
+                            if select_main {
+                                this.global_chat_state.thread_error = Some(e.to_string());
+                            }
+                        }
+                    }
+                    cx.notify();
+                }),
+            )));
+        });
     }
 
     pub(crate) fn load_global_chat_conversations(&mut self, _cx: &mut Context<Self>) {
@@ -298,37 +477,20 @@ impl DesktopShell {
                         Ok(resp) => {
                             this.global_chat_state.list_error = None;
                             this.global_chat_state.conversations_loaded = true;
+                            if let Some(main) = main_global_conversation(&resp.conversations) {
+                                this.global_chat_state.main_id = Some(main.id.clone());
+                            }
                             this.global_chat_state.conversations = resp.conversations;
 
-                            let selected_now = this
-                                .global_chat_state
-                                .selected_id
-                                .clone()
-                                .unwrap_or_default();
-                            if let Some(fallback) = resolve_deleted_global_conversation_fallback(
-                                &this.global_chat_state.conversations,
-                                &selected_now,
-                            ) {
-                                let next = (!fallback.is_empty()).then_some(fallback);
-                                this.global_chat_state.abort_stream();
-                                this.global_chat_state.abort_poll();
-                                this.global_chat_state.thread_req.invalidate();
-                                this.global_chat_state.selected_id = next.clone();
-                                this.global_chat_state.thread = None;
-                                this.global_chat_state.live_turn = None;
-                                this.global_chat_state.clarify_ui.reset();
-                                if let Some(cid) = next {
-                                    this.load_global_chat_messages(cid, cx);
-                                }
-                            } else if this.global_chat_state.selected_id.is_none()
-                                && let Some(first) = this
+                            let selected_now = this.global_chat_state.selected_id.clone();
+                            if let Some(ref sel) = selected_now
+                                && !this
                                     .global_chat_state
                                     .conversations
-                                    .first()
-                                    .map(|c| c.id.clone())
+                                    .iter()
+                                    .any(|c| &c.id == sel)
                             {
-                                this.global_chat_state.selected_id = Some(first.clone());
-                                this.load_global_chat_messages(first, cx);
+                                this.return_to_main_global_chat(cx);
                             }
                         }
                         Err(e) => {
@@ -346,7 +508,11 @@ impl DesktopShell {
         conversation_id: String,
         cx: &mut Context<Self>,
     ) {
+        self.global_chat_state.archive_modal_open = false;
+        let is_main_target =
+            self.global_chat_state.main_id.as_deref() == Some(conversation_id.as_str());
         if self.global_chat_state.selected_id.as_deref() == Some(conversation_id.as_str()) {
+            cx.notify();
             return;
         }
         self.global_chat_state.abort_stream();
@@ -355,17 +521,56 @@ impl DesktopShell {
         self.global_chat_state.thread = None;
         self.global_chat_state.thread_error = None;
         self.global_chat_state.action_error = None;
+        self.global_chat_state.reset_notice = None;
         self.global_chat_state.live_turn = None;
-        self.global_chat_state.pending_user_text = None;
+        self.global_chat_state.clear_pending_user_turn();
         self.global_chat_state.stopping = false;
+        self.global_chat_state.renaming_id = None;
         self.global_chat_state.confirm_delete_id = None;
         self.global_chat_state.saved_project_banner = None;
         self.global_chat_state.expanded_draft_json.clear();
         self.global_chat_state.clarify_ui.reset();
-        self.route = crate::shell::NavRoute::GlobalChat {
-            conversation_id: Some(conversation_id.clone()),
+        self.route = NavRoute::GlobalChat {
+            conversation_id: if is_main_target {
+                None
+            } else {
+                Some(conversation_id.clone())
+            },
         };
         self.load_global_chat_messages(conversation_id, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn return_to_main_global_chat(&mut self, cx: &mut Context<Self>) {
+        self.global_chat_state.archive_modal_open = false;
+        self.global_chat_state.renaming_id = None;
+        self.global_chat_state.confirm_delete_id = None;
+        let known_main = self.global_chat_state.main_id.clone().or_else(|| {
+            main_global_conversation(&self.global_chat_state.conversations).map(|c| c.id.clone())
+        });
+        if let Some(main_id) = known_main {
+            self.global_chat_state.main_id = Some(main_id.clone());
+            self.select_global_chat_conversation(main_id, cx);
+        } else {
+            self.global_chat_state.abort_stream();
+            self.global_chat_state.abort_poll();
+            self.global_chat_state.selected_id = None;
+            self.global_chat_state.thread = None;
+            self.global_chat_state.thread_error = None;
+            self.global_chat_state.live_turn = None;
+            self.global_chat_state.clear_pending_user_turn();
+            self.global_chat_state.clarify_ui.reset();
+            self.route = NavRoute::GlobalChat {
+                conversation_id: None,
+            };
+            self.load_global_chat_main(true, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_global_chat_archive_modal(&mut self, cx: &mut Context<Self>) {
+        self.global_chat_state.archive_modal_open = true;
+        self.load_global_chat_conversations(cx);
         cx.notify();
     }
 
@@ -397,17 +602,20 @@ impl DesktopShell {
                     match res {
                         Ok(thread) => {
                             let is_busy = thread.busy.is_some();
-                            let active_turn = thread.busy.as_ref().and_then(|b| b.turn).or_else(|| {
-                                thread
-                                    .messages
-                                    .iter()
-                                    .rev()
-                                    .find(|m| m.role == "assistant" && m.text.is_none())
-                                    .map(|m| m.id)
-                            });
+                            let active_turn =
+                                thread.busy.as_ref().and_then(|b| b.turn).or_else(|| {
+                                    thread
+                                        .messages
+                                        .iter()
+                                        .rev()
+                                        .find(|m| m.role == "assistant" && m.text.is_none())
+                                        .map(|m| m.id)
+                                });
                             let chat_summary = thread.chat.clone();
+                            if chat_summary.is_main {
+                                this.global_chat_state.main_id = Some(chat_summary.id.clone());
+                            }
                             this.global_chat_state.thread_error = None;
-                            // Update in-place to avoid jumping the selected conversation to the top on read/poll.
                             if let Some(existing) = this
                                 .global_chat_state
                                 .conversations
@@ -422,14 +630,15 @@ impl DesktopShell {
                                 );
                             }
                             this.global_chat_state.thread = Some(thread);
+                            this.ensure_global_chat_attachment_images(cx);
+
                             if !is_busy {
                                 this.global_chat_state.abort_stream();
                                 this.global_chat_state.live_turn = None;
                                 this.global_chat_state.stopping = false;
-                                if matches!(
-                                    this.route,
-                                    crate::shell::NavRoute::GlobalChat { .. }
-                                ) {
+                                if matches!(this.route, NavRoute::GlobalChat { .. })
+                                    && !this.global_chat_state.is_viewing_archive()
+                                {
                                     this.schedule_global_chat_poll(
                                         conversation_id,
                                         GLOBAL_CHAT_IDLE_POLL_MS,
@@ -454,10 +663,7 @@ impl DesktopShell {
                                         Some(ChatLiveTurn::from_busy(busy_ref, Some("assistant")));
                                 }
                                 if !this.global_chat_state.stream_slot.is_in_flight()
-                                    && matches!(
-                                        this.route,
-                                        crate::shell::NavRoute::GlobalChat { .. }
-                                    )
+                                    && matches!(this.route, NavRoute::GlobalChat { .. })
                                 {
                                     let conn = this
                                         .global_chat_state
@@ -471,12 +677,12 @@ impl DesktopShell {
                                             cx,
                                         );
                                     } else {
-                                        let delay = if conn == Some(ChatStreamConnection::Reconnecting)
-                                        {
-                                            CHAT_RECONNECT_DELAY_MS
-                                        } else {
-                                            0
-                                        };
+                                        let delay =
+                                            if conn == Some(ChatStreamConnection::Reconnecting) {
+                                                CHAT_RECONNECT_DELAY_MS
+                                            } else {
+                                                0
+                                            };
                                         this.start_global_chat_stream(
                                             conversation_id,
                                             active_turn,
@@ -498,50 +704,50 @@ impl DesktopShell {
         });
     }
 
-    pub(crate) fn create_global_chat_conversation(&mut self, cx: &mut Context<Self>) {
-        if self.global_chat_state.creating {
+    pub(crate) fn reset_global_chat_session(&mut self, cx: &mut Context<Self>) {
+        if !self.global_chat_state.can_reset() {
             return;
         }
+        let Some(conv_id) = self
+            .global_chat_state
+            .selected_id
+            .clone()
+            .or_else(|| self.global_chat_state.main_id.clone())
+        else {
+            return;
+        };
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.global_chat_state.creating = true;
+        self.global_chat_state.resetting = true;
         self.global_chat_state.action_error = None;
+        self.global_chat_state.reset_notice = None;
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
-            let res = client.create_global_chat(None).await;
+            let res = client.reset_global_chat(&conv_id, None).await;
             let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(
                 Box::new(move |this, cx| {
                     if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                         return;
                     }
-                    this.global_chat_state.creating = false;
+                    this.global_chat_state.resetting = false;
                     match res {
-                        Ok(created) => {
-                            let new_id = created.id.clone();
+                        Ok(resp) => {
                             this.global_chat_state.conversations = upsert_global_conversation(
                                 &this.global_chat_state.conversations,
-                                created.chat.clone(),
+                                resp.chat,
                             );
-                            if matches!(this.route, crate::shell::NavRoute::GlobalChat { .. }) {
-                                this.global_chat_state.abort_stream();
-                                this.global_chat_state.abort_poll();
-                                this.global_chat_state.thread_req.invalidate();
-                                this.global_chat_state.selected_id = Some(new_id.clone());
-                                this.global_chat_state.thread = Some(GlobalChatMessagesResponse {
-                                    chat: created.chat,
-                                    messages: Vec::new(),
-                                    draft: created.draft,
-                                    busy: None,
-                                });
-                                this.global_chat_state.live_turn = None;
-                                this.global_chat_state.saved_project_banner = None;
-                                this.global_chat_state.thread_error = None;
-                                this.global_chat_state.expanded_draft_json.clear();
-                                this.global_chat_state.clarify_ui.reset();
-                                this.route = crate::shell::NavRoute::GlobalChat {
-                                    conversation_id: Some(new_id),
-                                };
+                            this.global_chat_state.expanded_draft_json.clear();
+                            this.global_chat_state.clarify_ui.reset();
+                            this.global_chat_state.saved_project_banner = None;
+                            this.global_chat_state.reset_notice = Some(
+                                "새 주제로 전환했어요. 이전 대화는 위쪽 타임라인에 그대로 남아 있어요."
+                                    .to_string(),
+                            );
+                            if this.global_chat_state.selected_id.as_deref()
+                                == Some(conv_id.as_str())
+                            {
+                                this.load_global_chat_messages(conv_id, cx);
                             }
                         }
                         Err(e) => {
@@ -562,10 +768,10 @@ impl DesktopShell {
     ) {
         let text = self.global_chat_composer_input.read(cx).value().to_string();
         let trimmed = text.trim().to_string();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && self.global_chat_state.draft_attachments.is_empty() {
             return;
         }
-        self.send_global_chat_text(trimmed, window, cx);
+        self.send_global_chat_text_inner(trimmed, true, window, cx);
     }
 
     pub(crate) fn send_global_chat_text(
@@ -589,20 +795,27 @@ impl DesktopShell {
     fn send_global_chat_text_inner(
         &mut self,
         text: String,
-        clear_composer: bool,
+        include_composer_attachments: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.global_chat_state.sending
-            || self.global_chat_state.is_busy()
-            || self.global_chat_state.live_turn.is_some()
-            || self.global_chat_state.stopping
-            || self.global_chat_state.pending_user_text.is_some()
-        {
+        if !self.global_chat_state.can_send() {
             return;
         }
         let trimmed = text.trim().to_string();
-        if trimmed.is_empty() {
+        let files = if include_composer_attachments {
+            match build_chat_send_files(&self.global_chat_state.draft_attachments) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.global_chat_state.action_error = Some(e);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        if trimmed.is_empty() && files.is_empty() {
             return;
         }
         if trimmed.chars().count() > GLOBAL_CHAT_MAX_TEXT {
@@ -616,22 +829,37 @@ impl DesktopShell {
             return;
         };
 
-        if clear_composer {
+        let pending_drafts = if include_composer_attachments {
+            let drafts = std::mem::take(&mut self.global_chat_state.draft_attachments);
+            let images = std::mem::take(&mut self.global_chat_state.draft_images);
             self.global_chat_composer_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
-        }
+            (drafts, images)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let restore_drafts = pending_drafts.0.clone();
+        let restore_images = pending_drafts.1.clone();
         self.global_chat_state.sending = true;
         self.global_chat_state.pending_user_text = Some(trimmed.clone());
+        self.global_chat_state.pending_user_attachments = pending_drafts.0;
+        self.global_chat_state.pending_user_images = pending_drafts.1;
         self.global_chat_state.action_error = None;
+        self.global_chat_state.reset_notice = None;
         self.global_chat_state.scroll_to_bottom();
 
-        let existing_id = self.global_chat_state.selected_id.clone();
+        let existing_id = self
+            .global_chat_state
+            .main_id
+            .clone()
+            .or_else(|| self.global_chat_state.selected_id.clone());
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let conv_id = match existing_id {
                 Some(id) if !id.is_empty() => id,
-                _ => match client.create_global_chat(None).await {
-                    Ok(created) => created.id,
+                _ => match client.fetch_global_chat_main().await {
+                    Ok(resp) => resp.chat.id,
                     Err(e) => {
                         let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(
                             Box::new(move |this, cx| {
@@ -639,7 +867,14 @@ impl DesktopShell {
                                     return;
                                 }
                                 this.global_chat_state.sending = false;
-                                this.global_chat_state.pending_user_text = None;
+                                this.global_chat_state.clear_pending_user_turn();
+                                if include_composer_attachments
+                                    && this.global_chat_state.draft_attachments.is_empty()
+                                    && !restore_drafts.is_empty()
+                                {
+                                    this.global_chat_state.draft_attachments = restore_drafts;
+                                    this.global_chat_state.draft_images = restore_images;
+                                }
                                 this.global_chat_state.action_error = Some(e.to_string());
                                 cx.notify();
                             }),
@@ -649,34 +884,44 @@ impl DesktopShell {
                 },
             };
 
-            let send_res = client.send_global_chat_message(&conv_id, &trimmed).await;
+            let send_res = client
+                .send_global_chat_message_with_files(&conv_id, &trimmed, &files)
+                .await;
             let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(
                 Box::new(move |this, cx| {
                     if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                         return;
                     }
                     this.global_chat_state.sending = false;
-                    this.global_chat_state.pending_user_text = None;
+                    this.global_chat_state.clear_pending_user_turn();
                     match send_res {
                         Ok(resp) => {
                             let on_global_chat =
-                                matches!(this.route, crate::shell::NavRoute::GlobalChat { .. });
+                                matches!(this.route, NavRoute::GlobalChat { .. });
                             let still_targeted = match this.global_chat_state.selected_id.as_deref()
                             {
                                 None => true,
                                 Some(sel) => sel == conv_id.as_str(),
                             };
+                            this.global_chat_state.main_id = Some(conv_id.clone());
                             this.load_global_chat_conversations(cx);
                             if on_global_chat && still_targeted {
                                 this.global_chat_state.selected_id = Some(conv_id.clone());
-                                this.route = crate::shell::NavRoute::GlobalChat {
-                                    conversation_id: Some(conv_id.clone()),
+                                this.route = NavRoute::GlobalChat {
+                                    conversation_id: None,
                                 };
                                 this.load_global_chat_messages(conv_id.clone(), cx);
                                 this.start_global_chat_stream(conv_id, Some(resp.turn), 0, cx);
                             }
                         }
                         Err(e) => {
+                            if include_composer_attachments
+                                && this.global_chat_state.draft_attachments.is_empty()
+                                && !restore_drafts.is_empty()
+                            {
+                                this.global_chat_state.draft_attachments = restore_drafts;
+                                this.global_chat_state.draft_images = restore_images;
+                            }
                             this.global_chat_state.action_error = Some(e.to_string());
                         }
                     }
@@ -742,11 +987,10 @@ impl DesktopShell {
     ) {
         self.global_chat_state.renaming_id = Some(conv_id);
         self.global_chat_state.confirm_delete_id = None;
-        self.global_chat_rename_input
-            .update(cx, |s, cx| {
-                s.set_value(current_title, window, cx);
-                s.focus(window, cx);
-            });
+        self.global_chat_rename_input.update(cx, |s, cx| {
+            s.set_value(current_title, window, cx);
+            s.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -840,27 +1084,7 @@ impl DesktopShell {
                             if this.global_chat_state.selected_id.as_deref()
                                 == Some(conv_id.as_str())
                             {
-                                this.global_chat_state.abort_stream();
-                                this.global_chat_state.abort_poll();
-                                this.global_chat_state.thread_req.invalidate();
-                                let next_id = this
-                                    .global_chat_state
-                                    .conversations
-                                    .first()
-                                    .map(|c| c.id.clone());
-                                this.global_chat_state.selected_id = next_id.clone();
-                                this.global_chat_state.thread = None;
-                                this.global_chat_state.live_turn = None;
-                                this.global_chat_state.saved_project_banner = None;
-                                this.global_chat_state.clarify_ui.reset();
-                                if matches!(this.route, crate::shell::NavRoute::GlobalChat { .. }) {
-                                    this.route = crate::shell::NavRoute::GlobalChat {
-                                        conversation_id: next_id.clone(),
-                                    };
-                                    if let Some(cid) = next_id {
-                                        this.load_global_chat_messages(cid, cx);
-                                    }
-                                }
+                                this.return_to_main_global_chat(cx);
                             }
                         }
                         Err(e) => {
@@ -873,6 +1097,326 @@ impl DesktopShell {
         });
         cx.notify();
     }
+
+    // -------------------------------------------------------- Attachments (pick / drop / paste / view / dl)
+
+    pub(crate) fn pick_global_chat_attachments(&mut self, cx: &mut Context<Self>) {
+        if !self.global_chat_state.can_send() {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("첨부할 파일 선택".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                shell.add_global_chat_draft_paths(paths, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn can_handle_global_chat_clipboard_paste(&self) -> bool {
+        matches!(self.route, NavRoute::GlobalChat { .. })
+            && !self.has_blocking_shell_overlay()
+            && self.global_chat_state.can_accept_file_drop()
+    }
+
+    pub(crate) fn handle_global_chat_dropped_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_handle_global_chat_clipboard_paste() {
+            return false;
+        }
+        let files: Vec<PathBuf> = paths.paths().to_vec();
+        if files.is_empty() {
+            return false;
+        }
+        self.add_global_chat_draft_paths(files, cx);
+        true
+    }
+
+    pub(crate) fn handle_global_chat_clipboard_image_paste(
+        &mut self,
+        item: &ClipboardItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !clipboard_has_image(item) {
+            return false;
+        }
+        if self.can_handle_global_chat_clipboard_paste() {
+            let (drafts, paths) = extract_chat_clipboard_attachments(item);
+            if !drafts.is_empty() {
+                self.append_global_chat_drafts(drafts, cx);
+            }
+            if !paths.is_empty() {
+                self.add_global_chat_draft_paths(paths, cx);
+            }
+        }
+        true
+    }
+
+    fn add_global_chat_draft_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let mut drafts = Vec::new();
+        for path in paths {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let content_type = infer_content_type(&name).to_string();
+                    let is_image = is_image_filename(&name);
+                    drafts.push(DraftAttachment {
+                        name,
+                        content_type,
+                        bytes,
+                        is_image,
+                    });
+                }
+                Err(err) => {
+                    self.global_chat_state.action_error = Some(format!("{name} 읽기 실패: {err}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.append_global_chat_drafts(drafts, cx);
+    }
+
+    fn append_global_chat_drafts(
+        &mut self,
+        drafts: Vec<DraftAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        let current_sizes: Vec<u64> = self
+            .global_chat_state
+            .draft_attachments
+            .iter()
+            .map(|d| d.bytes.len() as u64)
+            .collect();
+        let incoming: Vec<(&str, u64)> = drafts
+            .iter()
+            .map(|d| (d.name.as_str(), d.bytes.len() as u64))
+            .collect();
+        if let Err(err) = validate_draft_attachments(&current_sizes, &incoming) {
+            self.global_chat_state.action_error = Some(err);
+            cx.notify();
+            return;
+        }
+        self.global_chat_state.action_error = None;
+        let new_images = build_draft_images(&drafts);
+        self.global_chat_state.draft_attachments.extend(drafts);
+        self.global_chat_state.draft_images.extend(new_images);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_global_chat_draft_attachment(
+        &mut self,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if idx < self.global_chat_state.draft_attachments.len() {
+            self.global_chat_state.draft_attachments.remove(idx);
+        }
+        if idx < self.global_chat_state.draft_images.len() {
+            self.global_chat_state.draft_images.remove(idx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_global_chat_attachment_images(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.global_chat_state.active_thread() else {
+            return;
+        };
+        let mut to_fetch: Vec<(String, String, String)> = Vec::new();
+        for msg in &thread.messages {
+            for att in &msg.attachments {
+                if att.image
+                    && !self.global_chat_state.cached_images.contains_key(&att.url)
+                {
+                    to_fetch.push((
+                        att.url.clone(),
+                        att.name.clone(),
+                        att.content_type.clone(),
+                    ));
+                }
+            }
+        }
+        for (url, name, content_type) in to_fetch {
+            self.fetch_global_chat_image_attachment(url, name, content_type, cx);
+        }
+    }
+
+    pub(crate) fn fetch_global_chat_image_attachment(
+        &mut self,
+        url: String,
+        name: String,
+        content_type: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.global_chat_state
+            .cached_images
+            .insert(url.clone(), CachedAttachmentImage::Loading);
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_attachment_bytes(&url, COMPOSER_MAX_FILE_BYTES as usize)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(
+                Box::new(move |this, cx| {
+                    if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                        return;
+                    }
+                    match result {
+                        Ok(bytes) => {
+                            let fmt = image_format_from_mime_or_name(&content_type, &name);
+                            let image = Arc::new(Image::from_bytes(fmt, bytes.clone()));
+                            this.global_chat_state
+                                .cached_images
+                                .insert(url, CachedAttachmentImage::Ready { image, bytes });
+                        }
+                        Err(err) => {
+                            this.global_chat_state
+                                .cached_images
+                                .insert(url, CachedAttachmentImage::Error(err));
+                        }
+                    }
+                    cx.notify();
+                }),
+            )));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_global_chat_image_viewer(
+        &mut self,
+        target_url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut items = Vec::new();
+        let mut target_idx = 0usize;
+        if let Some(thread) = self.global_chat_state.active_thread() {
+            for msg in &thread.messages {
+                for att in &msg.attachments {
+                    if att.image
+                        && let Some(CachedAttachmentImage::Ready { image, bytes }) =
+                            self.global_chat_state.cached_images.get(&att.url)
+                    {
+                        if att.url == target_url {
+                            target_idx = items.len();
+                        }
+                        items.push(ImageViewerEntry {
+                            name: att.name.clone(),
+                            image: image.clone(),
+                            bytes: bytes.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        if !items.is_empty() {
+            self.global_chat_state.image_viewer = Some(ImageViewerModal {
+                items,
+                index: target_idx,
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_global_chat_attachment(
+        &mut self,
+        url: String,
+        _cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let target_url = if let Some((cid, stored_name)) = parse_global_chat_file_params(&url)
+            {
+                match client.issue_global_chat_file_token(&cid, &stored_name).await {
+                    Ok(tok) if !tok.url.trim().is_empty() => client.resolve_url(&tok.url),
+                    _ => client.resolve_url(&url),
+                }
+            } else {
+                client.resolve_url(&url)
+            };
+            let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(
+                Box::new(move |this, cx| {
+                    if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                        return;
+                    }
+                    cx.open_url(&target_url);
+                }),
+            )));
+        });
+    }
+
+    pub(crate) fn download_global_chat_attachment(
+        &mut self,
+        url: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+        let rx = cx.prompt_for_new_path(&dir, Some(&name));
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |_, _| {
+            let Ok(Ok(Some(dest_path))) = rx.await else {
+                return;
+            };
+            runtime.spawn(async move {
+                let res = client
+                    .fetch_attachment_bytes(&url, COMPOSER_MAX_FILE_BYTES as usize)
+                    .await;
+                let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(
+                    Box::new(move |this, cx| {
+                        if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                            return;
+                        }
+                        match res {
+                            Ok(bytes) => match std::fs::write(&dest_path, &bytes) {
+                                Ok(()) => {
+                                    this.global_chat_state.attachment_notice =
+                                        Some(format!("저장됨: {}", dest_path.display()));
+                                }
+                                Err(err) => {
+                                    this.global_chat_state.action_error =
+                                        Some(format!("파일 저장 실패: {err}"));
+                                }
+                            },
+                            Err(err) => {
+                                this.global_chat_state.action_error =
+                                    Some(format!("파일 다운로드 실패: {err}"));
+                            }
+                        }
+                        cx.notify();
+                    }),
+                )));
+            });
+        })
+        .detach();
+    }
+
+    // -------------------------------------------------------- SSE Stream & Polling
 
     pub(crate) fn start_global_chat_stream(
         &mut self,
@@ -920,10 +1464,7 @@ impl DesktopShell {
                             live.record_disconnect();
                         }
                         if this.global_chat_state.is_busy()
-                            && matches!(
-                                this.route,
-                                crate::shell::NavRoute::GlobalChat { .. }
-                            )
+                            && matches!(this.route, NavRoute::GlobalChat { .. })
                         {
                             this.schedule_global_chat_poll(
                                 conv_for_task,
@@ -958,6 +1499,7 @@ impl DesktopShell {
                                             &cid,
                                             &done,
                                         ) {
+                                            this.ensure_global_chat_attachment_images(cx);
                                             this.load_global_chat_messages(cid, cx);
                                             this.load_global_chat_conversations(cx);
                                         }
@@ -999,7 +1541,7 @@ impl DesktopShell {
                         live.record_disconnect();
                     }
                     if this.global_chat_state.is_busy()
-                        && matches!(this.route, crate::shell::NavRoute::GlobalChat { .. })
+                        && matches!(this.route, NavRoute::GlobalChat { .. })
                     {
                         this.schedule_global_chat_poll(
                             conv_for_task,
@@ -1034,7 +1576,7 @@ impl DesktopShell {
                         return;
                     }
                     this.global_chat_state.poll_abort = None;
-                    if !matches!(this.route, crate::shell::NavRoute::GlobalChat { .. }) {
+                    if !matches!(this.route, NavRoute::GlobalChat { .. }) {
                         return;
                     }
                     if this.global_chat_state.selected_id.as_deref() == Some(conv_id.as_str()) {
@@ -1080,6 +1622,11 @@ pub fn render_global_chat_view(
     let active_draft = state.active_draft();
     let active_draft_key = canonical_draft_key(active_draft.as_ref());
     let is_busy = state.is_busy();
+    let is_archive = state.is_viewing_archive();
+    let archived_count = state.archived_count();
+    let can_reset = state.can_reset();
+    let can_send = state.can_send();
+    let can_accept_drop = state.can_accept_file_drop();
     let project_count = shell
         .chat_state
         .projects
@@ -1087,9 +1634,6 @@ pub fn render_global_chat_view(
         .filter(|p| !p.unsorted)
         .count();
 
-    let sidebar = render_conversation_sidebar(shell, state, rename_input, &theme, cx);
-
-    // Header
     let active_title = active_thread
         .map(|t| {
             if t.chat.title.trim().is_empty() {
@@ -1100,20 +1644,61 @@ pub fn render_global_chat_view(
         })
         .unwrap_or_else(|| "전체 대화".to_string());
     let active_tool = active_thread.and_then(|t| t.chat.tool.as_deref());
+    let active_conv_id = active_thread.map(|t| t.chat.id.clone());
+    let is_renaming = active_conv_id
+        .as_deref()
+        .is_some_and(|cid| state.renaming_id.as_deref() == Some(cid));
+    let is_confirming_delete = active_conv_id
+        .as_deref()
+        .is_some_and(|cid| state.confirm_delete_id.as_deref() == Some(cid));
 
+    let archive_label = if archived_count > 0 {
+        format!("아카이브 ({archived_count})")
+    } else {
+        "아카이브".to_string()
+    };
+
+    // Header
     let mut header = h_flex()
         .w_full()
         .min_w_0()
         .flex_shrink_0()
         .justify_between()
         .items_center()
-        .gap_3()
-        .px_5()
+        .flex_wrap()
+        .gap_2()
+        .px_6()
         .py_3()
         .border_b_1()
         .border_color(palette.border)
         .bg(palette.surface)
-        .child(
+        .child(if is_renaming {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(div().w(rems(20.0)).child(Input::new(rename_input)))
+                .child(
+                    Button::new("global-chat-rename-save")
+                        .primary()
+                        .small()
+                        .label("저장")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.commit_global_chat_rename(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("global-chat-rename-cancel")
+                        .secondary()
+                        .small()
+                        .label("취소")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_global_chat_rename(cx);
+                        })),
+                )
+                .into_any_element()
+        } else {
             h_flex()
                 .flex_1()
                 .min_w_0()
@@ -1127,7 +1712,7 @@ pub fn render_global_chat_view(
                         .text_base()
                         .font_bold()
                         .text_color(palette.text_main)
-                        .child(active_title),
+                        .child(active_title.clone()),
                 )
                 .child(pill_badge(
                     format!("프로젝트 {project_count}개 읽기 전용"),
@@ -1135,12 +1720,18 @@ pub fn render_global_chat_view(
                     &palette,
                     None,
                 ))
+                .child(if is_archive {
+                    pill_badge("아카이브 · 읽기 전용", PillTone::Warning, &palette, None)
+                } else {
+                    pill_badge("메인 타임라인", PillTone::Primary, &palette, None)
+                })
                 .when_some(active_tool, |row, tool| {
                     row.child(pill_badge(tool.to_string(), PillTone::Info, &palette, None))
-                }),
-        );
+                })
+                .into_any_element()
+        });
 
-    let mut header_actions = h_flex().flex_shrink_0().gap_2().items_center();
+    let mut header_actions = h_flex().flex_shrink_0().flex_wrap().gap_1p5().items_center();
     if is_busy {
         header_actions = header_actions.child(
             Button::new("global-chat-reconnect")
@@ -1152,6 +1743,68 @@ pub fn render_global_chat_view(
                     this.reconnect_global_chat_stream(cx);
                 })),
         );
+    }
+    if is_archive {
+        header_actions = header_actions.child(
+            Button::new("global-chat-back-to-main-btn")
+                .primary()
+                .small()
+                .label("메인으로 돌아가기")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.return_to_main_global_chat(cx);
+                })),
+        );
+    } else {
+        header_actions = header_actions.child(
+            Button::new("global-chat-reset-btn")
+                .secondary()
+                .small()
+                .loading(state.resetting)
+                .disabled(!can_reset)
+                .label("새 주제")
+                .tooltip("현재 세션을 초기화하고 새 주제로 이어갑니다")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.reset_global_chat_session(cx);
+                })),
+        );
+    }
+    header_actions = header_actions.child(
+        Button::new("global-chat-archive-btn")
+            .secondary()
+            .small()
+            .label(archive_label)
+            .tooltip("이전 전체 대화 아카이브 열람")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_global_chat_archive_modal(cx);
+            })),
+    );
+    if is_archive && !is_renaming && !is_confirming_delete {
+        if let Some(cid_ren) = active_conv_id.clone() {
+            let title_ren = active_title.clone();
+            header_actions = header_actions.child(
+                Button::new("global-chat-archive-rename-btn")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Settings2)
+                    .label("이름 변경")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_global_chat_rename(cid_ren.clone(), title_ren.clone(), window, cx);
+                    })),
+            );
+        }
+        if let Some(cid_del) = active_conv_id.clone() {
+            header_actions = header_actions.child(
+                Button::new("global-chat-archive-delete-btn")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Delete)
+                    .label("삭제")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.global_chat_state.confirm_delete_id = Some(cid_del.clone());
+                        cx.notify();
+                    })),
+            );
+        }
     }
     if let Some(draft) = active_draft.clone() {
         let draft_for_btn = draft;
@@ -1168,15 +1821,136 @@ pub fn render_global_chat_view(
     }
     header = header.child(header_actions);
 
-    // Banners
+    let drop_bg = palette.primary_scale.s50;
+    let drop_border = palette.primary;
+
     let mut main_col = v_flex()
+        .id("global-chat-drop-zone")
+        .group("global-chat-drop-zone")
         .flex_1()
         .h_full()
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
         .bg(palette.background)
+        .can_drop(move |dragged, _window, _cx| {
+            dragged
+                .downcast_ref::<ExternalPaths>()
+                .is_some_and(|paths| can_accept_external_paths_drop(can_accept_drop, paths))
+        })
+        .drag_over::<ExternalPaths>(move |style, _paths, _window, _cx| {
+            style.bg(drop_bg).border_2().border_color(drop_border)
+        })
+        .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+            this.handle_global_chat_dropped_paths(paths, cx);
+        }))
         .child(header);
+
+    // Banners
+    if is_archive {
+        main_col = main_col.child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(palette.warning.s200)
+                .bg(palette.warning.s50)
+                .px_6()
+                .py_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.warning.s800)
+                        .child("이전 대화 아카이브를 읽기 전용으로 보고 있어요. 새 메시지는 메인 대화창에서 보낼 수 있어요."),
+                )
+                .child(
+                    Button::new("global-chat-archive-banner-back")
+                        .secondary()
+                        .small()
+                        .label("메인으로 돌아가기")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.return_to_main_global_chat(cx);
+                        })),
+                ),
+        );
+    }
+
+    if let Some(notice) = state.reset_notice.clone() {
+        main_col = main_col.child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(palette.info.s200)
+                .bg(palette.info.s50)
+                .px_6()
+                .py_2()
+                .child(div().text_xs().text_color(palette.info.s800).child(notice))
+                .child(
+                    Button::new("global-chat-reset-notice-close")
+                        .ghost()
+                        .small()
+                        .label("닫기")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.global_chat_state.reset_notice = None;
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+
+    if is_confirming_delete
+        && let Some(cid_del_go) = active_conv_id.clone()
+    {
+        main_col = main_col.child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(palette.danger.s200)
+                .bg(palette.danger.s50)
+                .px_6()
+                .py_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.danger.s800)
+                        .child("이 아카이브 대화를 삭제할까요? 메시지 기록이 함께 지워져요."),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(
+                            Button::new("global-chat-delete-confirm")
+                                .danger()
+                                .small()
+                                .label("대화 삭제")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.delete_global_chat_conversation(cid_del_go.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("global-chat-delete-cancel")
+                                .secondary()
+                                .small()
+                                .label("취소")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.global_chat_state.confirm_delete_id = None;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
+    }
 
     if let Some((saved_pid, saved_name)) = state.saved_project_banner.clone() {
         let pid_chat = saved_pid.clone();
@@ -1196,7 +1970,7 @@ pub fn render_global_chat_view(
                 .justify_between()
                 .items_center()
                 .gap_3()
-                .px_5()
+                .px_6()
                 .py_2p5()
                 .bg(palette.success.s50)
                 .border_b_1()
@@ -1260,22 +2034,38 @@ pub fn render_global_chat_view(
                 .w_full()
                 .min_w_0()
                 .flex_shrink_0()
-                .px_5()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .px_6()
                 .py_2()
                 .bg(palette.danger.s50)
                 .border_b_1()
                 .border_color(palette.danger.s200)
                 .text_size(text_secondary_size())
                 .text_color(palette.danger.s700)
-                .child(div().flex_1().min_w_0().child(err.to_string())),
+                .child(div().flex_1().min_w_0().child(err.to_string()))
+                .when(state.action_error.is_some(), |row| {
+                    row.child(
+                        Button::new("global-chat-error-close")
+                            .ghost()
+                            .small()
+                            .label("닫기")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.global_chat_state.action_error = None;
+                                cx.notify();
+                            })),
+                    )
+                }),
         );
     }
 
-    // Timeline
+    // Timeline (full width matching chat_view.rs)
     let messages = active_thread.map(|t| t.messages.as_slice()).unwrap_or(&[]);
-    let is_loading_thread = state.selected_id.is_some()
+    let is_loading_thread = (state.selected_id.is_some()
         && active_thread.is_none()
-        && state.thread_req.is_in_flight();
+        && state.thread_req.is_in_flight())
+        || (state.selected_id.is_none() && state.main_req.is_in_flight());
     let show_empty = !is_loading_thread
         && messages.is_empty()
         && state.pending_user_text.is_none()
@@ -1287,10 +2077,8 @@ pub fn render_global_chat_view(
         .flex_none()
         .h_auto()
         .min_h_full()
-        .max_w(px(900.))
-        .mx_auto()
-        .gap_3()
-        .p_5()
+        .gap_4()
+        .p_6()
         .when(show_empty || is_loading_thread, |col| col.justify_center());
 
     if is_loading_thread {
@@ -1303,23 +2091,32 @@ pub fn render_global_chat_view(
                 .child("대화를 불러오는 중…"),
         );
     } else if show_empty {
-        timeline_inner = timeline_inner.child(render_empty_state(&theme, cx));
+        timeline_inner = timeline_inner.child(render_empty_state(is_archive, &theme, cx));
     } else {
         let last_msg_id = messages.last().map(|m| m.id);
         let msg_count = messages.len();
         let is_busy_or_sending = state.sending
+            || state.resetting
             || is_busy
             || state.live_turn.is_some()
             || state.pending_user_text.is_some()
             || state.stopping;
         let conv_scope = state.selected_id.as_deref().unwrap_or("none");
         for (msg_idx, msg) in messages.iter().enumerate() {
-            if msg.role == "user" {
+            if msg.role == "reset" {
+                timeline_inner = timeline_inner.child(render_global_reset_divider(msg, &theme));
+            } else if msg.role == "user" {
                 timeline_inner = timeline_inner.child(render_user_bubble(
+                    msg_idx,
                     msg.text.as_deref().unwrap_or(""),
+                    &msg.attachments,
+                    &[],
+                    &[],
+                    state,
                     &theme,
+                    cx,
                 ));
-            } else if msg.text.is_none() {
+            } else if msg.text.is_none() && msg.attachments.is_empty() && !msg.failed {
                 if let Some(live) = state.live_turn.as_ref() {
                     timeline_inner = timeline_inner.child(render_global_live_bubble(
                         live,
@@ -1329,31 +2126,43 @@ pub fn render_global_chat_view(
                     ));
                 }
             } else {
-                let is_last_message =
-                    msg_idx + 1 == msg_count && last_msg_id == Some(msg.id);
+                let is_last_message = msg_idx + 1 == msg_count && last_msg_id == Some(msg.id);
                 timeline_inner = timeline_inner.child(render_assistant_bubble(
                     conv_scope,
+                    msg_idx,
                     msg.id,
                     &msg.role,
                     msg.text.as_deref().unwrap_or(""),
+                    &msg.attachments,
                     msg.agent.as_deref(),
                     msg.finished_at.as_deref().unwrap_or(&msg.ts),
                     msg.failed,
                     is_last_message,
+                    is_archive,
                     is_busy_or_sending,
                     &active_draft_key,
-                    &state.expanded_draft_json,
-                    &state.clarify_ui,
+                    state,
                     &theme,
                     cx,
                 ));
             }
         }
         if let Some(pending_text) = state.pending_user_text.as_deref() {
-            timeline_inner = timeline_inner.child(render_user_bubble(pending_text, &theme));
+            timeline_inner = timeline_inner.child(render_user_bubble(
+                msg_count + 10_000,
+                pending_text,
+                &[],
+                &state.pending_user_attachments,
+                &state.pending_user_images,
+                state,
+                &theme,
+                cx,
+            ));
         }
         if is_busy
-            && !messages.iter().any(|m| m.role == "assistant" && m.text.is_none())
+            && !messages
+                .iter()
+                .any(|m| m.role == "assistant" && m.text.is_none() && !m.failed)
             && let Some(live) = state.live_turn.as_ref()
         {
             timeline_inner =
@@ -1367,7 +2176,6 @@ pub fn render_global_chat_view(
         .min_w_0()
         .flex()
         .flex_col()
-        .items_center()
         .overflow_y_scroll()
         .track_scroll(&state.timeline_scroll)
         .lock_scroll_axis()
@@ -1387,385 +2195,480 @@ pub fn render_global_chat_view(
 
     main_col = main_col.child(timeline);
 
-    // Composer bar
-    let composer_bar = h_flex()
-        .w_full()
-        .min_w_0()
-        .flex_shrink_0()
-        .gap_2()
-        .items_end()
-        .px_5()
-        .py_3()
-        .border_t_1()
-        .border_color(palette.border)
-        .bg(palette.surface)
-        .child(
-            div().flex_1().min_w_0().overflow_hidden().child(
+    // Footer (archive banner vs composer with attachments)
+    let footer: AnyElement = if is_archive {
+        h_flex()
+            .flex_shrink_0()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .border_t_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .px_6()
+            .py_3()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child("읽기 전용 아카이브 대화예요. 이어서 대화하려면 메인 대화창으로 이동하세요."),
+            )
+            .child(
+                Button::new("global-chat-archive-footer-back")
+                    .primary()
+                    .small()
+                    .label("메인으로 돌아가기")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.return_to_main_global_chat(cx);
+                    })),
+            )
+            .into_any_element()
+    } else {
+        let draft_strip = (!state.draft_attachments.is_empty()).then(|| {
+            let mut strip = h_flex().w_full().flex_wrap().items_center().gap_2();
+            for (idx, draft) in state.draft_attachments.iter().enumerate() {
+                let thumb = state.draft_images.get(idx).and_then(|o| o.clone());
+                strip = strip.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.background)
+                        .px_2()
+                        .py_1()
+                        .when_some(thumb, |chip, image| {
+                            chip.child(
+                                img(image)
+                                    .w(px(36.0))
+                                    .h(px(36.0))
+                                    .rounded_md()
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                        })
+                        .child(
+                            v_flex()
+                                .max_w(rems(11.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(palette.text_main)
+                                        .truncate()
+                                        .child(draft.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(rems(0.68))
+                                        .text_color(palette.text_muted)
+                                        .child(format_artifact_size(draft.bytes.len() as u64)),
+                                ),
+                        )
+                        .child(
+                            Button::new(("global-chat-draft-remove", idx))
+                                .ghost()
+                                .small()
+                                .icon(IconName::Close)
+                                .disabled(state.sending)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_global_chat_draft_attachment(idx, cx);
+                                })),
+                        ),
+                );
+            }
+            strip
+        });
+
+        let shell_weak_for_paste = cx.entity().downgrade();
+        v_flex()
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .border_t_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .when(can_accept_drop, |el| {
+                el.group_drag_over::<ExternalPaths>("global-chat-drop-zone", move |style| {
+                    style.bg(drop_bg)
+                })
+            })
+            .px_6()
+            .py_3p5()
+            .when_some(state.attachment_notice.clone(), |col, notice| {
+                col.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.info.s200)
+                        .bg(palette.info.s50)
+                        .px_3()
+                        .py_1p5()
+                        .child(div().text_xs().text_color(palette.info.s800).child(notice))
+                        .child(
+                            Button::new("global-chat-notice-close")
+                                .ghost()
+                                .small()
+                                .label("닫기")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.global_chat_state.attachment_notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when_some(draft_strip, |col, strip| col.child(strip))
+            .child(
                 Textarea::new(composer_input)
                     .w_full()
                     .min_w_0()
                     .max_h(px(140.))
-                    .disabled(state.sending || is_busy),
-            ),
-        )
-        .child(if is_busy {
-            Button::new("global-chat-stop")
-                .flex_shrink_0()
-                .danger()
-                .loading(state.stopping)
-                .disabled(state.stopping)
-                .icon(IconName::SquareTerminal)
-                .label("중지")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.stop_global_chat_turn(cx);
-                }))
-                .into_any_element()
-        } else {
-            Button::new("global-chat-send")
-                .flex_shrink_0()
-                .primary()
-                .loading(state.sending)
-                .disabled(state.sending)
-                .icon(IconName::ArrowUp)
-                .label("전송")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.submit_global_chat_composer(window, cx);
-                }))
-                .into_any_element()
-        });
+                    .disabled(state.sending || is_busy || state.resetting)
+                    .on_paste(move |item, _window, cx| {
+                        if !clipboard_has_image(item) {
+                            return false;
+                        }
+                        let _ = shell_weak_for_paste.update(cx, |this, cx| {
+                            this.handle_global_chat_clipboard_image_paste(item, cx);
+                        });
+                        true
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("global-chat-attach-file")
+                            .secondary()
+                            .icon(IconName::Plus)
+                            .disabled(!can_send)
+                            .label("파일 첨부")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_global_chat_attachments(cx);
+                            })),
+                    )
+                    .child(if is_busy {
+                        Button::new("global-chat-stop")
+                            .flex_shrink_0()
+                            .danger()
+                            .loading(state.stopping)
+                            .disabled(state.stopping)
+                            .icon(IconName::SquareTerminal)
+                            .label("중지")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.stop_global_chat_turn(cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        Button::new("global-chat-send")
+                            .flex_shrink_0()
+                            .primary()
+                            .loading(state.sending)
+                            .disabled(!can_send)
+                            .icon(IconName::ArrowUp)
+                            .label("전송")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_global_chat_composer(window, cx);
+                            }))
+                            .into_any_element()
+                    }),
+            )
+            .into_any_element()
+    };
 
-    main_col = main_col.child(composer_bar);
+    main_col = main_col.child(footer);
 
-    h_flex()
-        .items_stretch()
-        .flex_1()
-        .size_full()
-        .min_h_0()
-        .min_w_0()
-        .overflow_hidden()
-        .child(sidebar)
-        .child(main_col)
-        .into_any_element()
+    main_col.into_any_element()
 }
 
-fn render_conversation_sidebar(
-    _shell: &DesktopShell,
+pub fn render_global_chat_archive_modal(
     state: &GlobalChatViewState,
-    rename_input: &Entity<InputState>,
-    theme: &TpTheme,
+    search_input: &Entity<InputState>,
+    palette: &TpPalette,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
-    let palette = theme.palette;
-    let selected_id = state.selected_id.as_deref().unwrap_or("");
+    let archived = filter_archived_global_conversations(
+        &state.conversations,
+        &state.archive_search_query,
+    );
+    let total_archived = state.archived_count();
 
     let mut list = v_flex()
-        .w_full()
-        .min_w_0()
+        .id("global-chat-archive-list-scroll")
         .flex_1()
         .min_h_0()
         .overflow_y_scrollbar()
-        .gap_1()
-        .p_2();
+        .p_4()
+        .gap_2();
 
-    if let Some(err) = state.list_error.as_deref() {
+    if !state.conversations_loaded && total_archived == 0 {
         list = list.child(
             div()
-                .px_2()
-                .py_1()
-                .text_size(text_badge_size())
-                .text_color(palette.danger.s700)
-                .child(err.to_string()),
-        );
-    }
-
-    if !state.conversations_loaded {
-        list = list.child(
-            div()
-                .px_2()
-                .py_3()
-                .text_size(text_secondary_size())
+                .py_8()
+                .text_center()
+                .text_sm()
                 .text_color(palette.text_muted)
-                .child("대화 목록을 불러오는 중…"),
+                .child("이전 대화를 불러오는 중…"),
         );
-    } else if state.conversations.is_empty() {
+    } else if total_archived == 0 {
         list = list.child(
             div()
-                .px_2()
-                .py_3()
-                .text_size(text_secondary_size())
+                .py_8()
+                .text_center()
+                .text_sm()
                 .text_color(palette.text_muted)
-                .child("아직 대화가 없어요. 메시지를 보내거나 새 대화를 시작하세요."),
+                .child("보관된 이전 대화가 없어요."),
+        );
+    } else if archived.is_empty() {
+        list = list.child(
+            div()
+                .py_8()
+                .text_center()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child("일치하는 이전 대화가 없어요."),
         );
     } else {
-        for (idx, conv) in state.conversations.iter().enumerate() {
-            let is_active = conv.id == selected_id;
-            let is_renaming = state.renaming_id.as_deref() == Some(conv.id.as_str());
-            let is_confirming_del = state.confirm_delete_id.as_deref() == Some(conv.id.as_str());
+        for (idx, conv) in archived.into_iter().enumerate() {
+            let cid = conv.id.clone();
+            let active = state.selected_id.as_deref() == Some(conv.id.as_str());
             let title = if conv.title.trim().is_empty() {
-                "새 전역 대화".to_string()
+                "제목 없는 대화".to_string()
             } else {
                 conv.title.clone()
             };
+            let time_label = format_relative_time(&conv.updated_at);
 
-            if is_renaming {
-                list = list.child(
+            list = list.child(
+                v_flex()
+                    .id(("global-chat-archive-item", idx))
+                    .cursor_pointer()
+                    .gap_1()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(if active {
+                        palette.primary_scale.s300
+                    } else {
+                        palette.border
+                    })
+                    .bg(if active {
+                        palette.primary_scale.s50
+                    } else {
+                        palette.background
+                    })
+                    .hover(|s| if active { s } else { s.bg(palette.grey.s50) })
+                    .px_3()
+                    .py_2p5()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_global_chat_conversation(cid.clone(), cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(palette.text_main)
+                                    .child(title),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(conv.draft.is_some(), |r| {
+                                        r.child(pill_badge("초안", PillTone::Success, palette, None))
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child(time_label),
+                                    ),
+                            ),
+                    )
+                    .when_some(
+                        conv.preview
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                        |col, prev| {
+                            col.child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(prev.to_string()),
+                            )
+                        },
+                    ),
+            );
+        }
+    }
+
+    div()
+        .id("global-chat-archive-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(hsla(0.0, 0.0, 0.0, 0.55))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.global_chat_state.archive_modal_open = false;
+                cx.notify();
+            }),
+        )
+        .child(
+            v_flex()
+                .id("global-chat-archive-modal-card")
+                .w(rems(36.0))
+                .h(rems(32.0))
+                .max_w(relative(0.9))
+                .max_h(relative(0.84))
+                .rounded_xl()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
                     h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_1()
+                        .flex_shrink_0()
+                        .justify_between()
                         .items_center()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(palette.primary_scale.s300)
-                        .bg(palette.primary_scale.s50)
-                        .p_1p5()
-                        .child(div().flex_1().min_w_0().child(Input::new(rename_input)))
+                        .gap_2()
+                        .px_5()
+                        .py_3p5()
+                        .border_b_1()
+                        .border_color(palette.border)
                         .child(
-                            Button::new(("gchat-rename-save", idx))
-                                .primary()
-                                .small()
-                                .icon(IconName::Check)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.commit_global_chat_rename(window, cx);
-                                })),
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_semibold()
+                                        .text_color(palette.text_main)
+                                        .child("전체 대화 아카이브"),
+                                )
+                                .child(pill_badge("읽기 전용", PillTone::Warning, palette, None)),
                         )
                         .child(
-                            Button::new(("gchat-rename-cancel", idx))
+                            Button::new("global-chat-archive-modal-close")
                                 .ghost()
                                 .small()
                                 .icon(IconName::Close)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_global_chat_rename(cx);
+                                    this.global_chat_state.archive_modal_open = false;
+                                    cx.notify();
                                 })),
                         ),
-                );
-                continue;
-            }
-
-            let cid_sel = conv.id.clone();
-            let cid_ren = conv.id.clone();
-            let title_ren = title.clone();
-            let cid_del_req = conv.id.clone();
-            let cid_del_go = conv.id.clone();
-
-            let mut item = v_flex()
-                .id(("gchat-conv-item", idx))
-                .gap_1()
-                .rounded_lg()
-                .border_1()
-                .px_2p5()
-                .py_2()
-                .border_color(if is_active {
-                    palette.primary_scale.s200
-                } else {
-                    palette.surface
-                })
-                .bg(if is_active {
-                    palette.primary_scale.s50
-                } else {
-                    palette.surface
-                })
-                .hover(|s| if is_active { s } else { s.bg(palette.grey.s50) })
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_global_chat_conversation(cid_sel.clone(), cx);
-                }))
+                )
                 .child(
                     h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_1p5()
+                        .flex_shrink_0()
                         .items_center()
+                        .gap_1p5()
+                        .px_4()
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(palette.border)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .text_size(text_secondary_size())
-                                .font_semibold()
-                                .text_color(if is_active {
-                                    palette.primary_scale.s700
-                                } else {
-                                    palette.text_main
-                                })
-                                .child(title),
+                                .child(Input::new(search_input).small()),
                         )
-                        .when(conv.running, |r| {
-                            r.child(pill_badge("답변 중", PillTone::Info, &palette, None))
-                        })
-                        .when(!conv.running && conv.draft.is_some(), |r| {
-                            r.child(pill_badge("초안", PillTone::Success, &palette, None))
+                        .when(!state.archive_search_query.is_empty(), |row| {
+                            row.child(
+                                Button::new("global-chat-archive-filter-clear")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.global_chat_state.archive_search_query.clear();
+                                        this.global_chat_archive_search_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        cx.notify();
+                                    })),
+                            )
                         }),
                 )
-                .when_some(
-                    conv.preview.as_deref().filter(|s| !s.trim().is_empty()),
-                    |col, preview| {
-                        col.child(
-                            div()
-                                .truncate()
-                                .text_size(text_badge_size())
-                                .text_color(palette.text_muted)
-                                .child(preview.to_string()),
-                        )
-                    },
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(text_badge_size())
-                                .text_color(palette.text_muted)
-                                .child(format_relative_time(&conv.updated_at)),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .gap_0p5()
-                                .items_center()
-                                .child(
-                                    Button::new(("gchat-ren-btn", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Settings2)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.start_global_chat_rename(
-                                                cid_ren.clone(),
-                                                title_ren.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("gchat-del-btn", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Delete)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.global_chat_state.confirm_delete_id =
-                                                Some(cid_del_req.clone());
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                );
-
-            if is_confirming_del {
-                item = item.child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_1p5()
-                        .items_center()
-                        .justify_between()
-                        .pt_1()
-                        .border_t_1()
-                        .border_color(palette.border)
-                        .child(
-                            div()
-                                .text_size(text_badge_size())
-                                .text_color(palette.danger.s700)
-                                .child("삭제할까요?"),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .gap_1()
-                                .child(
-                                    Button::new(("gchat-del-confirm", idx))
-                                        .danger()
-                                        .xsmall()
-                                        .label("삭제")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.delete_global_chat_conversation(
-                                                cid_del_go.clone(),
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("gchat-del-cancel", idx))
-                                        .secondary()
-                                        .xsmall()
-                                        .label("취소")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.global_chat_state.confirm_delete_id = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                );
-            }
-
-            list = list.child(item);
-        }
-    }
-
-    v_flex()
-        .w(px(GLOBAL_CHAT_SIDEBAR_WIDTH))
-        .flex_shrink_0()
-        .h_full()
-        .min_h_0()
-        .overflow_hidden()
-        .bg(palette.surface)
-        .border_r_1()
-        .border_color(palette.border)
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2p5()
-                .border_b_1()
-                .border_color(palette.border)
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            Icon::new(IconName::SquareTerminal)
-                                .size(rems(0.95))
-                                .text_color(palette.primary),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_bold()
-                                .text_color(palette.text_main)
-                                .child("대화 목록"),
-                        ),
-                )
-                .child(
-                    Button::new("global-chat-new-btn")
-                        .secondary()
-                        .small()
-                        .loading(state.creating)
-                        .icon(IconName::Plus)
-                        .label("새 대화")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.create_global_chat_conversation(cx);
-                        })),
-                ),
+                .when_some(state.list_error.clone(), |col, err| {
+                    col.child(
+                        div()
+                            .px_4()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(palette.danger.s200)
+                            .bg(palette.danger.s50)
+                            .text_xs()
+                            .text_color(palette.danger.s700)
+                            .child(err),
+                    )
+                })
+                .child(list),
         )
-        .child(list)
         .into_any_element()
 }
 
-fn render_empty_state(theme: &TpTheme, cx: &mut Context<DesktopShell>) -> AnyElement {
+fn render_global_reset_divider(msg: &GlobalChatMessage, theme: &TpTheme) -> AnyElement {
+    let palette = theme.palette;
+    let body_text = msg.text.as_deref().unwrap_or("");
+    let label = if body_text.trim().is_empty() {
+        "새 주제로 전환했어요".to_string()
+    } else {
+        body_text.to_string()
+    };
+    let time_suffix = format_relative_time(&msg.ts);
+    let full_label = if !time_suffix.is_empty() {
+        format!("{label} · {time_suffix}")
+    } else {
+        label
+    };
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .items_center()
+        .gap_3()
+        .py_2()
+        .child(div().flex_1().h(px(1.0)).bg(palette.primary_scale.s200))
+        .child(
+            div()
+                .px_2p5()
+                .py_0p5()
+                .rounded_full()
+                .bg(palette.primary_scale.s50)
+                .border_1()
+                .border_color(palette.primary_scale.s200)
+                .text_xs()
+                .text_color(palette.primary)
+                .child(full_label),
+        )
+        .child(div().flex_1().h(px(1.0)).bg(palette.primary_scale.s200))
+        .into_any_element()
+}
+
+fn render_empty_state(is_archive: bool, theme: &TpTheme, cx: &mut Context<DesktopShell>) -> AnyElement {
     let palette = theme.palette;
     v_flex()
         .w_full()
@@ -1783,7 +2686,11 @@ fn render_empty_state(theme: &TpTheme, cx: &mut Context<DesktopShell>) -> AnyEle
                 .text_lg()
                 .font_bold()
                 .text_color(palette.text_main)
-                .child("전체 대화"),
+                .child(if is_archive {
+                    "아카이브 대화"
+                } else {
+                    "전체 대화"
+                }),
         )
         .child(
             div()
@@ -1793,43 +2700,267 @@ fn render_empty_state(theme: &TpTheme, cx: &mut Context<DesktopShell>) -> AnyEle
                 .text_center()
                 .text_sm()
                 .text_color(palette.text_muted)
-                .child(
-                    "등록된 모든 프로젝트와 레포를 읽기 전용으로 조회하며 질문하거나, 새 프로젝트·새 GitHub 레포 초안을 만들어 바로 온보딩할 수 있어요.",
-                ),
+                .child(if is_archive {
+                    "이 아카이브에는 메시지가 없어요."
+                } else {
+                    "등록된 모든 프로젝트와 레포를 읽기 전용으로 조회하며 질문하거나, 새 프로젝트·새 GitHub 레포 초안을 만들어 바로 온보딩할 수 있어요."
+                }),
         )
-        .child(
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .max_w(px(560.))
-                .gap_2()
-                .children(GLOBAL_CHAT_EXAMPLES.into_iter().enumerate().map(|(i, ex)| {
-                    let prompt = ex.to_string();
-                    div()
-                        .id(("global-chat-example", i))
-                        .w_full()
-                        .min_w_0()
+        .when(!is_archive, |col| {
+            col.child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .max_w(px(560.))
+                    .gap_2()
+                    .children(GLOBAL_CHAT_EXAMPLES.into_iter().enumerate().map(|(i, ex)| {
+                        let prompt = ex.to_string();
+                        div()
+                            .id(("global-chat-example", i))
+                            .w_full()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.surface)
+                            .px_4()
+                            .py_2p5()
+                            .text_sm()
+                            .text_color(palette.text_main)
+                            .hover(|s| {
+                                s.border_color(palette.primary_scale.s300)
+                                    .bg(palette.primary_scale.s50)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.send_global_chat_text(prompt.clone(), window, cx);
+                            }))
+                            .child(ex)
+                    })),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_global_message_attachments(
+    msg_idx: usize,
+    attachments: &[ChatAttachment],
+    state: &GlobalChatViewState,
+    palette: &TpPalette,
+    is_user_bubble: bool,
+    cx: &mut Context<DesktopShell>,
+) -> Option<AnyElement> {
+    if attachments.is_empty() {
+        return None;
+    }
+    let image_atts: Vec<&ChatAttachment> = attachments.iter().filter(|a| a.image).collect();
+    let other_atts: Vec<&ChatAttachment> = attachments.iter().filter(|a| !a.image).collect();
+    let mut wrap = v_flex().gap_2().pt_1();
+
+    if !image_atts.is_empty() {
+        let mut img_row = h_flex().flex_wrap().items_start().gap_2();
+        for (img_idx, att) in image_atts.iter().enumerate() {
+            let att_url = att.url.clone();
+            let att_name = att.name.clone();
+            let id_key = msg_idx * 1000 + img_idx;
+            let cached = state.cached_images.get(&att.url);
+            let tile: AnyElement = match cached {
+                Some(CachedAttachmentImage::Ready { image, .. }) => {
+                    let open_url = att_url.clone();
+                    v_flex()
+                        .id(("global-chat-img-thumb", id_key))
                         .cursor_pointer()
                         .rounded_lg()
                         .border_1()
                         .border_color(palette.border)
                         .bg(palette.surface)
-                        .px_4()
-                        .py_2p5()
-                        .text_sm()
-                        .text_color(palette.text_main)
-                        .hover(|s| s.border_color(palette.primary_scale.s300).bg(palette.primary_scale.s50))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.send_global_chat_text(prompt.clone(), window, cx);
+                        .overflow_hidden()
+                        .hover(|s| s.border_color(palette.primary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_global_chat_image_viewer(&open_url, cx);
                         }))
-                        .child(ex)
-                })),
-        )
-        .into_any_element()
+                        .child(
+                            img(image.clone())
+                                .h(px(120.0))
+                                .max_w(px(220.0))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .max_w(px(220.0))
+                                .text_size(rems(0.7))
+                                .text_color(palette.text_muted)
+                                .truncate()
+                                .child(att_name),
+                        )
+                        .into_any_element()
+                }
+                Some(CachedAttachmentImage::Error(err)) => v_flex()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.danger.s200)
+                    .bg(palette.danger.s50)
+                    .p_2()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.danger.s700)
+                            .child(format!("{att_name}: {err}")),
+                    )
+                    .child(
+                        Button::new(("global-chat-img-retry", id_key))
+                            .secondary()
+                            .small()
+                            .label("다시 불러오기")
+                            .on_click(cx.listener({
+                                let att_ct = att.content_type.clone();
+                                move |this, _, _, cx| {
+                                    this.fetch_global_chat_image_attachment(
+                                        att_url.clone(),
+                                        att_name.clone(),
+                                        att_ct.clone(),
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                    .into_any_element(),
+                _ => div()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .px_3()
+                    .py_4()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child(format!("{att_name} 불러오는 중…"))
+                    .into_any_element(),
+            };
+            img_row = img_row.child(tile);
+        }
+        wrap = wrap.child(img_row);
+    }
+
+    if !other_atts.is_empty() {
+        let mut file_row = h_flex().flex_wrap().gap_1p5();
+        for (f_idx, att) in other_atts.iter().enumerate() {
+            let open_url = att.url.clone();
+            let dl_url = att.url.clone();
+            let dl_name = att.name.clone();
+            let chip_bg = if is_user_bubble {
+                palette.surface
+            } else {
+                palette.background
+            };
+            file_row = file_row.child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(chip_bg)
+                    .px_2p5()
+                    .py_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(palette.text_main)
+                            .child(format!(
+                                "{} ({})",
+                                att.name,
+                                format_artifact_size(att.size)
+                            )),
+                    )
+                    .child(
+                        Button::new(("global-chat-file-open", msg_idx * 1000 + f_idx))
+                            .ghost()
+                            .small()
+                            .label("열기")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_global_chat_attachment(open_url.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(("global-chat-file-dl", msg_idx * 1000 + f_idx))
+                            .ghost()
+                            .small()
+                            .label("다운로드")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.download_global_chat_attachment(
+                                    dl_url.clone(),
+                                    dl_name.clone(),
+                                    cx,
+                                );
+                            })),
+                    ),
+            );
+        }
+        wrap = wrap.child(file_row);
+    }
+
+    Some(wrap.into_any_element())
 }
 
-fn render_user_bubble(text: &str, theme: &TpTheme) -> AnyElement {
+#[allow(clippy::too_many_arguments)]
+fn render_user_bubble(
+    msg_idx: usize,
+    text: &str,
+    attachments: &[ChatAttachment],
+    pending_drafts: &[DraftAttachment],
+    pending_images: &[Option<Arc<Image>>],
+    state: &GlobalChatViewState,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
     let palette = theme.palette;
+    let has_text = !text.trim().is_empty();
+    let att_el = render_global_message_attachments(msg_idx, attachments, state, &palette, true, cx);
+
+    let pending_el = (!pending_drafts.is_empty()).then(|| {
+        let mut row = h_flex().flex_wrap().gap_2().pt_1();
+        for (idx, draft) in pending_drafts.iter().enumerate() {
+            let thumb = pending_images.get(idx).and_then(|o| o.clone());
+            row = row.child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .px_2()
+                    .py_1()
+                    .when_some(thumb, |chip, image| {
+                        chip.child(
+                            img(image)
+                                .w(px(36.0))
+                                .h(px(36.0))
+                                .rounded_md()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(palette.text_main)
+                            .child(format!(
+                                "{} ({})",
+                                draft.name,
+                                format_artifact_size(draft.bytes.len() as u64)
+                            )),
+                    ),
+            );
+        }
+        row
+    });
+
     div()
         .w_full()
         .min_w_0()
@@ -1838,16 +2969,19 @@ fn render_user_bubble(text: &str, theme: &TpTheme) -> AnyElement {
         .flex_row()
         .justify_end()
         .child(
-            div()
+            v_flex()
                 .min_w_0()
                 .max_w(relative(CHAT_BUBBLE_MAX_WIDTH_RATIO))
+                .gap_1p5()
                 .rounded_xl()
                 .bg(palette.primary)
                 .text_color(palette.white)
                 .px_4()
                 .py_2p5()
                 .text_sm()
-                .child(text.to_string()),
+                .when(has_text, |col| col.child(text.to_string()))
+                .when_some(att_el, |col, el| col.child(el))
+                .when_some(pending_el, |col, el| col.child(el)),
         )
         .into_any_element()
 }
@@ -1855,21 +2989,25 @@ fn render_user_bubble(text: &str, theme: &TpTheme) -> AnyElement {
 #[allow(clippy::too_many_arguments)]
 fn render_assistant_bubble(
     conv_scope: &str,
+    msg_idx: usize,
     msg_id: i64,
     role: &str,
     text: &str,
+    attachments: &[ChatAttachment],
     agent: Option<&str>,
     ts: &str,
     failed: bool,
     is_last_message: bool,
+    is_archive: bool,
     is_busy_or_sending: bool,
     active_draft_key: &str,
-    expanded_draft_json: &HashSet<String>,
-    clarify_ui: &ClarifyUiState,
+    state: &GlobalChatViewState,
     theme: &TpTheme,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
+    let expanded_draft_json = &state.expanded_draft_json;
+    let clarify_ui = &state.clarify_ui;
     let clarify_parsed = (role == "assistant").then(|| parse_clarify_blocks(text));
     let draft_input = clarify_parsed
         .as_ref()
@@ -2127,11 +3265,17 @@ fn render_assistant_bubble(
         card = card.child(draft_card);
     }
 
+    if let Some(att_el) =
+        render_global_message_attachments(msg_idx, attachments, state, &palette, false, cx)
+    {
+        card = card.child(att_el);
+    }
+
     if let Some(clarify_parsed) = clarify_parsed
         && !clarify_parsed.blocks.is_empty()
     {
         let clarify_mode =
-            resolve_global_clarify_mode(is_last_message, failed, is_busy_or_sending);
+            resolve_global_clarify_mode(is_last_message, failed, is_archive || is_busy_or_sending);
         for (block_idx, block) in clarify_parsed.blocks.iter().enumerate() {
             let card_key = format!("global:{conv_scope}:{msg_id}:{block_idx}");
             card = card.child(render_clarify_card(
@@ -2303,7 +3447,10 @@ fn render_global_live_bubble(
                     .min_w_0()
                     .text_sm()
                     .text_color(palette.text_main)
-                    .child(TextView::markdown("gchat-live-md", parsed.display_markdown).selectable(true)),
+                    .child(
+                        TextView::markdown("gchat-live-md", parsed.display_markdown)
+                            .selectable(true),
+                    ),
             );
         }
         if clarify_parsed.has_pending_block || !clarify_parsed.blocks.is_empty() {
@@ -2332,7 +3479,7 @@ fn render_global_live_bubble(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tp_core::{ChatBusyProgress, GlobalChatMessage};
+    use tp_core::ChatBusyProgress;
 
     fn sample_state_with_busy_thread(conv_id: &str) -> GlobalChatViewState {
         let mut state = GlobalChatViewState::default();
@@ -2340,10 +3487,12 @@ mod tests {
             id: conv_id.to_string(),
             title: "새 프로젝트".to_string(),
             running: true,
+            is_main: true,
             created_at: "2026-12-21T00:00:00Z".to_string(),
             updated_at: "2026-12-21T00:00:00Z".to_string(),
             ..GlobalChatConversation::default()
         };
+        state.main_id = Some(conv_id.to_string());
         state.selected_id = Some(conv_id.to_string());
         state.conversations = vec![chat.clone()];
         state.thread = Some(GlobalChatMessagesResponse {
@@ -2395,7 +3544,6 @@ mod tests {
         };
 
         assert!(state.apply_stream_done(stream_token, "gc-1", &done));
-        // A late pre-done snapshot carrying busy: Some(...) must be discarded.
         assert!(state.thread_req.finish(inflight_thread_token).is_none());
         assert!(!state.stream_slot.is_in_flight());
         assert!(state.live_turn.is_none());
@@ -2427,18 +3575,103 @@ mod tests {
     }
 
     #[test]
-    fn reset_for_profile_switch_clears_global_clarify_ui_state() {
+    fn reset_for_profile_switch_clears_global_clarify_archive_and_attachment_state() {
         let mut state = GlobalChatViewState::default();
         state.clarify_ui.toggle_expanded_inactive("global:gc-1:2:0");
+        state.main_id = Some("gc-main".to_string());
+        state.archive_modal_open = true;
+        state.archive_search_query = "query".to_string();
+        state.reset_notice = Some("reset".to_string());
+        state.attachment_notice = Some("saved".to_string());
+        state.draft_attachments.push(DraftAttachment {
+            name: "a.txt".to_string(),
+            content_type: "text/plain".to_string(),
+            bytes: b"hi".to_vec(),
+            is_image: false,
+        });
         assert!(state.clarify_ui.is_expanded_inactive("global:gc-1:2:0"));
+
         state.reset_for_profile_switch();
+
         assert!(!state.clarify_ui.is_expanded_inactive("global:gc-1:2:0"));
+        assert!(state.main_id.is_none());
+        assert!(!state.archive_modal_open);
+        assert!(state.archive_search_query.is_empty());
+        assert!(state.reset_notice.is_none());
+        assert!(state.attachment_notice.is_none());
+        assert!(state.draft_attachments.is_empty());
+        assert!(state.draft_images.is_empty());
+        assert!(state.cached_images.is_empty());
+        assert!(state.image_viewer.is_none());
+    }
+
+    #[test]
+    fn archive_state_guards_send_reset_drop_and_clarify() {
+        let main = GlobalChatConversation {
+            id: "gc-main".to_string(),
+            title: "메인".to_string(),
+            is_main: true,
+            ..GlobalChatConversation::default()
+        };
+        let arch = GlobalChatConversation {
+            id: "gc-arch".to_string(),
+            title: "이전".to_string(),
+            is_main: false,
+            ..GlobalChatConversation::default()
+        };
+        let mut state = GlobalChatViewState::default();
+        state.conversations = vec![main.clone(), arch.clone()];
+        state.main_id = Some("gc-main".to_string());
+        state.selected_id = Some("gc-main".to_string());
+        state.thread = Some(GlobalChatMessagesResponse {
+            chat: main,
+            messages: vec![GlobalChatMessage {
+                id: 2,
+                conversation_id: "gc-main".to_string(),
+                role: "assistant".to_string(),
+                text: Some("question".to_string()),
+                ..GlobalChatMessage::default()
+            }],
+            draft: None,
+            busy: None,
+        });
+
+        assert_eq!(state.archived_count(), 1);
+        assert!(!state.is_viewing_archive());
+        assert!(state.can_send());
+        assert!(state.can_reset());
+        assert!(state.can_accept_file_drop());
+        assert!(state.is_active_clarify_card_key("global:gc-main:2:0"));
+
+        // Opening archive modal disables file drop
+        state.archive_modal_open = true;
+        assert!(!state.can_accept_file_drop());
+        state.archive_modal_open = false;
+
+        // Switching to archived conversation makes view read-only
+        state.selected_id = Some("gc-arch".to_string());
+        state.thread = Some(GlobalChatMessagesResponse {
+            chat: arch,
+            messages: vec![GlobalChatMessage {
+                id: 9,
+                conversation_id: "gc-arch".to_string(),
+                role: "assistant".to_string(),
+                text: Some("old question".to_string()),
+                ..GlobalChatMessage::default()
+            }],
+            draft: None,
+            busy: None,
+        });
+        assert!(state.is_viewing_archive());
+        assert!(!state.can_send());
+        assert!(!state.can_reset());
+        assert!(!state.can_accept_file_drop());
+        assert!(!state.is_active_clarify_card_key("global:gc-arch:9:0"));
     }
 
     #[test]
     fn global_is_active_clarify_card_key_rejects_stale_cross_conv_and_busy() {
         let mut state = sample_state_with_busy_thread("gc-1");
-        // Clear busy & live turn and add final assistant message
         state.live_turn = None;
         state.stopping = false;
         let thread = state.thread.as_mut().unwrap();
@@ -2454,6 +3687,10 @@ mod tests {
         assert!(state.is_active_clarify_card_key("global:gc-1:2:0"));
         assert!(!state.is_active_clarify_card_key("global:gc-1:1:0"));
         assert!(!state.is_active_clarify_card_key("global:gc-2:2:0"));
+
+        state.resetting = true;
+        assert!(!state.is_active_clarify_card_key("global:gc-1:2:0"));
+        state.resetting = false;
 
         state.pending_user_text = Some("sending".to_string());
         assert!(!state.is_active_clarify_card_key("global:gc-1:2:0"));
