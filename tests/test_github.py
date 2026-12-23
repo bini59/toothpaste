@@ -212,7 +212,7 @@ class DeviceHttpTest(unittest.TestCase):
 
     def test_routes(self):
         with mock.patch.object(connections.urllib.request, "urlopen", side_effect=[_resp(DEVICE), _resp({"error": "authorization_pending"})]):
-            st, j = self.call("/api/github/device", "http://127.0.0.1:3032")
+            st, j = self.call("/api/github/device", f"http://127.0.0.1:{self.srv.server_port}")
             self.assertEqual((st, j["user_code"]), (200, "ABCD-1234"))
             self.assertNotIn("device_code", j)
             self.assertEqual(self.call("/api/github/device/poll"), (200, {"pending": True, "interval": 5}))

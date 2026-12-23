@@ -71,7 +71,7 @@ def _active_deploy_pr(con: sqlite3.Connection, pr: Mapping[str, Any] | sqlite3.R
 
 def _merged_pr_stage(pr: Mapping[str, Any] | sqlite3.Row) -> Stage:
     rr = repo_rules(str(pr["repo"]))
-    # staging == target (32_Ticket_pilot: approval merges into main) means the merge already is the deploy
+    # staging == target (ticket-pilot: approval merges into main) means the merge already is the deploy
     if rr and rr["staging"] and pr["base"] == rr["staging"]["branch"] != rr["target"]:
         return Stage.STAGED  # in staging; prod via the weekday train (train repos) or the 배포 page
     # merged but not verified in production yet (track.py checks the deployed sha); merge != deploy

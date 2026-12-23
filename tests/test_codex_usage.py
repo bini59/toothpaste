@@ -1,4 +1,4 @@
-"""TP-56: Codex App Server usage adapter (ported from 330_ticket_pilot) and its meta.codex_usage cache.
+"""TP-56: Codex App Server usage adapter and its meta.codex_usage cache.
 Run: python3 -m unittest discover tests"""
 import json
 import shutil

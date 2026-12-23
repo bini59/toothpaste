@@ -364,7 +364,7 @@ class UpdateTest(unittest.TestCase):
         first = records.meta_get(con, "update_check")["at"]
         self.tag("v0.4.1")
         with mock.patch.object(U, "now", return_value="2099-01-01T00:00:00+00:00"):
-            code, got = post("http://127.0.0.1:3032")
+            code, got = post(f"http://127.0.0.1:{srv.server_port}")
         self.assertEqual(code, 200)
         self.assertEqual((got["latest"], got["checked_at"]), ("v0.4.1", "2099-01-01T00:00:00+00:00"))
         self.assertTrue({"current", "blocked", "notes"} <= got.keys())

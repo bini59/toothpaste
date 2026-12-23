@@ -35,6 +35,11 @@ from .http_api.tickets import _state, factory_repo, state, version  # noqa: F401
 MAX_BODY = 64 * 1024 * 1024
 MAINTENANCE_ERROR = "Docker 업데이트 중이에요. 잠시 뒤 다시 시도하세요"
 DB_BUSY_ERROR = "데이터베이스가 일시적으로 바빠요. 잠시 뒤 다시 시도해 주세요"
+_SECURITY_HEADERS = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+)
 
 
 def _is_db_lock(exc: sqlite3.Error) -> bool:
@@ -50,11 +55,21 @@ class H(BaseHTTPRequestHandler):
     _responded = False
     _cors_origin: str | None = None
     _cors_headers_sent = False
+    _security_headers_sent = False
+    _sent_header_names: set[str] | None = None
     _file_token_auth = False
 
     def send_response(self, code, message=None):
         self._responded = True
         super().send_response(code, message)
+
+    def send_header(self, keyword, value):
+        names = self.__dict__.get("_sent_header_names")
+        if names is None:
+            names = set()
+            self._sent_header_names = names
+        names.add(keyword.lower())
+        super().send_header(keyword, value)
 
     def end_headers(self):
         if self._cors_origin and not self._cors_headers_sent:
@@ -65,6 +80,12 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Private-Network", "true")
             self.send_header("Access-Control-Expose-Headers", "Content-Disposition")
             self.send_header("Vary", "Origin")
+        if not self._security_headers_sent:
+            self._security_headers_sent = True
+            sent = self.__dict__.get("_sent_header_names") or ()
+            for k, v in _SECURITY_HEADERS:
+                if k.lower() not in sent:
+                    self.send_header(k, v)
         super().end_headers()
 
     def _send(self, code, body, ctype="application/json; charset=utf-8", headers=()):
@@ -158,7 +179,10 @@ class H(BaseHTTPRequestHandler):
             set_actor(self.actor)
             origin = self.headers.get("Origin")
             if self.local:
-                self._cors_origin = L.cors_allowed_origin(origin)
+                host = self.headers.get("Host")
+                if not L.host_is_local(host):
+                    return self._deny(403, "forbidden")
+                self._cors_origin = L.local_origin_allowed(origin, host)
                 return True
             if kind is None or not (dock or settings()["lan_share"]["enabled"]):
                 return self._deny(403, "forbidden")
@@ -205,6 +229,8 @@ class H(BaseHTTPRequestHandler):
         self._responded = False
         self._cors_origin = None
         self._cors_headers_sent = False
+        self._security_headers_sent = False
+        self._sent_header_names = set()
         self._file_token_auth = False
         try:
             super().handle_one_request()
@@ -231,10 +257,14 @@ class H(BaseHTTPRequestHandler):
         try:
             kind = L.classify(self.client_address[0])
             dock = docker()
+            local = kind == "local" and not dock
             if kind is None or (kind != "local" and not (dock or settings()["lan_share"]["enabled"])):
                 return self._deny(403, "forbidden")
+            host = self.headers.get("Host")
+            if local and not L.host_is_local(host):
+                return self._deny(403, "forbidden")
             origin = self.headers.get("Origin")
-            allowed = L.cors_allowed_origin(origin)
+            allowed = L.local_origin_allowed(origin, host) if local else L.cors_allowed_origin(origin)
             pub = L.public_url()
             if not allowed and origin and pub and L.normalize_origin(origin) == pub:
                 allowed = pub
@@ -281,9 +311,9 @@ class H(BaseHTTPRequestHandler):
         if not self._gate():
             return
         # same-origin / allowed-CORS guard on 127.0.0.1 (LAN/Docker requests passed _gate)
-        origin = self.headers.get("Origin") or ""
+        raw_origin = self.headers.get("Origin")
         n = int(self.headers.get("Content-Length") or 0)
-        if self.local and origin and not L.cors_allowed_origin(origin):
+        if self.local and raw_origin is not None and not L.local_origin_allowed(raw_origin, self.headers.get("Host")):
             self.rfile.read(min(n, MAX_BODY))  # drain first: closing with unread data resets the socket before the 403 arrives
             return self._send(403, {"error": "forbidden"})
         if n > MAX_BODY:

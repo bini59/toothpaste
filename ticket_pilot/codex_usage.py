@@ -1,4 +1,4 @@
-"""TP-56: read-only, bounded Codex App Server adapter (ported from 330_ticket_pilot). Never log protocol payloads.
+"""TP-56: read-only, bounded Codex App Server adapter. Never log protocol payloads.
 
 `codex app-server` only ever receives initialize / initialized / account/rateLimits/read. The last successful read is
 stored in meta.codex_usage by usage.cached, so the sidebar keeps drawing it across failures and restarts."""
