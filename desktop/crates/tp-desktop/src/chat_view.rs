@@ -112,9 +112,7 @@ pub fn resolve_svg_inline_display(cached: Option<&CachedSvgPreview>) -> SvgInlin
     }
 }
 
-pub use crate::image_viewer::{
-    ImageViewerEntry, ImageViewerModal, ImageViewerTarget, render_image_viewer_modal,
-};
+pub use crate::image_viewer::{ImageViewerEntry, ImageViewerModal};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MainComposerBtwAction {
