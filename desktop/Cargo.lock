@@ -7847,6 +7847,7 @@ dependencies = [
  "chrono",
  "dirs 7.0.0",
  "gpui-kit",
+ "image",
  "reqwest 0.13.5",
  "resvg",
  "serde_json",

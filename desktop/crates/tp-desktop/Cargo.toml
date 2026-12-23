@@ -10,6 +10,7 @@ repository.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 gpui-kit.workspace = true
+image.workspace = true
 reqwest.workspace = true
 resvg = "0.49"
 serde_json.workspace = true
