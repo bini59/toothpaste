@@ -1,6 +1,8 @@
 use crate::project_settings_view::ProjectSettingsSection;
 use crate::settings_view::GlobalSettingsSection;
-use crate::shell::{DesktopShell, NavRoute, ProjectTab, SettingsCallback, ShellAsyncEvent};
+use crate::shell::{
+    DesktopShell, DirectNavRoute, ProjectTab, SettingsCallback, ShellAsyncEvent,
+};
 use crate::theme::{ThemePreference, apply_tp_theme};
 use gpui_kit::{ClipboardItem, Context, Window};
 use std::time::Duration;
@@ -93,28 +95,13 @@ impl DesktopShell {
         cx.notify();
     }
 
-    // ------------------------------------------------------------ Navigation entries
+    // ------------------------------------------------------------ Navigation loaders
 
-    pub(crate) fn open_start(&mut self, cx: &mut Context<Self>) {
-        self.set_route(NavRoute::Start, cx);
+    pub(crate) fn load_start_data(&mut self, cx: &mut Context<Self>) {
         self.load_global_config(cx);
         self.load_asana_status(cx);
         self.load_github_status(cx);
         self.refresh_agent_accounts(false, cx);
-    }
-
-    pub(crate) fn open_server_update(&mut self, cx: &mut Context<Self>) {
-        self.set_route(NavRoute::Update, cx);
-        self.load_server_update(cx);
-    }
-
-    pub(crate) fn open_global_settings_section(
-        &mut self,
-        sec: GlobalSettingsSection,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_route(NavRoute::Settings, cx);
-        self.select_global_settings_section(sec, cx);
     }
 
     pub(crate) fn select_global_settings_section(
@@ -785,7 +772,7 @@ impl DesktopShell {
                         this.project_settings_state.confirm_delete = false;
                         this.refresh_sidebar_projects(cx);
                         this.load_global_config(cx);
-                        this.set_route(NavRoute::Inbox, cx);
+                        this.set_route(DirectNavRoute::Inbox, cx);
                     }
                     Err(CoreError::ConfigValidation { errors, .. }) => {
                         this.project_settings_state.delete_error = Some(errors.join("; "));
@@ -2317,7 +2304,6 @@ impl DesktopShell {
     }
 
     pub(crate) fn open_project_settings_tab(&mut self, project_id: String, cx: &mut Context<Self>) {
-        self.prepare_project_settings(&project_id, cx);
         self.open_project(project_id, ProjectTab::Settings, None, cx);
     }
 }

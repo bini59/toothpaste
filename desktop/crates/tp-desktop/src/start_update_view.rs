@@ -2,7 +2,7 @@ use crate::settings_view::{
     render_agent_accounts_card, render_asana_connect_card, render_github_connect_card,
     section_card, setting_row,
 };
-use crate::shell::{DesktopShell, NavRoute};
+use crate::shell::{DesktopShell, DirectNavRoute};
 use crate::theme::TpTheme;
 use crate::ui::{PillTone, format_relative_time, pill_badge, text_secondary_size};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -197,7 +197,7 @@ pub fn render_start_view(
                                     .label("보드로 가기")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_route(
-                                            NavRoute::Board {
+                                            DirectNavRoute::Board {
                                                 ticket_key: None,
                                                 ticket_gid: None,
                                                 project_id: None,

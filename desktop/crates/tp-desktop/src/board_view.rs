@@ -2,7 +2,7 @@ use crate::context_menu::{
     MilestoneMenuContext, TextInputTarget, TicketMenuContext, build_milestone_menu_items,
     build_ticket_menu_items, with_text_input_context_menu,
 };
-use crate::shell::{DesktopShell, NavRoute, ProjectTab};
+use crate::shell::{DesktopShell, DirectNavRoute, ProjectTab};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
     HorizontalScrollRow, PillTone, SegmentedOption, format_relative_time, pill_badge,
@@ -341,7 +341,7 @@ fn render_board_inner(
                 .label(label)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.set_route(
-                        NavRoute::Milestones {
+                        DirectNavRoute::Milestones {
                             milestone_gid: None,
                         },
                         cx,
@@ -746,12 +746,10 @@ fn render_board_column(
                                 ticket_filter_for_project_all_tickets(&this.tickets_state.filter);
                             this.tickets_search_input
                                 .update(cx, |input, cx| input.set_value("", window, cx));
-                            this.set_route(
-                                NavRoute::Project {
-                                    project_id: target_project_id.clone(),
-                                    tab: ProjectTab::Tickets,
-                                    conversation_id: None,
-                                },
+                            this.open_project(
+                                target_project_id.clone(),
+                                ProjectTab::Tickets,
+                                None,
                                 cx,
                             );
                         }))
@@ -947,7 +945,7 @@ fn render_milestone_card(
                 .label("마일스톤 열기")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_route(
-                        NavRoute::Milestones {
+                        DirectNavRoute::Milestones {
                             milestone_gid: Some(parent_gid.clone()),
                         },
                         cx,
