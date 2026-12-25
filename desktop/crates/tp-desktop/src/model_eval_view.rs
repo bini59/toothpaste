@@ -315,6 +315,19 @@ impl ModelEvalViewState {
                 .is_some_and(|d| d.run.status.is_running())
     }
 
+    pub fn needs_active_run_detail_refresh(&self, run_id: i64) -> bool {
+        let Some(detail) = self.active_run_detail.as_ref() else {
+            return true;
+        };
+        if detail.run.id != run_id {
+            return true;
+        }
+        let Some(latest) = self.runs.iter().find(|r| r.id == run_id) else {
+            return false;
+        };
+        model_eval_run_detail_needs_refresh(&detail.run, latest)
+    }
+
     pub fn effective_live_selected(&self) -> HashSet<String> {
         let Some(resp) = self.live_response.as_ref() else {
             return HashSet::new();
@@ -381,6 +394,25 @@ impl ModelEvalViewState {
 }
 
 // ------------------------------------------------------------ Pure Helpers & Colors
+
+/// Returns `true` when the cached run detail is stale relative to the latest
+/// run summary returned by `/api/model-eval/runs` (status, progress, completion,
+/// error, or still running while returning to the view).
+///
+/// Compares the fields shared by both `/api/model-eval/runs` and `/api/model-eval/run`
+/// (`list_runs` also attaches `best_score`/`candidate_summaries` that `get_run_detail` omits).
+pub fn model_eval_run_detail_needs_refresh(
+    cached: &ModelEvalRunSummary,
+    latest: &ModelEvalRunSummary,
+) -> bool {
+    cached.id != latest.id
+        || cached.status != latest.status
+        || cached.completed_tasks != latest.completed_tasks
+        || cached.total_tasks != latest.total_tasks
+        || cached.finished_at != latest.finished_at
+        || cached.error != latest.error
+        || latest.status.is_running()
+}
 
 fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
     hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
@@ -4883,5 +4915,83 @@ mod tests {
         st.live_response = Some(ModelEvalLiveResponse::default());
         assert!(!st.effective_live_low_sample_expanded());
         assert!(st.effective_live_selected().is_empty());
+    }
+
+    #[test]
+    fn model_eval_run_detail_needs_refresh_tracks_status_progress_and_completion() {
+        let base = ModelEvalRunSummary {
+            id: 42,
+            status: ModelEvalRunStatus::Running,
+            total_tasks: 10,
+            completed_tasks: 2,
+            started_at: "2026-12-22T01:00:00Z".to_string(),
+            finished_at: None,
+            error: None,
+            ..Default::default()
+        };
+
+        // PR #581 (#121): Running run must refresh detail even when id matches.
+        assert!(model_eval_run_detail_needs_refresh(&base, &base));
+
+        // Progress increased while away -> refresh.
+        let progressed = ModelEvalRunSummary {
+            completed_tasks: 7,
+            ..base.clone()
+        };
+        assert!(model_eval_run_detail_needs_refresh(&base, &progressed));
+
+        // Finished while away -> refresh.
+        let done = ModelEvalRunSummary {
+            status: ModelEvalRunStatus::Done,
+            completed_tasks: 10,
+            finished_at: Some("2026-12-22T01:05:00Z".to_string()),
+            ..base.clone()
+        };
+        assert!(model_eval_run_detail_needs_refresh(&base, &done));
+
+        // Matching finished run does not trigger redundant refetch, even when list_runs
+        // attaches `best_score` / `candidate_summaries` omitted by get_run_detail.
+        let done_from_list = ModelEvalRunSummary {
+            best_score: Some(88.5),
+            ..done.clone()
+        };
+        assert!(!model_eval_run_detail_needs_refresh(&done, &done_from_list));
+
+        // Error or id change -> refresh.
+        let errored = ModelEvalRunSummary {
+            status: ModelEvalRunStatus::Failed,
+            error: Some("timeout".to_string()),
+            ..done.clone()
+        };
+        assert!(model_eval_run_detail_needs_refresh(&done, &errored));
+
+        let mut st = ModelEvalViewState::new();
+        st.runs = vec![done_from_list.clone()];
+        assert!(
+            st.needs_active_run_detail_refresh(42),
+            "missing active_run_detail must refresh"
+        );
+
+        st.active_run_detail = Some(ModelEvalRunDetail {
+            run: base,
+            ..Default::default()
+        });
+        assert!(
+            st.needs_active_run_detail_refresh(42),
+            "stale running detail must refresh once runs list shows Done"
+        );
+
+        st.active_run_detail = Some(ModelEvalRunDetail {
+            run: done,
+            ..Default::default()
+        });
+        assert!(
+            !st.needs_active_run_detail_refresh(42),
+            "up-to-date Done detail should not trigger redundant refetch"
+        );
+        assert!(
+            st.needs_active_run_detail_refresh(99),
+            "mismatched run id must refresh"
+        );
     }
 }

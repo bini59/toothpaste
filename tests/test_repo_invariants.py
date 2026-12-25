@@ -1169,75 +1169,322 @@ def _strip_rust_line_comments(text: str) -> str:
     return "\n".join(re.sub(r"//.*$", "", line) for line in text.splitlines())
 
 
-def check_desktop_shell_navigation_invariants(shell_rs: str) -> list[str]:
-    """Enforce unified route/profile transition paths in desktop/crates/tp-desktop/src/shell.rs."""
+_LOADER_NAV_ROUTE_VARIANTS = (
+    "Office",
+    "Settings",
+    "Monitoring",
+    "Help",
+    "Start",
+    "Update",
+    "Automations",
+    "Gardener",
+)
+
+_FORBIDDEN_DIRECT_NAV_ROUTE_VARIANTS = _LOADER_NAV_ROUTE_VARIANTS + (
+    "Blocked",
+    "Project",
+)
+
+_APPLY_ROUTE_CALLER_ALLOWLIST = frozenset({
+    "set_route",
+    "navigate_back",
+    "navigate_forward",
+    "navigate_back_from_milestone_detail",
+    "apply_inbox_navigation",
+    "navigate_to_ticket_card_view",
+    "open_project",
+    "open_blocked_ticket",
+    "open_automations_list",
+    "open_automations_runs",
+    "open_routine_detail",
+    "open_routine_run_detail",
+    "open_routine_builder_with_pane",
+    "open_gardener",
+    "open_monitoring",
+    "open_office",
+    "open_help",
+    "open_global_settings_section",
+    "open_start",
+    "open_server_update",
+})
+
+_REQUIRED_PLAN_ROUTE_ENTRY_PATTERNS = (
+    "NavRoute::GlobalChat",
+    "ProjectTab::Chat",
+    "ProjectTab::Settings",
+    "NavRoute::Blocked",
+    "NavRoute::Automations",
+    "NavRoute::Gardener",
+    "NavRoute::Monitoring",
+    "NavRoute::Office",
+    "NavRoute::Help",
+    "NavRoute::Settings",
+    "NavRoute::Start",
+    "NavRoute::Update",
+)
+
+_REQUIRED_RUN_ROUTE_ENTRY_LOAD_CALLS = (
+    "ensure_global_chat_loaded(",
+    "ensure_chat_loaded(",
+    "prepare_project_settings(",
+    "select_blocked_ticket(",
+    "load_automations_entry_data(",
+    "refresh_gardener_all(",
+    "load_monitoring_section(",
+    "fetch_office_automations(",
+    "fetch_help_guide_data(",
+    "select_global_settings_section(",
+    "load_start_data(",
+    "load_server_update(",
+)
+
+
+def _strip_rust_test_modules(source: str) -> str:
+    """Remove `#[cfg(test)] mod ... { ... }` blocks from Rust source."""
+    out: list[str] = []
+    pos = 0
+    for m in re.finditer(
+        r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[a-zA-Z0-9_]+\s*\{",
+        source,
+    ):
+        if m.start() < pos:
+            continue
+        brace_idx = source.find("{", m.start())
+        body = _extract_rust_braced_body(source, brace_idx)
+        if body is None:
+            continue
+        out.append(source[pos : m.start()])
+        pos = brace_idx + 1 + len(body) + 1
+    out.append(source[pos:])
+    return "".join(out)
+
+
+def check_desktop_shell_navigation_invariants(desktop_src_files: dict[str, str]) -> list[str]:
+    """Enforce unified route/profile transition paths and loader entrypoints across tp-desktop."""
     errors: list[str] = []
 
-    open_inbox = _extract_rust_fn_body(shell_rs, "open_inbox_item")
+    raw_set_route_re = re.compile(r"\.\s*set_route\s*\(\s*NavRoute::([A-Za-z0-9_]+)")
+    raw_apply_route_re = re.compile(r"\.\s*apply_route\s*\(")
+    loader_nav_re = re.compile(
+        r"\bNavRoute::(?:" + "|".join(_LOADER_NAV_ROUTE_VARIANTS) + r")\b"
+    )
+    direct_loader_route_assign_re = re.compile(
+        r"\.\s*route\s*=\s*NavRoute::(" + "|".join(_LOADER_NAV_ROUTE_VARIANTS) + r")\b"
+    )
+
+    for rel_path, content in sorted(desktop_src_files.items()):
+        prod_code = _strip_rust_test_modules(_strip_rust_comments_keep_strings(content))
+        for m in raw_set_route_re.finditer(prod_code):
+            line_no = prod_code.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"{rel_path}:{line_no}: raw `set_route(NavRoute::{m.group(1)}...)` bypasses DirectNavRoute/open_* boundary"
+            )
+        for m in direct_loader_route_assign_re.finditer(prod_code):
+            line_no = prod_code.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"{rel_path}:{line_no}: direct `.route = NavRoute::{m.group(1)}` bypasses apply_route/open_* loaders"
+            )
+        if rel_path != "desktop/crates/tp-desktop/src/shell.rs":
+            for m in raw_apply_route_re.finditer(prod_code):
+                line_no = prod_code.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"{rel_path}:{line_no}: direct `.apply_route(...)` outside shell.rs is forbidden"
+                )
+
+    shell_rs = desktop_src_files.get("desktop/crates/tp-desktop/src/shell.rs")
+    if shell_rs is None:
+        errors.append("missing desktop/crates/tp-desktop/src/shell.rs")
+        return errors
+
+    shell_prod = _strip_rust_test_modules(_strip_rust_comments_keep_strings(shell_rs))
+
+    # 1. `set_route` must accept `DirectNavRoute` (not raw `NavRoute`), `DirectNavRoute` must exclude
+    #    loader-backed routes, and `apply_route` must stay private to shell.rs with allowlisted callers.
+    set_route_sig = re.search(r"\bfn\s+set_route\s*\(([^)]*)\)", shell_prod)
+    if set_route_sig is None:
+        errors.append("desktop/crates/tp-desktop/src/shell.rs: missing fn set_route")
+    elif "DirectNavRoute" not in set_route_sig.group(1) or re.search(r":\s*NavRoute\b", set_route_sig.group(1)):
+        errors.append(
+            "shell.rs set_route: must accept `DirectNavRoute` instead of raw `NavRoute` so loader-backed routes require open_*"
+        )
+
+    direct_enum_body = _extract_rust_enum_body(shell_prod, "DirectNavRoute")
+    if direct_enum_body is None:
+        errors.append("desktop/crates/tp-desktop/src/shell.rs: missing enum DirectNavRoute")
+    else:
+        for forbidden_variant in _FORBIDDEN_DIRECT_NAV_ROUTE_VARIANTS:
+            if re.search(rf"(?:^|[,{{\n])\s*{re.escape(forbidden_variant)}\b", direct_enum_body):
+                errors.append(
+                    f"shell.rs DirectNavRoute: loader/sub-view route `{forbidden_variant}` must not be exposed via DirectNavRoute"
+                )
+
+    if re.search(r"\bpub(?:\([^)]*\))?\s+fn\s+apply_route\s*\(", shell_prod):
+        errors.append("shell.rs apply_route: must remain private (no pub/pub(crate) visibility)")
+
+    impl_fn_positions = [
+        (m.start(), m.group(1))
+        for m in re.finditer(
+            r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-zA-Z0-9_]+)\s*(?:<[^>]*>)?\s*\(",
+            shell_prod,
+        )
+    ]
+    for m in raw_apply_route_re.finditer(shell_prod):
+        enclosing_fn = None
+        for pos, name in impl_fn_positions:
+            if pos < m.start():
+                enclosing_fn = name
+            else:
+                break
+        if enclosing_fn not in _APPLY_ROUTE_CALLER_ALLOWLIST:
+            line_no = shell_prod.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"shell.rs:{line_no}: `.apply_route(...)` called from `{enclosing_fn}` outside canonical open_*/history allowlist"
+            )
+
+    # Catch indirect `let route = match target { ... NavRoute::Office/Settings ... }; self.set_route(route, cx);`
+    tray_nav_arm = _extract_rust_match_arm_body(shell_prod, r"TrayAction::Navigate\s*\([^)]*\)")
+    if tray_nav_arm is not None and loader_nav_re.search(tray_nav_arm) and "set_route(" in tray_nav_arm:
+        errors.append(
+            "shell.rs TrayAction::Navigate: must route loader-backed NavRoute variants through open_* instead of set_route"
+        )
+
+    # 2. `apply_route` must run the unified exhaustive entry loader (`plan_route_entry` + `run_route_entry_load`)
+    #    and align `active_route_reload_plan` with `plan_route_entry`.
+    apply_route_body = _extract_rust_fn_body(shell_prod, "apply_route")
+    if apply_route_body is None:
+        errors.append("desktop/crates/tp-desktop/src/shell.rs: missing fn apply_route")
+    else:
+        if "plan_route_entry(" not in apply_route_body:
+            errors.append(
+                "shell.rs apply_route: must compute entry plan via plan_route_entry(&route) so navigate_back/forward cannot skip loaders"
+            )
+        if "run_route_entry_load(" not in apply_route_body:
+            errors.append(
+                "shell.rs apply_route: must invoke run_route_entry_load(...) on every route transition"
+            )
+
+    plan_entry_body = _extract_rust_fn_body(shell_prod, "plan_route_entry")
+    if plan_entry_body is None:
+        errors.append("desktop/crates/tp-desktop/src/shell.rs: missing fn plan_route_entry")
+    else:
+        if re.search(r"(?m)(?:^|\|)\s*_\s*=>", plan_entry_body):
+            errors.append(
+                "shell.rs plan_route_entry: wildcard `_ =>` arm forbidden; match every NavRoute variant exhaustively"
+            )
+        for pattern in _REQUIRED_PLAN_ROUTE_ENTRY_PATTERNS:
+            if pattern not in plan_entry_body:
+                errors.append(
+                    f"shell.rs plan_route_entry: missing route entry mapping for `{pattern}`"
+                )
+
+    run_entry_body = _extract_rust_fn_body(shell_prod, "run_route_entry_load")
+    if run_entry_body is None:
+        errors.append("desktop/crates/tp-desktop/src/shell.rs: missing fn run_route_entry_load")
+    else:
+        for required_call in _REQUIRED_RUN_ROUTE_ENTRY_LOAD_CALLS:
+            if required_call not in run_entry_body:
+                errors.append(
+                    f"shell.rs run_route_entry_load: missing loader invocation `{required_call}`"
+                )
+
+    reload_plan_body = _extract_rust_fn_body(shell_prod, "active_route_reload_plan")
+    if reload_plan_body is None:
+        errors.append("desktop/crates/tp-desktop/src/shell.rs: missing fn active_route_reload_plan")
+    elif "plan_route_entry(" not in reload_plan_body:
+        errors.append(
+            "shell.rs active_route_reload_plan: must derive from plan_route_entry(route) to stay aligned with apply_route"
+        )
+
+    load_mon_body = _extract_rust_fn_body(shell_prod, "load_monitoring_section")
+    if load_mon_body is None:
+        errors.append("desktop/crates/tp-desktop/src/shell.rs: missing fn load_monitoring_section")
+    else:
+        eval_arm = _extract_rust_match_arm_body(load_mon_body, r"MonitoringSection::ModelEval\b")
+        if eval_arm is None or "sync_model_eval_poll(" not in eval_arm:
+            errors.append(
+                "shell.rs load_monitoring_section: MonitoringSection::ModelEval arm must call sync_model_eval_poll() to resume polling after leave_view"
+            )
+
+    # 3. `ModelEvalRunsLoaded` must refresh `active_run_detail` when run status/progress changes, not only on id mismatch.
+    runs_loaded_arm = _extract_rust_match_arm_body(
+        shell_prod, r"ShellAsyncEvent::ModelEvalRunsLoaded\s*\{[^}]*\}"
+    )
+    if runs_loaded_arm is None:
+        errors.append(
+            "desktop/crates/tp-desktop/src/shell.rs: missing ShellAsyncEvent::ModelEvalRunsLoaded match arm"
+        )
+    else:
+        if "needs_active_run_detail_refresh(" not in runs_loaded_arm and "model_eval_run_detail_needs_refresh(" not in runs_loaded_arm:
+            errors.append(
+                "shell.rs ModelEvalRunsLoaded: must use needs_active_run_detail_refresh() instead of id-only check so status/progress changes refresh active_run_detail"
+            )
+        if re.search(r"is_none_or\s*\(\s*\|\s*\w+\s*\|\s*\w+\.run\.id\s*!=\s*\w+\s*\)", runs_loaded_arm):
+            errors.append(
+                "shell.rs ModelEvalRunsLoaded: id-only `.is_none_or(|d| d.run.id != id)` skips detail refresh when status or completed_tasks changed while away"
+            )
+
+    # 4. Existing inbox navigation and profile switch invariants.
+    open_inbox = _extract_rust_fn_body(shell_prod, "open_inbox_item")
     if open_inbox is None:
         errors.append("desktop/crates/tp-desktop/src/shell.rs: missing fn open_inbox_item")
     else:
-        code = _strip_rust_line_comments(open_inbox)
-        if re.search(r"\bself\.route\s*=", code):
+        if re.search(r"\bself\.route\s*=", open_inbox):
             errors.append(
                 "shell.rs open_inbox_item: direct `self.route =` assignment bypasses set_route/sync_dev_server_poll"
             )
-        if re.search(r"\bself\.gardener_state\.selected_repo\s*=", code):
+        if re.search(r"\bself\.gardener_state\.selected_repo\s*=", open_inbox):
             errors.append(
                 "shell.rs open_inbox_item: direct `self.gardener_state.selected_repo =` bypasses apply_gardener_repo_selection"
             )
-        read_idx = code.find("mark_inbox_target_read")
+        read_idx = open_inbox.find("mark_inbox_target_read")
         if read_idx == -1:
             errors.append("shell.rs open_inbox_item: missing mark_inbox_target_read call")
-        elif re.search(r"\breturn\b", code[:read_idx]):
+        elif re.search(r"\breturn\b", open_inbox[:read_idx]):
             errors.append(
                 "shell.rs open_inbox_item: early `return` before mark_inbox_target_read skips read-marking and cx.notify()"
             )
 
-    apply_inbox = _extract_rust_fn_body(shell_rs, "apply_inbox_navigation")
+    apply_inbox = _extract_rust_fn_body(shell_prod, "apply_inbox_navigation")
     if apply_inbox is not None:
-        code = _strip_rust_line_comments(apply_inbox)
-        if re.search(r"\bself\.route\s*=", code):
+        if re.search(r"\bself\.route\s*=", apply_inbox):
             errors.append(
                 "shell.rs apply_inbox_navigation: direct `self.route =` assignment bypasses set_route/sync_dev_server_poll"
             )
-        if re.search(r"\bself\.gardener_state\.selected_repo\s*=", code):
+        if re.search(r"\bself\.gardener_state\.selected_repo\s*=", apply_inbox):
             errors.append(
                 "shell.rs apply_inbox_navigation: direct `self.gardener_state.selected_repo =` bypasses apply_gardener_repo_selection"
             )
 
     for fn_name in ("select_profile", "finish_save_modal_profile", "delete_modal_profile"):
-        body = _extract_rust_fn_body(shell_rs, fn_name)
+        body = _extract_rust_fn_body(shell_prod, fn_name)
         if body is None:
             errors.append(f"desktop/crates/tp-desktop/src/shell.rs: missing fn {fn_name}")
             continue
-        code = _strip_rust_line_comments(body)
-        if re.search(r"\bself\.switch_active_session_to\s*\(", code):
+        if re.search(r"\bself\.switch_active_session_to\s*\(", body):
             errors.append(
                 f"shell.rs {fn_name}: must call shared activate_profile_session() instead of switch_active_session_to() directly"
             )
-        if fn_name in ("finish_save_modal_profile", "delete_modal_profile") and "activate_profile_session(" not in code:
+        if fn_name in ("finish_save_modal_profile", "delete_modal_profile") and "activate_profile_session(" not in body:
             errors.append(
                 f"shell.rs {fn_name}: must delegate profile activation and active-route reload to activate_profile_session()"
             )
         if fn_name == "delete_modal_profile":
-            remove_idx = code.find("remove_profile(")
-            activate_idx = code.find("activate_profile_session(")
-            switch_idx = code.find("switch_active_session_to(")
+            remove_idx = body.find("remove_profile(")
+            activate_idx = body.find("activate_profile_session(")
+            switch_idx = body.find("switch_active_session_to(")
             session_idx = activate_idx if activate_idx != -1 else switch_idx
             if remove_idx != -1 and session_idx != -1 and remove_idx < session_idx:
                 errors.append(
                     "shell.rs delete_modal_profile: remove_profile() called before session switch can re-save deleted profile drafts"
                 )
 
-    select_with_reload = _extract_rust_fn_body(shell_rs, "select_profile_with_reload")
+    select_with_reload = _extract_rust_fn_body(shell_prod, "select_profile_with_reload")
     if select_with_reload is not None:
-        code = _strip_rust_line_comments(select_with_reload)
-        if re.search(r"\bself\.switch_active_session_to\s*\(", code):
+        if re.search(r"\bself\.switch_active_session_to\s*\(", select_with_reload):
             errors.append(
                 "shell.rs select_profile_with_reload: must call shared activate_profile_session() instead of switch_active_session_to() directly"
             )
-        if "activate_profile_session(" not in code:
+        if "activate_profile_session(" not in select_with_reload:
             errors.append(
                 "shell.rs select_profile_with_reload: must delegate profile activation and active-route reload to activate_profile_session()"
             )
@@ -3124,43 +3371,180 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace("cargo test --workspace", "cargo test -p tp-core")))
 
     def test_desktop_shell_navigation_invariants(self):
-        shell_rs = (ROOT / "desktop" / "crates" / "tp-desktop" / "src" / "shell.rs").read_text(encoding="utf-8")
-        self.assertEqual(check_desktop_shell_navigation_invariants(shell_rs), [])
-
-        bad_direct_route = """
-        fn open_inbox_item(&mut self) {
-            self.route = NavRoute::Milestones { milestone_gid: None };
-            mark_inbox_target_read();
+        tp_desktop_src = ROOT / "desktop" / "crates" / "tp-desktop" / "src"
+        src_files = {
+            f"desktop/crates/tp-desktop/src/{p.name}": p.read_text(encoding="utf-8")
+            for p in sorted(tp_desktop_src.glob("*.rs"))
         }
-        fn select_profile(&mut self) { self.activate_profile_session(); }
-        fn finish_save_modal_profile(&mut self) { self.activate_profile_session(); }
-        fn delete_modal_profile(&mut self) { self.activate_profile_session(); }
-        """
-        self.assertTrue(any("self.route =" in e for e in check_desktop_shell_navigation_invariants(bad_direct_route)))
+        self.assertEqual(check_desktop_shell_navigation_invariants(src_files), [])
 
-        bad_early_return = """
-        fn open_inbox_item(&mut self) {
-            if is_settings { self.open_settings(cx); return; }
-            mark_inbox_target_read();
+        valid_shell_prefix = """
+        pub enum DirectNavRoute { Inbox, GlobalChat, Board, Tickets, Milestones, Release }
+        impl DesktopShell {
+            pub(crate) fn set_route(&mut self, route: DirectNavRoute, cx: &mut Context<Self>) {
+                self.apply_route(route.into(), true, cx);
+            }
+            fn apply_route(&mut self, route: NavRoute, record_history: bool, cx: &mut Context<Self>) {
+                let entry_load = plan_route_entry(&route);
+                self.run_route_entry_load(entry_load, cx);
+            }
+            fn run_route_entry_load(&mut self, entry_load: RouteEntryLoad, cx: &mut Context<Self>) {
+                self.ensure_global_chat_loaded();
+                self.ensure_chat_loaded();
+                self.prepare_project_settings();
+                self.select_blocked_ticket();
+                self.load_automations_entry_data();
+                self.refresh_gardener_all();
+                self.load_monitoring_section();
+                self.fetch_office_automations();
+                self.fetch_help_guide_data();
+                self.select_global_settings_section();
+                self.load_start_data();
+                self.load_server_update();
+            }
+            fn load_monitoring_section(&mut self, sec: MonitoringSection) {
+                match sec {
+                    MonitoringSection::ModelEval => { self.sync_model_eval_poll(); }
+                }
+            }
+            fn handle_async_event(&mut self) {
+                match ev {
+                    ShellAsyncEvent::ModelEvalRunsLoaded { .. } => {
+                        let _ = self.model_eval_state.needs_active_run_detail_refresh(id);
+                    }
+                }
+            }
         }
-        fn select_profile(&mut self) { self.activate_profile_session(); }
-        fn finish_save_modal_profile(&mut self) { self.activate_profile_session(); }
-        fn delete_modal_profile(&mut self) { self.activate_profile_session(); }
+        fn plan_route_entry(route: &NavRoute) -> RouteEntryLoad {
+            match route {
+                NavRoute::GlobalChat { .. } => RouteEntryLoad::GlobalChat,
+                NavRoute::Project { tab: ProjectTab::Chat, .. } => RouteEntryLoad::ProjectChat,
+                NavRoute::Project { tab: ProjectTab::Settings, .. } => RouteEntryLoad::ProjectSettings,
+                NavRoute::Blocked { .. } => RouteEntryLoad::BlockedTicket,
+                NavRoute::Automations => RouteEntryLoad::Automations,
+                NavRoute::Gardener => RouteEntryLoad::Gardener,
+                NavRoute::Monitoring(sec) => RouteEntryLoad::Monitoring(*sec),
+                NavRoute::Office => RouteEntryLoad::Office,
+                NavRoute::Help => RouteEntryLoad::Help,
+                NavRoute::Settings => RouteEntryLoad::Settings,
+                NavRoute::Start => RouteEntryLoad::Start,
+                NavRoute::Update => RouteEntryLoad::Update,
+            }
+        }
+        fn active_route_reload_plan(route: &NavRoute) -> ActiveRouteReload {
+            match plan_route_entry(route) { _ => ActiveRouteReload::None }
+        }
         """
-        self.assertTrue(any("early `return`" in e for e in check_desktop_shell_navigation_invariants(bad_early_return)))
 
-        bad_profile_switch = """
-        fn open_inbox_item(&mut self) { mark_inbox_target_read(); }
-        fn select_profile(&mut self) { self.activate_profile_session(); }
-        fn finish_save_modal_profile(&mut self) { self.switch_active_session_to(); }
-        fn delete_modal_profile(&mut self) {
-            self.chat_state.drafts.remove_profile(&id);
-            self.activate_profile_session();
+        bad_direct_route = {
+            "desktop/crates/tp-desktop/src/shell.rs": valid_shell_prefix
+            + """
+            impl DesktopShell {
+                fn open_inbox_item(&mut self) {
+                    self.route = NavRoute::Milestones { milestone_gid: None };
+                    mark_inbox_target_read();
+                }
+                fn select_profile(&mut self) { self.activate_profile_session(); }
+                fn finish_save_modal_profile(&mut self) { self.activate_profile_session(); }
+                fn delete_modal_profile(&mut self) { self.activate_profile_session(); }
+            }
+            """
         }
-        """
+        self.assertTrue(
+            any("self.route =" in e for e in check_desktop_shell_navigation_invariants(bad_direct_route))
+        )
+
+        bad_early_return = {
+            "desktop/crates/tp-desktop/src/shell.rs": valid_shell_prefix
+            + """
+            impl DesktopShell {
+                fn open_inbox_item(&mut self) {
+                    if is_settings { self.open_settings(cx); return; }
+                    mark_inbox_target_read();
+                }
+                fn select_profile(&mut self) { self.activate_profile_session(); }
+                fn finish_save_modal_profile(&mut self) { self.activate_profile_session(); }
+                fn delete_modal_profile(&mut self) { self.activate_profile_session(); }
+            }
+            """
+        }
+        self.assertTrue(
+            any("early `return`" in e for e in check_desktop_shell_navigation_invariants(bad_early_return))
+        )
+
+        bad_profile_switch = {
+            "desktop/crates/tp-desktop/src/shell.rs": valid_shell_prefix
+            + """
+            impl DesktopShell {
+                fn open_inbox_item(&mut self) { mark_inbox_target_read(); }
+                fn select_profile(&mut self) { self.activate_profile_session(); }
+                fn finish_save_modal_profile(&mut self) { self.switch_active_session_to(); }
+                fn delete_modal_profile(&mut self) {
+                    self.chat_state.drafts.remove_profile(&id);
+                    self.activate_profile_session();
+                }
+            }
+            """
+        }
         errs = check_desktop_shell_navigation_invariants(bad_profile_switch)
         self.assertTrue(any("finish_save_modal_profile" in e for e in errs))
         self.assertTrue(any("remove_profile()" in e for e in errs))
+
+        bad_loader_bypass = {
+            "desktop/crates/tp-desktop/src/app_menu.rs": (
+                "fn wire(this: &mut DesktopShell, cx: &mut Context<DesktopShell>) {\n"
+                "    this.set_route(NavRoute::Office, cx);\n"
+                "    this.apply_route(NavRoute::Settings, true, cx);\n"
+                "    this.route = NavRoute::Office;\n"
+                "}\n"
+            ),
+            "desktop/crates/tp-desktop/src/shell.rs": """
+            pub enum DirectNavRoute { Inbox, Office }
+            impl DesktopShell {
+                pub(crate) fn set_route(&mut self, route: NavRoute, cx: &mut Context<Self>) {
+                    self.apply_route(route, true, cx);
+                }
+                pub(crate) fn apply_route(&mut self, route: NavRoute, record_history: bool, cx: &mut Context<Self>) {
+                    self.route = route;
+                }
+                fn open_office(&mut self, cx: &mut Context<Self>) {
+                    self.apply_route(NavRoute::Office, true, cx);
+                }
+                fn sneaky_generic_caller<T>(&mut self, cx: &mut Context<Self>) {
+                    self.apply_route(NavRoute::Settings, true, cx);
+                }
+                fn handle_async_event(&mut self) {
+                    match ev {
+                        TrayAction::Navigate(target) => {
+                            let route = match target {
+                                TrayRouteTarget::Office => NavRoute::Office,
+                                TrayRouteTarget::Settings => NavRoute::Settings,
+                            };
+                            self.set_route(route, cx);
+                        }
+                        ShellAsyncEvent::ModelEvalRunsLoaded { .. } => {
+                            let need_detail = self.model_eval_state.active_run_detail.as_ref().is_none_or(|d| d.run.id != id);
+                        }
+                    }
+                }
+                fn open_inbox_item(&mut self) { mark_inbox_target_read(); }
+                fn select_profile(&mut self) { self.activate_profile_session(); }
+                fn finish_save_modal_profile(&mut self) { self.activate_profile_session(); }
+                fn delete_modal_profile(&mut self) { self.activate_profile_session(); }
+            }
+            """,
+        }
+        bypass_errs = check_desktop_shell_navigation_invariants(bad_loader_bypass)
+        self.assertTrue(any("set_route(NavRoute::Office" in e for e in bypass_errs))
+        self.assertTrue(any("direct `.apply_route(...)` outside shell.rs" in e for e in bypass_errs))
+        self.assertTrue(any("direct `.route = NavRoute::Office`" in e for e in bypass_errs))
+        self.assertTrue(any("called from `sneaky_generic_caller` outside canonical" in e for e in bypass_errs))
+        self.assertTrue(any("DirectNavRoute` instead of raw `NavRoute`" in e for e in bypass_errs))
+        self.assertTrue(any("DirectNavRoute: loader/sub-view route `Office`" in e for e in bypass_errs))
+        self.assertTrue(any("apply_route: must remain private" in e for e in bypass_errs))
+        self.assertTrue(any("TrayAction::Navigate" in e for e in bypass_errs))
+        self.assertTrue(any("plan_route_entry" in e for e in bypass_errs))
+        self.assertTrue(any("ModelEvalRunsLoaded" in e for e in bypass_errs))
 
     def test_desktop_request_seq_and_web_fetch_slot_invariants(self):
         tp_desktop_src = ROOT / "desktop" / "crates" / "tp-desktop" / "src"
