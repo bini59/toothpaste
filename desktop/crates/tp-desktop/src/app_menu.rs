@@ -1,8 +1,9 @@
 use crate::settings_view::GlobalSettingsSection;
 use crate::shell::{
-    DesktopShell, MonitoringSection, NavRoute, OpenCommandPalette, NavigateBack, NavigateForward,
-    SwitchProfile1, SwitchProfile2, SwitchProfile3, SwitchProfile4, SwitchProfile5, SwitchProfile6,
-    SwitchProfile7, SwitchProfile8, SwitchProfile9, ZoomIn, ZoomOut, ZoomReset,
+    DesktopShell, DirectNavRoute, MonitoringSection, OpenCommandPalette, NavigateBack,
+    NavigateForward, SwitchProfile1, SwitchProfile2, SwitchProfile3, SwitchProfile4,
+    SwitchProfile5, SwitchProfile6, SwitchProfile7, SwitchProfile8, SwitchProfile9, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 use crate::theme::ThemePreference;
 use gpui_kit::component::input;
@@ -407,18 +408,18 @@ pub fn register_global_menu_actions(
     }
     on_shell_action!(NavigateToGlobalChat, activate: true, |this, cx| {
         this.set_route(
-            NavRoute::GlobalChat {
+            DirectNavRoute::GlobalChat {
                 conversation_id: None,
             },
             cx,
         );
     });
     on_shell_action!(NavigateToInbox, activate: true, |this, cx| {
-        this.set_route(NavRoute::Inbox, cx);
+        this.set_route(DirectNavRoute::Inbox, cx);
     });
     on_shell_action!(NavigateToBoard, activate: true, |this, cx| {
         this.set_route(
-            NavRoute::Board {
+            DirectNavRoute::Board {
                 ticket_key: None,
                 ticket_gid: None,
                 project_id: None,
@@ -427,21 +428,21 @@ pub fn register_global_menu_actions(
         );
     });
     on_shell_action!(NavigateToTickets, activate: true, |this, cx| {
-        this.set_route(NavRoute::Tickets, cx);
+        this.set_route(DirectNavRoute::Tickets, cx);
     });
     on_shell_action!(NavigateToBlocked, activate: true, |this, cx| {
         this.open_blocked_ticket(None, None, cx);
     });
     on_shell_action!(NavigateToMilestones, activate: true, |this, cx| {
         this.set_route(
-            NavRoute::Milestones {
+            DirectNavRoute::Milestones {
                 milestone_gid: None,
             },
             cx,
         );
     });
     on_shell_action!(NavigateToRelease, activate: true, |this, cx| {
-        this.set_route(NavRoute::Release, cx);
+        this.set_route(DirectNavRoute::Release, cx);
     });
     on_shell_action!(NavigateToOffice, activate: true, |this, cx| {
         this.open_office(cx);

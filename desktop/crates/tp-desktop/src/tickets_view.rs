@@ -2,7 +2,7 @@ use crate::board_view::tone_to_pill;
 use crate::context_menu::{
     TextInputTarget, TicketMenuContext, build_ticket_menu_items, with_text_input_context_menu,
 };
-use crate::shell::{DesktopShell, NavRoute};
+use crate::shell::{DesktopShell, DirectNavRoute};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
     format_relative_time, pill_badge, server_color_badge, text_secondary_size, toggle_switch,
@@ -631,7 +631,7 @@ fn render_ticket_row(
                         .label("보드")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_route(
-                                NavRoute::Board {
+                                DirectNavRoute::Board {
                                     ticket_key: Some(key_board.clone()),
                                     ticket_gid: Some(gid_board.clone()),
                                     project_id: None,

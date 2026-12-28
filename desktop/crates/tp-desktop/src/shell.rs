@@ -254,6 +254,51 @@ pub enum NavRoute {
     },
 }
 
+/// Stateless/SSE routes that can be navigated to directly via `DesktopShell::set_route`
+/// without a dedicated `open_*` entrypoint.
+///
+/// Loader-backed or sub-view routes (`Office`, `Settings`, `Monitoring`, `Help`, `Start`,
+/// `Update`, `Automations`, `Gardener`, `Blocked`, `Project`) are intentionally excluded
+/// so callers cannot bypass their `open_*` entrypoints at compile time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectNavRoute {
+    Inbox,
+    GlobalChat {
+        conversation_id: Option<String>,
+    },
+    Board {
+        ticket_key: Option<String>,
+        ticket_gid: Option<String>,
+        project_id: Option<String>,
+    },
+    Tickets,
+    Milestones {
+        milestone_gid: Option<String>,
+    },
+    Release,
+}
+
+impl From<DirectNavRoute> for NavRoute {
+    fn from(route: DirectNavRoute) -> Self {
+        match route {
+            DirectNavRoute::Inbox => Self::Inbox,
+            DirectNavRoute::GlobalChat { conversation_id } => Self::GlobalChat { conversation_id },
+            DirectNavRoute::Board {
+                ticket_key,
+                ticket_gid,
+                project_id,
+            } => Self::Board {
+                ticket_key,
+                ticket_gid,
+                project_id,
+            },
+            DirectNavRoute::Tickets => Self::Tickets,
+            DirectNavRoute::Milestones { milestone_gid } => Self::Milestones { milestone_gid },
+            DirectNavRoute::Release => Self::Release,
+        }
+    }
+}
+
 impl NavRoute {
     pub fn hash(&self) -> String {
         match self {
@@ -1951,14 +1996,14 @@ impl DesktopShell {
                     self.activate_main_window(window, cx);
                     match target {
                         TrayRouteTarget::GlobalChat => self.set_route(
-                            NavRoute::GlobalChat {
+                            DirectNavRoute::GlobalChat {
                                 conversation_id: None,
                             },
                             cx,
                         ),
-                        TrayRouteTarget::Inbox => self.set_route(NavRoute::Inbox, cx),
+                        TrayRouteTarget::Inbox => self.set_route(DirectNavRoute::Inbox, cx),
                         TrayRouteTarget::Board => self.set_route(
-                            NavRoute::Board {
+                            DirectNavRoute::Board {
                                 ticket_key: None,
                                 ticket_gid: None,
                                 project_id: None,
@@ -1967,12 +2012,12 @@ impl DesktopShell {
                         ),
                         TrayRouteTarget::Blocked => self.open_blocked_ticket(None, None, cx),
                         TrayRouteTarget::Milestones => self.set_route(
-                            NavRoute::Milestones {
+                            DirectNavRoute::Milestones {
                                 milestone_gid: None,
                             },
                             cx,
                         ),
-                        TrayRouteTarget::Release => self.set_route(NavRoute::Release, cx),
+                        TrayRouteTarget::Release => self.set_route(DirectNavRoute::Release, cx),
                         TrayRouteTarget::Office => self.open_office(cx),
                         TrayRouteTarget::Settings => self.open_settings(cx),
                     }
@@ -4683,11 +4728,8 @@ impl DesktopShell {
                         let active_id = self.model_eval_state.active_run_id();
                         self.model_eval_state.initialize_candidates_if_needed();
                         if let Some(id) = active_id {
-                            let need_detail = self
-                                .model_eval_state
-                                .active_run_detail
-                                .as_ref()
-                                .is_none_or(|d| d.run.id != id);
+                            let need_detail =
+                                self.model_eval_state.needs_active_run_detail_refresh(id);
                             let loading_this_run =
                                 self.model_eval_state.run_detail_req.in_flight() == Some(&id);
                             if need_detail && !loading_this_run {
@@ -4869,6 +4911,23 @@ impl DesktopShell {
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
         let sec = self.global_settings_state.section;
         self.open_global_settings_section(sec, cx);
+    }
+
+    pub(crate) fn open_global_settings_section(
+        &mut self,
+        sec: GlobalSettingsSection,
+        cx: &mut Context<Self>,
+    ) {
+        self.global_settings_state.section = sec;
+        self.apply_route(NavRoute::Settings, true, cx);
+    }
+
+    pub(crate) fn open_start(&mut self, cx: &mut Context<Self>) {
+        self.apply_route(NavRoute::Start, true, cx);
+    }
+
+    pub(crate) fn open_server_update(&mut self, cx: &mut Context<Self>) {
+        self.apply_route(NavRoute::Update, true, cx);
     }
 
     pub(crate) fn dismiss_update_banner(&mut self, cx: &mut Context<Self>) {
@@ -5241,7 +5300,7 @@ impl DesktopShell {
                 let cid = self.global_chat_state.selected_id.clone();
                 self.ensure_global_chat_loaded(cid, cx);
             }
-            ActiveRouteReload::Automations => self.fetch_routines_list(cx),
+            ActiveRouteReload::Automations => self.load_automations_entry_data(cx),
             ActiveRouteReload::Gardener => self.refresh_gardener_all(cx),
             ActiveRouteReload::Monitoring(sec) => self.load_monitoring_section(sec, cx),
             ActiveRouteReload::Office => self.fetch_office_automations(cx),
@@ -5250,8 +5309,8 @@ impl DesktopShell {
                 let sec = self.global_settings_state.section;
                 self.select_global_settings_section(sec, cx);
             }
-            ActiveRouteReload::Start => self.open_start(cx),
-            ActiveRouteReload::Update => self.open_server_update(cx),
+            ActiveRouteReload::Start => self.load_start_data(cx),
+            ActiveRouteReload::Update => self.load_server_update(cx),
         }
     }
 
@@ -5338,12 +5397,13 @@ impl DesktopShell {
         conversation_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.set_route(
+        self.apply_route(
             NavRoute::Project {
                 project_id,
                 tab,
                 conversation_id,
             },
+            true,
             cx,
         );
     }
@@ -5418,8 +5478,8 @@ impl DesktopShell {
         self.navigate_forward(cx);
     }
 
-    pub(crate) fn set_route(&mut self, route: NavRoute, cx: &mut Context<Self>) {
-        self.apply_route(route, true, cx);
+    pub(crate) fn set_route(&mut self, route: DirectNavRoute, cx: &mut Context<Self>) {
+        self.apply_route(route.into(), true, cx);
     }
 
     fn apply_route(&mut self, route: NavRoute, record_history: bool, cx: &mut Context<Self>) {
@@ -5446,47 +5506,49 @@ impl DesktopShell {
             self.route,
             NavRoute::Monitoring(MonitoringSection::ModelEval)
         );
-        if let NavRoute::GlobalChat { conversation_id } = route.clone() {
-            self.cleanup_btw_thread_on_server();
-            self.chat_state.btw.reset();
-            self.chat_state.abort_stream();
-            self.chat_state.live_turn = None;
-            self.chat_state.clear_pending_navigation();
-            self.chat_state.clear_transient_ui();
-            self.webview_preview.cancel_pending_open();
-            self.route = route;
-            self.ensure_global_chat_loaded(conversation_id, cx);
-        } else if let NavRoute::Project {
-            project_id,
-            tab: ProjectTab::Chat,
-            conversation_id,
-        } = route.clone()
-        {
-            self.global_chat_state.leave_view();
-            self.route = route;
-            if !was_on_chat {
-                let has_loaded_thread = self.chat_state.thread.is_some()
-                    && self.chat_state.selected_project_id.as_deref() == Some(project_id.as_str())
-                    && (conversation_id.is_none()
-                        || self.chat_state.selected_conversation_id.as_deref()
-                            == conversation_id.as_deref());
-                let scroll_action = self
-                    .chat_state
-                    .scroll_tracker
-                    .on_chat_entered(has_loaded_thread);
-                self.chat_state.apply_timeline_scroll_action(scroll_action);
+        let entry_load = plan_route_entry(&route);
+        match &entry_load {
+            RouteEntryLoad::GlobalChat { .. } => {
+                self.cleanup_btw_thread_on_server();
+                self.chat_state.btw.reset();
+                self.chat_state.abort_stream();
+                self.chat_state.live_turn = None;
+                self.chat_state.clear_pending_navigation();
+                self.chat_state.clear_transient_ui();
+                self.webview_preview.cancel_pending_open();
+                self.route = route;
             }
-            self.ensure_chat_loaded(Some(project_id), conversation_id, cx);
-        } else {
-            self.global_chat_state.leave_view();
-            self.cleanup_btw_thread_on_server();
-            self.chat_state.btw.reset();
-            self.chat_state.abort_stream();
-            self.chat_state.live_turn = None;
-            self.chat_state.clear_pending_navigation();
-            self.chat_state.clear_transient_ui();
-            self.webview_preview.cancel_pending_open();
-            self.route = route;
+            RouteEntryLoad::ProjectChat {
+                project_id,
+                conversation_id,
+            } => {
+                self.global_chat_state.leave_view();
+                self.route = route;
+                if !was_on_chat {
+                    let has_loaded_thread = self.chat_state.thread.is_some()
+                        && self.chat_state.selected_project_id.as_deref()
+                            == Some(project_id.as_str())
+                        && (conversation_id.is_none()
+                            || self.chat_state.selected_conversation_id.as_deref()
+                                == conversation_id.as_deref());
+                    let scroll_action = self
+                        .chat_state
+                        .scroll_tracker
+                        .on_chat_entered(has_loaded_thread);
+                    self.chat_state.apply_timeline_scroll_action(scroll_action);
+                }
+            }
+            _ => {
+                self.global_chat_state.leave_view();
+                self.cleanup_btw_thread_on_server();
+                self.chat_state.btw.reset();
+                self.chat_state.abort_stream();
+                self.chat_state.live_turn = None;
+                self.chat_state.clear_pending_navigation();
+                self.chat_state.clear_transient_ui();
+                self.webview_preview.cancel_pending_open();
+                self.route = route;
+            }
         }
         if was_on_model_eval
             && !matches!(self.route, NavRoute::Monitoring(MonitoringSection::ModelEval))
@@ -5494,14 +5556,60 @@ impl DesktopShell {
             self.model_eval_state.leave_view();
         }
         self.sync_dev_server_poll();
-        if matches!(self.route, NavRoute::Automations) && !self.automations_state.routines_loaded {
-            self.fetch_routines_list(cx);
-        }
-        if matches!(self.route, NavRoute::Gardener) {
-            self.fetch_gardener_overview_data(cx);
-        }
+        self.run_route_entry_load(entry_load, cx);
         self.sync_app_menus(cx);
         cx.notify();
+    }
+
+    fn run_route_entry_load(&mut self, entry_load: RouteEntryLoad, cx: &mut Context<Self>) {
+        match entry_load {
+            RouteEntryLoad::None => {}
+            RouteEntryLoad::GlobalChat { conversation_id } => {
+                self.ensure_global_chat_loaded(conversation_id, cx);
+            }
+            RouteEntryLoad::ProjectChat {
+                project_id,
+                conversation_id,
+            } => {
+                self.ensure_chat_loaded(Some(project_id), conversation_id, cx);
+            }
+            RouteEntryLoad::ProjectSettings { project_id } => {
+                self.prepare_project_settings(&project_id, cx);
+            }
+            RouteEntryLoad::BlockedTicket {
+                project_id,
+                ticket_gid,
+            } => {
+                self.select_blocked_ticket(project_id, ticket_gid, cx);
+            }
+            RouteEntryLoad::Automations => {
+                self.load_automations_entry_data(cx);
+            }
+            RouteEntryLoad::Gardener => {
+                self.refresh_gardener_all(cx);
+            }
+            RouteEntryLoad::Monitoring(section) => {
+                self.load_monitoring_section(section, cx);
+            }
+            RouteEntryLoad::Office => {
+                self.fetch_office_automations(cx);
+            }
+            RouteEntryLoad::Help => {
+                if self.help_state.markdown.is_none() && !self.help_state.loading {
+                    self.fetch_help_guide_data(cx);
+                }
+            }
+            RouteEntryLoad::Settings => {
+                let sec = self.global_settings_state.section;
+                self.select_global_settings_section(sec, cx);
+            }
+            RouteEntryLoad::Start => {
+                self.load_start_data(cx);
+            }
+            RouteEntryLoad::Update => {
+                self.load_server_update(cx);
+            }
+        }
     }
 
     fn sync_dev_server_poll(&mut self) {
@@ -6300,11 +6408,11 @@ impl DesktopShell {
             }
             InboxNavigationTransition::Route(plan) => match plan.effect {
                 InboxRouteEffect::None => {
-                    self.set_route(plan.route, cx);
+                    self.apply_route(plan.route, true, cx);
                 }
                 InboxRouteEffect::ClearBoardProjectFilter => {
                     self.board_state.project_filter = None;
-                    self.set_route(plan.route, cx);
+                    self.apply_route(plan.route, true, cx);
                 }
                 InboxRouteEffect::Settings => {
                     self.open_settings(cx);
@@ -8629,30 +8737,30 @@ impl DesktopShell {
         self.close_command_palette(window, cx);
         match target {
             PaletteTarget::Screen(key) => match key.as_str() {
-                "inbox" => self.set_route(NavRoute::Inbox, cx),
+                "inbox" => self.set_route(DirectNavRoute::Inbox, cx),
                 "chat" => self.set_route(
-                    NavRoute::GlobalChat {
+                    DirectNavRoute::GlobalChat {
                         conversation_id: None,
                     },
                     cx,
                 ),
                 "board" => self.set_route(
-                    NavRoute::Board {
+                    DirectNavRoute::Board {
                         ticket_key: None,
                         ticket_gid: None,
                         project_id: None,
                     },
                     cx,
                 ),
-                "tickets" => self.set_route(NavRoute::Tickets, cx),
+                "tickets" => self.set_route(DirectNavRoute::Tickets, cx),
                 "blocked" => self.open_blocked_ticket(None, None, cx),
                 "milestones" => self.set_route(
-                    NavRoute::Milestones {
+                    DirectNavRoute::Milestones {
                         milestone_gid: None,
                     },
                     cx,
                 ),
-                "release" => self.set_route(NavRoute::Release, cx),
+                "release" => self.set_route(DirectNavRoute::Release, cx),
                 "office" => self.open_office(cx),
                 "automations" => self.open_automations_list(cx),
                 "gardener" => self.open_gardener(cx),
@@ -8672,7 +8780,7 @@ impl DesktopShell {
             }
             PaletteTarget::Ticket { key, gid } => {
                 self.set_route(
-                    NavRoute::Board {
+                    DirectNavRoute::Board {
                         ticket_key: Some(key),
                         ticket_gid: Some(gid),
                         project_id: None,
@@ -8682,7 +8790,7 @@ impl DesktopShell {
             }
             PaletteTarget::Milestone { gid } => {
                 self.set_route(
-                    NavRoute::Milestones {
+                    DirectNavRoute::Milestones {
                         milestone_gid: Some(gid),
                     },
                     cx,
@@ -8701,16 +8809,14 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) {
         let gid = ticket_gid.into();
-        self.set_route(
+        self.apply_route(
             NavRoute::Blocked {
-                project_id: project_id.clone(),
-                ticket_gid: gid.clone(),
+                project_id,
+                ticket_gid: gid,
             },
+            true,
             cx,
         );
-        if let Some(g) = gid {
-            self.select_blocked_ticket(project_id, g, cx);
-        }
     }
 
     fn resolve_selected_blocked_project_id(&self) -> Option<String> {
@@ -10424,7 +10530,7 @@ impl DesktopShell {
             }
             ContextMenuAction::OpenMilestoneDetail { parent_gid } => {
                 self.set_route(
-                    NavRoute::Milestones {
+                    DirectNavRoute::Milestones {
                         milestone_gid: Some(parent_gid),
                     },
                     cx,
@@ -10440,7 +10546,7 @@ impl DesktopShell {
                 );
                 if !already_in_detail {
                     self.set_route(
-                        NavRoute::Milestones {
+                        DirectNavRoute::Milestones {
                             milestone_gid: Some(parent_gid),
                         },
                         cx,
@@ -10544,25 +10650,52 @@ impl DesktopShell {
         if clear_filter {
             self.board_state.project_filter = None;
         }
-        self.set_route(route, cx);
+        self.apply_route(route, true, cx);
     }
 
     // ------------------------------------------------------------ Automations Actions
 
+    fn load_automations_entry_data(&mut self, cx: &mut Context<Self>) {
+        match self.automations_state.sub_view.clone() {
+            AutomationsSubView::List => self.fetch_routines_list(cx),
+            AutomationsSubView::Runs => {
+                if !self.automations_state.routines_loaded {
+                    self.fetch_routines_list(cx);
+                }
+                self.fetch_routine_runs_list(cx);
+            }
+            AutomationsSubView::Detail { routine_id } => {
+                if !self.automations_state.routines_loaded {
+                    self.fetch_routines_list(cx);
+                }
+                self.fetch_routine_detail_data(routine_id, cx);
+            }
+            AutomationsSubView::RunDetail { run_id, .. } => {
+                if !self.automations_state.routines_loaded {
+                    self.fetch_routines_list(cx);
+                }
+                self.fetch_routine_run_detail_data(run_id, cx);
+            }
+            AutomationsSubView::Builder { .. } => {
+                if !self.automations_state.routines_loaded {
+                    self.fetch_routines_list(cx);
+                }
+                if let Some(cid) = self.automations_state.builder_chat_id.clone() {
+                    self.fetch_routine_builder_messages_now(cid, cx);
+                }
+            }
+        }
+    }
+
     pub(crate) fn open_automations_list(&mut self, cx: &mut Context<Self>) {
         self.automations_state.sub_view = AutomationsSubView::List;
         self.automations_state.confirm_delete_id = None;
-        self.set_route(NavRoute::Automations, cx);
-        self.fetch_routines_list(cx);
+        self.apply_route(NavRoute::Automations, true, cx);
     }
 
     pub(crate) fn open_automations_runs(&mut self, cx: &mut Context<Self>) {
         self.automations_state.sub_view = AutomationsSubView::Runs;
-        self.set_route(NavRoute::Automations, cx);
-        if !self.automations_state.routines_loaded {
-            self.fetch_routines_list(cx);
-        }
-        self.fetch_routine_runs_list(cx);
+        self.apply_route(NavRoute::Automations, true, cx);
     }
 
     pub(crate) fn open_routine_detail(&mut self, routine_id: String, cx: &mut Context<Self>) {
@@ -10575,13 +10708,10 @@ impl DesktopShell {
             self.automations_state.detail_routine = None;
             self.automations_state.detail_runs.clear();
         }
-        self.automations_state.sub_view = AutomationsSubView::Detail {
-            routine_id: routine_id.clone(),
-        };
+        self.automations_state.sub_view = AutomationsSubView::Detail { routine_id };
         self.automations_state.confirm_delete_id = None;
         self.automations_state.detail_error = None;
-        self.set_route(NavRoute::Automations, cx);
-        self.fetch_routine_detail_data(routine_id, cx);
+        self.apply_route(NavRoute::Automations, true, cx);
     }
 
     pub(crate) fn open_routine_run_detail(
@@ -10597,8 +10727,7 @@ impl DesktopShell {
         self.automations_state.run_detail = None;
         self.automations_state.run_detail_error = None;
         self.automations_state.run_log_open = false;
-        self.set_route(NavRoute::Automations, cx);
-        self.fetch_routine_run_detail_data(run_id, cx);
+        self.apply_route(NavRoute::Automations, true, cx);
     }
 
     pub(crate) fn open_routine_builder(
@@ -10692,7 +10821,7 @@ impl DesktopShell {
             }
         }
 
-        self.set_route(NavRoute::Automations, cx);
+        self.apply_route(NavRoute::Automations, true, cx);
     }
 
     pub(crate) fn refresh_current_automation_view(&mut self, cx: &mut Context<Self>) {
@@ -11170,8 +11299,7 @@ impl DesktopShell {
     // ------------------------------------------------------------ Gardener Actions
 
     pub(crate) fn open_gardener(&mut self, cx: &mut Context<Self>) {
-        self.set_route(NavRoute::Gardener, cx);
-        self.refresh_gardener_all(cx);
+        self.apply_route(NavRoute::Gardener, true, cx);
     }
 
     pub(crate) fn refresh_gardener_all(&mut self, cx: &mut Context<Self>) {
@@ -11502,8 +11630,7 @@ impl DesktopShell {
     // ------------------------------------------------------------ Monitoring, Office & Help
 
     pub(crate) fn open_monitoring(&mut self, section: MonitoringSection, cx: &mut Context<Self>) {
-        self.set_route(NavRoute::Monitoring(section), cx);
-        self.load_monitoring_section(section, cx);
+        self.apply_route(NavRoute::Monitoring(section), true, cx);
     }
 
     pub(crate) fn load_monitoring_section(
@@ -11521,13 +11648,21 @@ impl DesktopShell {
                 }
             }
             MonitoringSection::ModelEval => {
-                if self.model_eval_state.mode == ModelEvalMode::Live {
+                let plan = plan_model_eval_entry(&self.route, &self.model_eval_state);
+                if plan.fetch_live {
                     self.fetch_model_eval_live(cx);
-                } else {
+                }
+                if plan.fetch_suites {
                     self.fetch_model_eval_suites(cx);
+                }
+                if plan.fetch_runs {
                     self.fetch_model_eval_runs(cx);
                 }
-                self.sync_model_eval_poll();
+                if plan.resume_poll {
+                    self.sync_model_eval_poll();
+                } else {
+                    self.model_eval_state.abort_poll();
+                }
             }
             MonitoringSection::Reviews => {
                 self.fetch_monitoring_reviews(cx);
@@ -11545,15 +11680,11 @@ impl DesktopShell {
     }
 
     pub(crate) fn open_office(&mut self, cx: &mut Context<Self>) {
-        self.set_route(NavRoute::Office, cx);
-        self.fetch_office_automations(cx);
+        self.apply_route(NavRoute::Office, true, cx);
     }
 
     pub(crate) fn open_help(&mut self, cx: &mut Context<Self>) {
-        self.set_route(NavRoute::Help, cx);
-        if self.help_state.markdown.is_none() && !self.help_state.loading {
-            self.fetch_help_guide_data(cx);
-        }
+        self.apply_route(NavRoute::Help, true, cx);
     }
 
     pub(crate) fn fetch_metrics_data(&mut self, cx: &mut Context<Self>) {
@@ -11824,11 +11955,7 @@ impl DesktopShell {
                 if !self.model_eval_state.runs_loaded && !self.model_eval_state.runs_loading {
                     self.fetch_model_eval_runs(cx);
                 } else if let Some(run_id) = self.model_eval_state.active_run_id()
-                    && self
-                        .model_eval_state
-                        .active_run_detail
-                        .as_ref()
-                        .is_none_or(|d| d.run.id != run_id)
+                    && self.model_eval_state.needs_active_run_detail_refresh(run_id)
                 {
                     self.fetch_model_eval_run_detail(run_id, cx);
                 }
@@ -12106,9 +12233,7 @@ impl DesktopShell {
     }
 
     fn sync_model_eval_poll(&mut self) {
-        let needs_poll = matches!(self.route, NavRoute::Monitoring(MonitoringSection::ModelEval))
-            && self.model_eval_state.mode == ModelEvalMode::Benchmark
-            && self.model_eval_state.has_running_benchmark();
+        let needs_poll = should_poll_model_eval(&self.route, &self.model_eval_state);
         if !needs_poll {
             self.model_eval_state.abort_poll();
             return;
@@ -13234,7 +13359,7 @@ impl DesktopShell {
                         }),
                         theme,
                         cx.listener(|this, _, _, cx| {
-                            this.set_route(NavRoute::Inbox, cx);
+                            this.set_route(DirectNavRoute::Inbox, cx);
                         }),
                     ))
                     .child(sidebar_nav_item(
@@ -13246,7 +13371,7 @@ impl DesktopShell {
                         theme,
                         cx.listener(|this, _, _, cx| {
                             this.set_route(
-                                NavRoute::GlobalChat {
+                                DirectNavRoute::GlobalChat {
                                     conversation_id: None,
                                 },
                                 cx,
@@ -13262,7 +13387,7 @@ impl DesktopShell {
                         theme,
                         cx.listener(|this, _, _, cx| {
                             this.set_route(
-                                NavRoute::Board {
+                                DirectNavRoute::Board {
                                     ticket_key: None,
                                     ticket_gid: None,
                                     project_id: None,
@@ -13280,7 +13405,7 @@ impl DesktopShell {
                         theme,
                         cx.listener(|this, _, _, cx| {
                             this.set_route(
-                                NavRoute::Milestones {
+                                DirectNavRoute::Milestones {
                                     milestone_gid: None,
                                 },
                                 cx,
@@ -13295,7 +13420,7 @@ impl DesktopShell {
                         None,
                         theme,
                         cx.listener(|this, _, _, cx| {
-                            this.set_route(NavRoute::Release, cx);
+                            this.set_route(DirectNavRoute::Release, cx);
                         }),
                     ))
                     .child(sidebar_nav_item(
@@ -14435,6 +14560,119 @@ fn sanitize_route_for_profile_switch(route: &NavRoute, reset_scoped_params: bool
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RouteEntryLoad {
+    None,
+    GlobalChat {
+        conversation_id: Option<String>,
+    },
+    ProjectChat {
+        project_id: String,
+        conversation_id: Option<String>,
+    },
+    ProjectSettings {
+        project_id: String,
+    },
+    BlockedTicket {
+        project_id: Option<String>,
+        ticket_gid: String,
+    },
+    Automations,
+    Gardener,
+    Monitoring(MonitoringSection),
+    Office,
+    Help,
+    Settings,
+    Start,
+    Update,
+}
+
+fn plan_route_entry(route: &NavRoute) -> RouteEntryLoad {
+    match route {
+        NavRoute::GlobalChat { conversation_id } => RouteEntryLoad::GlobalChat {
+            conversation_id: conversation_id.clone(),
+        },
+        NavRoute::Project {
+            project_id,
+            tab: ProjectTab::Chat,
+            conversation_id,
+        } => RouteEntryLoad::ProjectChat {
+            project_id: project_id.clone(),
+            conversation_id: conversation_id.clone(),
+        },
+        NavRoute::Project {
+            project_id,
+            tab: ProjectTab::Settings,
+            ..
+        } => RouteEntryLoad::ProjectSettings {
+            project_id: project_id.clone(),
+        },
+        NavRoute::Blocked {
+            project_id,
+            ticket_gid: Some(ticket_gid),
+        } => RouteEntryLoad::BlockedTicket {
+            project_id: project_id.clone(),
+            ticket_gid: ticket_gid.clone(),
+        },
+        NavRoute::Automations => RouteEntryLoad::Automations,
+        NavRoute::Gardener => RouteEntryLoad::Gardener,
+        NavRoute::Monitoring(sec) => RouteEntryLoad::Monitoring(*sec),
+        NavRoute::Office => RouteEntryLoad::Office,
+        NavRoute::Help => RouteEntryLoad::Help,
+        NavRoute::Settings => RouteEntryLoad::Settings,
+        NavRoute::Start => RouteEntryLoad::Start,
+        NavRoute::Update => RouteEntryLoad::Update,
+        NavRoute::Inbox
+        | NavRoute::Board { .. }
+        | NavRoute::Tickets
+        | NavRoute::Blocked {
+            ticket_gid: None, ..
+        }
+        | NavRoute::Milestones { .. }
+        | NavRoute::Release
+        | NavRoute::Project {
+            tab:
+                ProjectTab::Board
+                | ProjectTab::Tickets
+                | ProjectTab::Blocked
+                | ProjectTab::Milestones,
+            ..
+        }
+        | NavRoute::WebRoute { .. } => RouteEntryLoad::None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModelEvalEntryPlan {
+    fetch_live: bool,
+    fetch_suites: bool,
+    fetch_runs: bool,
+    resume_poll: bool,
+}
+
+fn should_poll_model_eval(route: &NavRoute, state: &ModelEvalViewState) -> bool {
+    matches!(route, NavRoute::Monitoring(MonitoringSection::ModelEval))
+        && state.mode == ModelEvalMode::Benchmark
+        && state.has_running_benchmark()
+}
+
+fn plan_model_eval_entry(route: &NavRoute, state: &ModelEvalViewState) -> ModelEvalEntryPlan {
+    match state.mode {
+        ModelEvalMode::Live => ModelEvalEntryPlan {
+            fetch_live: true,
+            fetch_suites: false,
+            fetch_runs: false,
+            resume_poll: should_poll_model_eval(route, state),
+        },
+        ModelEvalMode::Benchmark => ModelEvalEntryPlan {
+            fetch_live: false,
+            fetch_suites: true,
+            fetch_runs: true,
+            resume_poll: should_poll_model_eval(route, state),
+        },
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveRouteReload {
     None,
@@ -14450,24 +14688,20 @@ enum ActiveRouteReload {
 }
 
 fn active_route_reload_plan(route: &NavRoute) -> ActiveRouteReload {
-    match route {
-        NavRoute::GlobalChat { .. } => ActiveRouteReload::GlobalChat,
-        NavRoute::Automations => ActiveRouteReload::Automations,
-        NavRoute::Gardener => ActiveRouteReload::Gardener,
-        NavRoute::Monitoring(sec) => ActiveRouteReload::Monitoring(*sec),
-        NavRoute::Office => ActiveRouteReload::Office,
-        NavRoute::Help => ActiveRouteReload::Help,
-        NavRoute::Settings => ActiveRouteReload::Settings,
-        NavRoute::Start => ActiveRouteReload::Start,
-        NavRoute::Update => ActiveRouteReload::Update,
-        NavRoute::Inbox
-        | NavRoute::Board { .. }
-        | NavRoute::Tickets
-        | NavRoute::Blocked { .. }
-        | NavRoute::Milestones { .. }
-        | NavRoute::Release
-        | NavRoute::Project { .. }
-        | NavRoute::WebRoute { .. } => ActiveRouteReload::None,
+    match plan_route_entry(route) {
+        RouteEntryLoad::GlobalChat { .. } => ActiveRouteReload::GlobalChat,
+        RouteEntryLoad::Automations => ActiveRouteReload::Automations,
+        RouteEntryLoad::Gardener => ActiveRouteReload::Gardener,
+        RouteEntryLoad::Monitoring(sec) => ActiveRouteReload::Monitoring(sec),
+        RouteEntryLoad::Office => ActiveRouteReload::Office,
+        RouteEntryLoad::Help => ActiveRouteReload::Help,
+        RouteEntryLoad::Settings => ActiveRouteReload::Settings,
+        RouteEntryLoad::Start => ActiveRouteReload::Start,
+        RouteEntryLoad::Update => ActiveRouteReload::Update,
+        RouteEntryLoad::None
+        | RouteEntryLoad::ProjectChat { .. }
+        | RouteEntryLoad::ProjectSettings { .. }
+        | RouteEntryLoad::BlockedTicket { .. } => ActiveRouteReload::None,
     }
 }
 
@@ -16491,6 +16725,169 @@ mod tests {
         assert_eq!(
             composer_image_paste_target(&TextInputTarget::GlobalChatRename),
             None
+        );
+    }
+
+    #[test]
+    fn route_entry_plan_covers_all_loader_routes_and_aligns_with_reload_plan() {
+        assert_eq!(plan_route_entry(&NavRoute::Office), RouteEntryLoad::Office);
+        assert_eq!(
+            plan_route_entry(&NavRoute::Settings),
+            RouteEntryLoad::Settings
+        );
+        assert_eq!(plan_route_entry(&NavRoute::Help), RouteEntryLoad::Help);
+        assert_eq!(plan_route_entry(&NavRoute::Start), RouteEntryLoad::Start);
+        assert_eq!(plan_route_entry(&NavRoute::Update), RouteEntryLoad::Update);
+        assert_eq!(
+            plan_route_entry(&NavRoute::Automations),
+            RouteEntryLoad::Automations
+        );
+        assert_eq!(
+            plan_route_entry(&NavRoute::Gardener),
+            RouteEntryLoad::Gardener
+        );
+        for sec in [
+            MonitoringSection::Hub,
+            MonitoringSection::Metrics,
+            MonitoringSection::ModelEval,
+            MonitoringSection::Reviews,
+            MonitoringSection::Log,
+            MonitoringSection::SystemJobs,
+            MonitoringSection::SettingsHistory,
+        ] {
+            let route = NavRoute::Monitoring(sec);
+            assert_eq!(plan_route_entry(&route), RouteEntryLoad::Monitoring(sec));
+            assert_eq!(
+                active_route_reload_plan(&route),
+                ActiveRouteReload::Monitoring(sec)
+            );
+        }
+        assert_eq!(
+            plan_route_entry(&NavRoute::Project {
+                project_id: "tp".to_string(),
+                tab: ProjectTab::Settings,
+                conversation_id: None,
+            }),
+            RouteEntryLoad::ProjectSettings {
+                project_id: "tp".to_string(),
+            }
+        );
+        assert_eq!(
+            plan_route_entry(&NavRoute::Blocked {
+                project_id: Some("tp".to_string()),
+                ticket_gid: Some("t-1".to_string()),
+            }),
+            RouteEntryLoad::BlockedTicket {
+                project_id: Some("tp".to_string()),
+                ticket_gid: "t-1".to_string(),
+            }
+        );
+        assert_eq!(
+            plan_route_entry(&NavRoute::Blocked {
+                project_id: None,
+                ticket_gid: None,
+            }),
+            RouteEntryLoad::None
+        );
+
+        // DirectNavRoute converts cleanly to NavRoute without exposing loader-backed routes.
+        assert_eq!(NavRoute::from(DirectNavRoute::Inbox), NavRoute::Inbox);
+        assert_eq!(NavRoute::from(DirectNavRoute::Tickets), NavRoute::Tickets);
+        assert_eq!(NavRoute::from(DirectNavRoute::Release), NavRoute::Release);
+    }
+
+    #[test]
+    fn model_eval_back_forward_after_leave_view_reloads_and_resumes_polling() {
+        let eval_route = NavRoute::Monitoring(MonitoringSection::ModelEval);
+        let inbox_route = NavRoute::Inbox;
+        let mut history = RouteHistory::default();
+
+        // Start on ModelEval in Benchmark mode with an active running benchmark.
+        let mut state = ModelEvalViewState::new();
+        state.mode = ModelEvalMode::Benchmark;
+        state.runs = vec![tp_core::ModelEvalRunSummary {
+            id: 17,
+            status: tp_core::ModelEvalRunStatus::Running,
+            total_tasks: 8,
+            completed_tasks: 3,
+            ..Default::default()
+        }];
+        let t_suites = state.suites_req.begin();
+        let t_runs = state.runs_req.begin();
+        let t_poll = state.poll_slot.begin_with(Some(17));
+        assert!(should_poll_model_eval(&eval_route, &state));
+
+        // Leave ModelEval to Inbox -> leave_view aborts polling and invalidates in-flight slots.
+        history.push(&eval_route, &inbox_route);
+        state.leave_view();
+        assert!(!state.suites_req.is_current(t_suites));
+        assert!(!state.runs_req.is_current(t_runs));
+        assert!(!state.poll_slot.is_current(t_poll));
+        assert!(!should_poll_model_eval(&inbox_route, &state));
+
+        // Navigate back to ModelEval -> apply_route plans Monitoring(ModelEval) entry load,
+        // reloads suites+runs, and resumes benchmark polling.
+        let back_route = history
+            .go_back(&inbox_route)
+            .expect("should pop ModelEval from back_stack");
+        assert_eq!(back_route, eval_route);
+        assert_eq!(
+            plan_route_entry(&back_route),
+            RouteEntryLoad::Monitoring(MonitoringSection::ModelEval)
+        );
+        assert_eq!(
+            plan_model_eval_entry(&back_route, &state),
+            ModelEvalEntryPlan {
+                fetch_live: false,
+                fetch_suites: true,
+                fetch_runs: true,
+                resume_poll: true,
+            }
+        );
+
+        // Navigate forward to Inbox, leave again, then test Live mode re-entry via go_back.
+        let fwd_route = history
+            .go_forward(&back_route)
+            .expect("should return to Inbox via forward_stack");
+        assert_eq!(fwd_route, inbox_route);
+        state.leave_view();
+        state.mode = ModelEvalMode::Live;
+        let back_live = history
+            .go_back(&fwd_route)
+            .expect("should return to ModelEval again");
+        assert_eq!(
+            plan_model_eval_entry(&back_live, &state),
+            ModelEvalEntryPlan {
+                fetch_live: true,
+                fetch_suites: false,
+                fetch_runs: false,
+                resume_poll: false,
+            }
+        );
+
+        // Also test navigating forward directly into ModelEval from Inbox (Inbox -> ModelEval -> back -> forward).
+        let mut fwd_history = RouteHistory::default();
+        fwd_history.push(&inbox_route, &eval_route);
+        let back_to_inbox = fwd_history.go_back(&eval_route).expect("back to inbox");
+        assert_eq!(back_to_inbox, inbox_route);
+        state.leave_view();
+        state.mode = ModelEvalMode::Benchmark;
+        let forward_to_eval = fwd_history
+            .go_forward(&back_to_inbox)
+            .expect("forward to ModelEval");
+        assert_eq!(forward_to_eval, eval_route);
+        assert_eq!(
+            plan_route_entry(&forward_to_eval),
+            RouteEntryLoad::Monitoring(MonitoringSection::ModelEval)
+        );
+        assert_eq!(
+            plan_model_eval_entry(&forward_to_eval, &state),
+            ModelEvalEntryPlan {
+                fetch_live: false,
+                fetch_suites: true,
+                fetch_runs: true,
+                resume_poll: true,
+            }
         );
     }
 }

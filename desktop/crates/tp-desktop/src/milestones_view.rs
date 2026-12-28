@@ -1,6 +1,6 @@
 use crate::board_view::{filter_chip, render_ticket_card, tone_to_pill};
 use crate::context_menu::{MilestoneMenuContext, build_milestone_menu_items};
-use crate::shell::{DesktopShell, NavRoute};
+use crate::shell::{DesktopShell, DirectNavRoute};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
     HorizontalScrollRow, PillTone, format_relative_time, pill_badge, server_color_badge,
@@ -396,7 +396,7 @@ fn render_milestone_list_card(
         )
         .on_click(cx.listener(move |this, _, _, cx| {
             this.set_route(
-                NavRoute::Milestones {
+                DirectNavRoute::Milestones {
                     milestone_gid: Some(gid.clone()),
                 },
                 cx,
