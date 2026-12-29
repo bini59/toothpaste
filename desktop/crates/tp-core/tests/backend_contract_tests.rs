@@ -550,6 +550,39 @@ async fn tp_client_matches_real_python_http_handlers() {
         .expect("stop_model_eval_run");
     assert!(stopped.ok);
     assert_eq!(stopped.run.status, ModelEvalRunStatus::Stopped);
+
+    // 11. /api/tickets/{pause,resume,steer,switch-agent} contract validation
+    let bad_pause = client.pause_ticket("").await;
+    assert!(matches!(bad_pause, Err(tp_core::CoreError::Api { status: 400, .. })));
+
+    let wrong_stage_pause = client.pause_ticket("gh:example/demo-app#1").await;
+    assert!(matches!(
+        wrong_stage_pause,
+        Err(tp_core::CoreError::Api { status: 409, .. })
+    ));
+
+    let bad_resume = client.resume_ticket("", None).await;
+    assert!(matches!(bad_resume, Err(tp_core::CoreError::Api { status: 400, .. })));
+
+    let wrong_stage_resume = client.resume_ticket("gh:example/demo-app#1", None).await;
+    assert!(matches!(
+        wrong_stage_resume,
+        Err(tp_core::CoreError::Api { status: 409, .. })
+    ));
+
+    let bad_steer = client.steer_ticket("gh:example/demo-app#1", "   ").await;
+    assert!(matches!(bad_steer, Err(tp_core::CoreError::Api { status: 400, .. })));
+
+    let bad_switch = client
+        .switch_ticket_agent(&tp_core::TicketSwitchAgentRequest::new(
+            "gh:example/demo-app#1",
+            "unknown-tool",
+            None,
+            None,
+            None,
+        ))
+        .await;
+    assert!(matches!(bad_switch, Err(tp_core::CoreError::Api { status: 400, .. })));
 }
 
 #[tokio::test]

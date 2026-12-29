@@ -816,6 +816,8 @@ pub(crate) enum ShellAsyncEvent {
     },
     BlockedActionDone {
         profile_id: String,
+        req_seq: RequestToken,
+        notice: Option<String>,
         error: Option<String>,
         state: Option<Box<DashboardState>>,
     },
@@ -1188,6 +1190,8 @@ pub struct DesktopShell {
     name_input: Entity<InputState>,
     board_reply_input: Entity<TextareaState>,
     pub(crate) blocked_reply_input: Entity<TextareaState>,
+    pub(crate) blocked_steer_input: Entity<TextareaState>,
+    pub(crate) blocked_switch_note_input: Entity<TextareaState>,
     pub(crate) board_override_input: Entity<TextareaState>,
     chat_composer_input: Entity<TextareaState>,
     pub(crate) chat_rename_input: Entity<InputState>,
@@ -1282,6 +1286,39 @@ pub(crate) fn route_polls_run_activity(route: &NavRoute) -> bool {
             }
             | NavRoute::Milestones { .. }
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct SelectedBlockedTicketFingerprint {
+    pub ticket_stage: Option<String>,
+    pub ticket_reply: Option<String>,
+    pub run_id: Option<i64>,
+    pub run_state: Option<String>,
+    pub run_terminal: Option<String>,
+    pub run_block_reason: Option<String>,
+    pub run_ws_status: Option<String>,
+    pub run_updated_at: Option<String>,
+}
+
+pub(crate) fn selected_blocked_ticket_fingerprint(
+    dashboard: Option<&DashboardState>,
+    gid: &str,
+) -> SelectedBlockedTicketFingerprint {
+    let Some(d) = dashboard else {
+        return SelectedBlockedTicketFingerprint::default();
+    };
+    let ticket = d.tickets.iter().find(|t| t.gid == gid);
+    let run = d.runs.iter().filter(|r| r.ticket_gid == gid).max_by_key(|r| r.id);
+    SelectedBlockedTicketFingerprint {
+        ticket_stage: ticket.map(|t| t.stage.clone()),
+        ticket_reply: ticket.and_then(|t| t.reply.clone()),
+        run_id: run.map(|r| r.id),
+        run_state: run.and_then(|r| r.state.clone()),
+        run_terminal: run.and_then(|r| r.terminal.clone()),
+        run_block_reason: run.and_then(|r| r.block_reason.clone()),
+        run_ws_status: run.and_then(|r| r.ws_status.clone()),
+        run_updated_at: run.map(|r| r.updated_at.clone()),
+    }
 }
 
 pub(crate) fn plan_live_run_missing_target(
@@ -1484,6 +1521,18 @@ impl DesktopShell {
         let blocked_reply_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("에이전트에게 답장…")
+                .submit_on_enter(false)
+                .context_menu(false)
+        });
+        let blocked_steer_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("작업 중인 에이전트에게 추가 지시 보내기…")
+                .submit_on_enter(false)
+                .context_menu(false)
+        });
+        let blocked_switch_note_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("새 에이전트에게 전달할 인계 메모 (선택)…")
                 .submit_on_enter(false)
                 .context_menu(false)
         });
@@ -1972,6 +2021,8 @@ impl DesktopShell {
             name_input,
             board_reply_input,
             blocked_reply_input,
+            blocked_steer_input,
+            blocked_switch_note_input,
             board_override_input,
             chat_composer_input,
             chat_rename_input,
@@ -2239,11 +2290,27 @@ impl DesktopShell {
                         }
                     }
                     ActiveProfileStreamEvent::StateUpdated { state, .. } => {
+                        let selected_blocked_gid = blocked_scope_of_route(&self.route)
+                            .and_then(|_| self.blocked_state.selected_gid.clone());
+                        let prev_blocked_fp = selected_blocked_gid.as_deref().map(|gid| {
+                            selected_blocked_ticket_fingerprint(self.dashboard_state.as_ref(), gid)
+                        });
                         self.dashboard_state = Some(*state);
                         self.active_status_error = None;
                         self.sync_dev_server_poll();
                         self.sync_run_activity_poll();
                         self.sync_blocked_run_stream(cx);
+                        if let (Some(gid), Some(prev_fp)) =
+                            (selected_blocked_gid.as_deref(), prev_blocked_fp)
+                        {
+                            let next_fp = selected_blocked_ticket_fingerprint(
+                                self.dashboard_state.as_ref(),
+                                gid,
+                            );
+                            if next_fp != prev_fp {
+                                self.reload_selected_blocked_history(cx);
+                            }
+                        }
                         self.sync_tray_menu();
                         if self
                             .usage_state
@@ -2411,6 +2478,7 @@ impl DesktopShell {
                     if self.board_state.busy_ticket_gid.as_deref() == Some(gid.as_str()) {
                         self.board_state.busy_ticket_gid = None;
                     }
+                    self.board_state.busy_ticket_gids.remove(&gid);
                     if matches!(
                         &self.board_state.confirm_action,
                         Some(
@@ -2431,7 +2499,25 @@ impl DesktopShell {
                 } else {
                     self.board_state.refreshing = false;
                 }
-                if let Some(err) = error {
+                let on_tickets = matches!(
+                    self.route,
+                    NavRoute::Tickets
+                        | NavRoute::Project {
+                            tab: ProjectTab::Tickets,
+                            ..
+                        }
+                );
+                if on_tickets {
+                    if let Some(err) = error {
+                        self.tickets_state.action_error = Some(err);
+                        self.tickets_state.action_notice = None;
+                    } else {
+                        self.tickets_state.action_error = None;
+                        if notice.is_some() {
+                            self.tickets_state.action_notice = notice;
+                        }
+                    }
+                } else if let Some(err) = error {
                     self.board_state.action_error = Some(err);
                     self.board_state.action_notice = None;
                 } else {
@@ -2443,6 +2529,8 @@ impl DesktopShell {
                 if let Some(next_state) = state {
                     self.dashboard_state = Some(*next_state);
                     self.sync_tray_menu();
+                    self.sync_run_activity_poll();
+                    self.sync_blocked_run_stream(cx);
                 }
                 cx.notify();
             }
@@ -3614,18 +3702,36 @@ impl DesktopShell {
             }
             ShellAsyncEvent::BlockedActionDone {
                 profile_id,
+                req_seq,
+                notice,
                 error,
                 state,
             } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                     return;
                 }
-                self.blocked_state.action_busy = false;
-                self.blocked_state.confirm_drop_gid = None;
-                self.blocked_state.action_error = error;
+                let is_current = self.blocked_state.action_req.is_current(req_seq);
                 if let Some(st) = state {
                     self.dashboard_state = Some(*st);
                     self.sync_tray_menu();
+                    self.sync_run_activity_poll();
+                    self.sync_blocked_run_stream(cx);
+                }
+                if !is_current {
+                    cx.notify();
+                    return;
+                }
+                self.blocked_state.action_busy = false;
+                self.blocked_state.intervention_busy = None;
+                self.blocked_state.confirm_drop_gid = None;
+                if let Some(err) = error {
+                    self.blocked_state.action_error = Some(err);
+                    self.blocked_state.action_notice = None;
+                } else {
+                    self.blocked_state.action_error = None;
+                    if notice.is_some() {
+                        self.blocked_state.action_notice = notice;
+                    }
                 }
                 self.reload_selected_blocked_history(cx);
                 cx.notify();
@@ -5307,6 +5413,10 @@ impl DesktopShell {
         self.dev_port_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.blocked_reply_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.blocked_steer_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.blocked_switch_note_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.board_reply_input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -7425,6 +7535,86 @@ impl DesktopShell {
         cx.notify();
     }
 
+    pub(crate) fn pause_board_ticket(&mut self, ticket_gid: &str, cx: &mut Context<Self>) {
+        if self.board_state.is_ticket_busy(ticket_gid) {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.board_state
+            .busy_ticket_gids
+            .insert(ticket_gid.to_string());
+        self.board_state.action_error = None;
+        self.board_state.action_notice = None;
+        self.tickets_state.action_error = None;
+        self.tickets_state.action_notice = None;
+        let gid = ticket_gid.to_string();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.pause_ticket(&gid).await;
+            let state = client.fetch_state().await.ok().map(Box::new);
+            let ev = match res {
+                Ok(_) => ShellAsyncEvent::BoardActionDone {
+                    profile_id,
+                    ticket_gid: Some(gid),
+                    notice: Some("에이전트 실행을 일시정지했어요.".to_string()),
+                    error: None,
+                    state,
+                },
+                Err(err) => ShellAsyncEvent::BoardActionDone {
+                    profile_id,
+                    ticket_gid: Some(gid),
+                    notice: None,
+                    error: Some(err.to_string()),
+                    state,
+                },
+            };
+            let _ = tx.send(ev);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn resume_board_ticket(&mut self, ticket_gid: &str, cx: &mut Context<Self>) {
+        if self.board_state.is_ticket_busy(ticket_gid) {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.board_state
+            .busy_ticket_gids
+            .insert(ticket_gid.to_string());
+        self.board_state.action_error = None;
+        self.board_state.action_notice = None;
+        self.tickets_state.action_error = None;
+        self.tickets_state.action_notice = None;
+        let gid = ticket_gid.to_string();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.resume_ticket(&gid, None).await;
+            let state = client.fetch_state().await.ok().map(Box::new);
+            let ev = match res {
+                Ok(_) => ShellAsyncEvent::BoardActionDone {
+                    profile_id,
+                    ticket_gid: Some(gid),
+                    notice: Some("일시정지된 티켓의 재실행을 요청했어요.".to_string()),
+                    error: None,
+                    state,
+                },
+                Err(err) => ShellAsyncEvent::BoardActionDone {
+                    profile_id,
+                    ticket_gid: Some(gid),
+                    notice: None,
+                    error: Some(err.to_string()),
+                    state,
+                },
+            };
+            let _ = tx.send(ev);
+        });
+        cx.notify();
+    }
+
     // ------------------------------------------------------------ Project Chat Actions
 
     pub(crate) fn ensure_chat_loaded(
@@ -9414,10 +9604,19 @@ impl DesktopShell {
 
         self.blocked_state.selected_gid = Some(gid);
         self.blocked_state.selected_project_id = resolved_pid;
+        self.blocked_state.action_req.invalidate();
+        self.blocked_state.action_busy = false;
+        self.blocked_state.intervention_busy = None;
         self.blocked_state.history = None;
         self.blocked_state.error = None;
         self.blocked_state.action_error = None;
+        self.blocked_state.action_notice = None;
         self.blocked_state.confirm_drop_gid = None;
+        self.blocked_state.switch_agent_open = false;
+        self.blocked_state.switch_agent_tool = "claude".to_string();
+        self.blocked_state.switch_agent_model = None;
+        self.blocked_state.switch_agent_effort = None;
+        self.blocked_state.intervention_inputs_sync.mark_pending();
         self.blocked_state.expanded_review_entries.clear();
         self.abort_blocked_run_stream();
         self.blocked_state.live_run = None;
@@ -9469,15 +9668,23 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.blocked_state.action_busy {
+        if self.blocked_state.is_busy() {
             return;
         }
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
+        let req_seq = self.blocked_state.action_req.begin();
         self.blocked_state.action_busy = true;
         self.blocked_state.action_error = None;
-        let should_clear = !text.is_empty();
+        self.blocked_state.action_notice = None;
+        let sent_trimmed = text.trim().to_string();
+        let should_clear = !sent_trimmed.is_empty();
+        let notice = if should_clear {
+            Some("답장을 보내고 재실행을 요청했어요.".to_string())
+        } else {
+            Some("보낸 답장을 취소했어요.".to_string())
+        };
         let (done_tx, done_rx) =
             tokio::sync::oneshot::channel::<(Option<String>, Option<Box<DashboardState>>)>();
         self.runtime.spawn(async move {
@@ -9499,6 +9706,8 @@ impl DesktopShell {
                 if error.is_none()
                     && should_clear
                     && shell.active_profile_id.as_deref() == Some(profile_id.as_str())
+                    && shell.blocked_state.action_req.is_current(req_seq)
+                    && shell.blocked_reply_input.read(cx).value().trim() == sent_trimmed
                 {
                     shell
                         .blocked_reply_input
@@ -9507,6 +9716,8 @@ impl DesktopShell {
                 shell.handle_async_event(
                     ShellAsyncEvent::BlockedActionDone {
                         profile_id,
+                        req_seq,
+                        notice: if error.is_none() { notice } else { None },
                         error,
                         state,
                     },
@@ -9520,24 +9731,343 @@ impl DesktopShell {
     }
 
     pub(crate) fn submit_blocked_drop(&mut self, gid: String, cx: &mut Context<Self>) {
-        if self.blocked_state.action_busy {
+        if self.blocked_state.is_busy() {
             return;
         }
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
+        let req_seq = self.blocked_state.action_req.begin();
         self.blocked_state.action_busy = true;
         self.blocked_state.action_error = None;
+        self.blocked_state.action_notice = None;
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let error = client.drop_ticket(&gid).await.err().map(|e| e.to_string());
             let state = client.fetch_state().await.ok().map(Box::new);
+            let notice = error
+                .is_none()
+                .then(|| "작업을 그만두고 건너뜀으로 옮겼어요.".to_string());
             let _ = tx.send(ShellAsyncEvent::BlockedActionDone {
                 profile_id,
+                req_seq,
+                notice,
                 error,
                 state,
             });
         });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_blocked_switch_agent(&mut self, cx: &mut Context<Self>) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        if !self.blocked_state.switch_agent_open {
+            self.ensure_chat_agent_catalog_loaded(cx);
+            self.blocked_state.switch_agent_open = true;
+        } else {
+            self.blocked_state.switch_agent_open = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_blocked_switch_tool(&mut self, tool: String, cx: &mut Context<Self>) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        self.blocked_state.apply_switch_agent_tool_change(tool);
+        cx.notify();
+    }
+
+    pub(crate) fn select_blocked_switch_model(
+        &mut self,
+        model: Option<String>,
+        valid_efforts: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        self.blocked_state
+            .apply_switch_agent_model_change(model, valid_efforts);
+        cx.notify();
+    }
+
+    pub(crate) fn select_blocked_switch_effort(
+        &mut self,
+        effort: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        self.blocked_state.switch_agent_effort = effort;
+        cx.notify();
+    }
+
+    pub(crate) fn submit_blocked_pause(&mut self, gid: String, cx: &mut Context<Self>) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let req_seq = self.blocked_state.action_req.begin();
+        self.blocked_state.intervention_busy =
+            Some(crate::blocked_view::BlockedInterventionKind::Pause);
+        self.blocked_state.action_error = None;
+        self.blocked_state.action_notice = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let error = client.pause_ticket(&gid).await.err().map(|e| e.to_string());
+            let state = client.fetch_state().await.ok().map(Box::new);
+            let notice = error
+                .is_none()
+                .then(|| "에이전트 실행을 일시정지했어요.".to_string());
+            let _ = tx.send(ShellAsyncEvent::BlockedActionDone {
+                profile_id,
+                req_seq,
+                notice,
+                error,
+                state,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn submit_blocked_resume(
+        &mut self,
+        gid: String,
+        text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let req_seq = self.blocked_state.action_req.begin();
+        self.blocked_state.intervention_busy =
+            Some(crate::blocked_view::BlockedInterventionKind::Resume);
+        self.blocked_state.action_error = None;
+        self.blocked_state.action_notice = None;
+        let sent_trimmed = text.as_deref().map(str::trim).unwrap_or("").to_string();
+        let had_text = !sent_trimmed.is_empty();
+        let (done_tx, done_rx) =
+            tokio::sync::oneshot::channel::<(Option<String>, Option<Box<DashboardState>>)>();
+        self.runtime.spawn(async move {
+            let error = client
+                .resume_ticket(&gid, text.as_deref())
+                .await
+                .err()
+                .map(|e| e.to_string());
+            let state = client.fetch_state().await.ok().map(Box::new);
+            let _ = done_tx.send((error, state));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok((error, state)) = done_rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if error.is_none()
+                    && had_text
+                    && shell.active_profile_id.as_deref() == Some(profile_id.as_str())
+                    && shell.blocked_state.action_req.is_current(req_seq)
+                    && shell.blocked_steer_input.read(cx).value().trim() == sent_trimmed
+                {
+                    shell
+                        .blocked_steer_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                let notice = error
+                    .is_none()
+                    .then(|| "일시정지된 티켓의 재실행을 요청했어요.".to_string());
+                shell.handle_async_event(
+                    ShellAsyncEvent::BlockedActionDone {
+                        profile_id,
+                        req_seq,
+                        notice,
+                        error,
+                        state,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn submit_blocked_steer(
+        &mut self,
+        gid: String,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            self.blocked_state.action_error =
+                Some("추가 지시 내용을 입력해 주세요.".to_string());
+            self.blocked_state.action_notice = None;
+            cx.notify();
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let req_seq = self.blocked_state.action_req.begin();
+        self.blocked_state.intervention_busy =
+            Some(crate::blocked_view::BlockedInterventionKind::Steer);
+        self.blocked_state.action_error = None;
+        self.blocked_state.action_notice = None;
+        let sent_trimmed = trimmed.clone();
+        let (done_tx, done_rx) =
+            tokio::sync::oneshot::channel::<(
+                Option<String>,
+                Option<String>,
+                Option<Box<DashboardState>>,
+            )>();
+        self.runtime.spawn(async move {
+            let (notice, error) = match client.steer_ticket(&gid, &trimmed).await {
+                Ok(resp) => {
+                    let msg = match resp.mode.as_deref() {
+                        Some("queued") => "추가 지시를 대기열에 등록했어요.",
+                        Some("session_resume") => "기존 세션으로 추가 지시를 전달했어요.",
+                        Some("handoff") => "새 인계 브리프로 추가 지시를 전달했어요.",
+                        _ => "추가 지시를 전달했어요.",
+                    };
+                    (Some(msg.to_string()), None)
+                }
+                Err(e) => (None, Some(e.to_string())),
+            };
+            let state = client.fetch_state().await.ok().map(Box::new);
+            let _ = done_tx.send((notice, error, state));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok((notice, error, state)) = done_rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if error.is_none()
+                    && shell.active_profile_id.as_deref() == Some(profile_id.as_str())
+                    && shell.blocked_state.action_req.is_current(req_seq)
+                    && shell.blocked_steer_input.read(cx).value().trim() == sent_trimmed
+                {
+                    shell
+                        .blocked_steer_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                shell.handle_async_event(
+                    ShellAsyncEvent::BlockedActionDone {
+                        profile_id,
+                        req_seq,
+                        notice,
+                        error,
+                        state,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn submit_blocked_switch_agent(
+        &mut self,
+        gid: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let tool = self.blocked_state.switch_agent_tool.trim().to_string();
+        if tool.is_empty() {
+            self.blocked_state.action_error =
+                Some("교체할 에이전트 도구를 선택해 주세요.".to_string());
+            self.blocked_state.action_notice = None;
+            cx.notify();
+            return;
+        }
+        let note = self
+            .blocked_switch_note_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let req = tp_core::TicketSwitchAgentRequest::new(
+            gid,
+            tool.clone(),
+            self.blocked_state.switch_agent_model.as_deref(),
+            self.blocked_state.switch_agent_effort.as_deref(),
+            Some(note.as_str()),
+        );
+        let req_seq = self.blocked_state.action_req.begin();
+        self.blocked_state.intervention_busy =
+            Some(crate::blocked_view::BlockedInterventionKind::SwitchAgent);
+        self.blocked_state.action_error = None;
+        self.blocked_state.action_notice = None;
+        let sent_note = note;
+        let (done_tx, done_rx) =
+            tokio::sync::oneshot::channel::<(
+                Option<String>,
+                Option<String>,
+                Option<Box<DashboardState>>,
+            )>();
+        self.runtime.spawn(async move {
+            let (notice, error) = match client.switch_ticket_agent(&req).await {
+                Ok(_) => (
+                    Some(format!("에이전트를 {tool}(으)로 교체해 재실행했어요.")),
+                    None,
+                ),
+                Err(e) => (None, Some(e.to_string())),
+            };
+            let state = client.fetch_state().await.ok().map(Box::new);
+            let _ = done_tx.send((notice, error, state));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok((notice, error, state)) = done_rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if error.is_none()
+                    && shell.active_profile_id.as_deref() == Some(profile_id.as_str())
+                    && shell.blocked_state.action_req.is_current(req_seq)
+                {
+                    if shell.blocked_switch_note_input.read(cx).value().trim() == sent_note {
+                        shell
+                            .blocked_switch_note_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                    }
+                    shell.blocked_state.switch_agent_open = false;
+                }
+                shell.handle_async_event(
+                    ShellAsyncEvent::BlockedActionDone {
+                        profile_id,
+                        req_seq,
+                        notice,
+                        error,
+                        state,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -11365,6 +11895,8 @@ impl DesktopShell {
             TextInputTarget::BoardReply => read_caps!(self.board_reply_input),
             TextInputTarget::BoardOverride => read_caps!(self.board_override_input),
             TextInputTarget::BlockedReply => read_caps!(self.blocked_reply_input),
+            TextInputTarget::BlockedSteer => read_caps!(self.blocked_steer_input),
+            TextInputTarget::BlockedSwitchNote => read_caps!(self.blocked_switch_note_input),
             TextInputTarget::CommandPalette => read_caps!(self.palette_input),
             TextInputTarget::TicketsSearch => read_caps!(self.tickets_search_input),
             TextInputTarget::ProfileUrl => read_caps!(self.url_input),
@@ -11627,9 +12159,10 @@ impl DesktopShell {
                     ticket_url,
                     project_id,
                     is_blocked,
+                    is_active_run,
                     review_pr,
                 } = *payload;
-                if is_blocked {
+                if is_blocked || is_active_run {
                     self.open_blocked_ticket(project_id, ticket_gid, cx);
                 } else {
                     let on_tickets_table = matches!(
@@ -11684,6 +12217,12 @@ impl DesktopShell {
             }
             ContextMenuAction::SetTicketSkipped { ticket_gid, skip } => {
                 self.skip_board_ticket(&ticket_gid, skip, cx);
+            }
+            ContextMenuAction::PauseTicket { ticket_gid } => {
+                self.pause_board_ticket(&ticket_gid, cx);
+            }
+            ContextMenuAction::ResumeTicket { ticket_gid } => {
+                self.resume_board_ticket(&ticket_gid, cx);
             }
             ContextMenuAction::RequestDropTicket {
                 ticket_gid,
@@ -13507,6 +14046,12 @@ impl DesktopShell {
             self.chat_search_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
+        if self.blocked_state.intervention_inputs_sync.take_pending() {
+            self.blocked_steer_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.blocked_switch_note_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
         if self.image_viewer_text_input_sync.take_pending() {
             self.image_viewer_text_input_sync.begin_sync();
             self.image_viewer_text_input
@@ -13626,6 +14171,8 @@ impl Render for DesktopShell {
                     active_profile.as_ref(),
                     None,
                     &self.blocked_reply_input,
+                    &self.blocked_steer_input,
+                    &self.blocked_switch_note_input,
                     cx,
                 ),
                 NavRoute::Milestones { milestone_gid } => render_milestones_view(
@@ -15189,6 +15736,8 @@ impl DesktopShell {
                         profile,
                         Some(proj),
                         &self.blocked_reply_input,
+                        &self.blocked_steer_input,
+                        &self.blocked_switch_note_input,
                         cx,
                     )
                 } else {
@@ -18403,5 +18952,52 @@ mod tests {
             plan_live_run_missing_target(true, true, Some(&live), Some(42)),
             LiveRunMissingTargetAction::FinalizeAndAbort
         );
+    }
+
+    #[test]
+    fn selected_blocked_ticket_fingerprint_detects_resume_and_intervention_transitions() {
+        let paused_dash = DashboardState {
+            tickets: vec![tp_core::Ticket {
+                gid: "g1".to_string(),
+                stage: "blocked".to_string(),
+                reply: Some("이어서 진행".to_string()),
+                ..Default::default()
+            }],
+            runs: vec![tp_core::Run {
+                id: 10,
+                ticket_gid: "g1".to_string(),
+                state: Some("active".to_string()),
+                block_reason: Some("paused".to_string()),
+                ws_status: Some("todo".to_string()),
+                terminal: Some("100 /tmp/a.log".to_string()),
+                updated_at: "2026-12-29T10:00:00Z".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let resumed_dash = DashboardState {
+            tickets: vec![tp_core::Ticket {
+                gid: "g1".to_string(),
+                stage: "in_progress".to_string(),
+                reply: None,
+                ..Default::default()
+            }],
+            runs: vec![tp_core::Run {
+                id: 10,
+                ticket_gid: "g1".to_string(),
+                state: Some("active".to_string()),
+                block_reason: None,
+                ws_status: Some("in-progress".to_string()),
+                terminal: Some("200 /tmp/b.log".to_string()),
+                updated_at: "2026-12-29T10:00:05Z".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let fp_paused = selected_blocked_ticket_fingerprint(Some(&paused_dash), "g1");
+        let fp_paused_same = selected_blocked_ticket_fingerprint(Some(&paused_dash), "g1");
+        let fp_resumed = selected_blocked_ticket_fingerprint(Some(&resumed_dash), "g1");
+        assert_eq!(fp_paused, fp_paused_same);
+        assert_ne!(fp_paused, fp_resumed);
     }
 }

@@ -1200,6 +1200,154 @@ pub struct DropRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketPauseRequest {
+    pub ticket: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TicketPauseResponse {
+    pub ok: bool,
+    pub run_id: Option<i64>,
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketResumeRequest {
+    pub ticket: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl TicketResumeRequest {
+    pub fn new(ticket: impl Into<String>, text: Option<&str>) -> Self {
+        let cleaned = text
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Self {
+            ticket: ticket.into(),
+            text: cleaned,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TicketResumeResponse {
+    pub ok: bool,
+    pub run_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketSteerRequest {
+    pub ticket: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TicketSteerResponse {
+    pub ok: bool,
+    pub run_id: Option<i64>,
+    pub mode: Option<String>,
+    pub terminal: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketSwitchAgentRequest {
+    pub ticket: String,
+    pub agent: crate::automations::AgentPoolEntry,
+    #[serde(default)]
+    pub note: String,
+}
+
+impl TicketSwitchAgentRequest {
+    pub fn new(
+        ticket: impl Into<String>,
+        tool: impl Into<String>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        note: Option<&str>,
+    ) -> Self {
+        let raw = crate::automations::AgentPoolEntry {
+            tool: tool.into(),
+            model: model.map(str::to_string),
+            effort: effort.map(str::to_string),
+            ultracode: None,
+        };
+        let agent = raw
+            .normalized()
+            .unwrap_or(crate::automations::AgentPoolEntry {
+                tool: raw.tool.trim().to_string(),
+                model: None,
+                effort: None,
+                ultracode: None,
+            });
+        Self {
+            ticket: ticket.into(),
+            agent,
+            note: note.map(str::trim).unwrap_or("").to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TicketSwitchAgentResponse {
+    pub ok: bool,
+    pub run_id: Option<i64>,
+    pub agent: Option<Value>,
+    pub terminal: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TicketInterventionCapabilities {
+    pub active_run_id: Option<i64>,
+    pub is_active_stage: bool,
+    pub is_paused: bool,
+    pub can_intervene: bool,
+    pub can_pause: bool,
+    pub can_resume: bool,
+    pub can_steer: bool,
+    pub can_switch_agent: bool,
+}
+
+pub fn is_run_paused(stage: &str, latest_run: Option<&Run>) -> bool {
+    Stage::parse(stage) == Some(Stage::Blocked)
+        && latest_run.is_some_and(|r| {
+            r.state.as_deref().and_then(RunState::parse) == Some(RunState::Active)
+                && r.block_reason.as_deref().and_then(BlockReason::parse)
+                    == Some(BlockReason::Paused)
+        })
+}
+
+pub fn compute_ticket_intervention_capabilities(
+    stage: &str,
+    latest_run: Option<&Run>,
+    pending_reply: bool,
+    hide_steer_form: bool,
+) -> TicketInterventionCapabilities {
+    let active_run_id = latest_run
+        .filter(|r| r.state.as_deref().and_then(RunState::parse) == Some(RunState::Active))
+        .map(|r| r.id);
+    let is_active_stage = ACTIVE_RUN_STAGES.contains(&stage);
+    let is_paused = is_run_paused(stage, latest_run);
+    let can_intervene =
+        active_run_id.is_some() && (is_active_stage || Stage::parse(stage) == Some(Stage::Blocked));
+    TicketInterventionCapabilities {
+        active_run_id,
+        is_active_stage,
+        is_paused,
+        can_intervene,
+        can_pause: can_intervene && is_active_stage,
+        can_resume: can_intervene && is_paused && !pending_reply,
+        can_steer: can_intervene && !pending_reply && !hide_steer_form,
+        can_switch_agent: can_intervene,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckOverrideRequest {
     pub ticket: String,
     pub reason: String,
