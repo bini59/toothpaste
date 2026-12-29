@@ -2052,6 +2052,120 @@ pub fn build_office_scene(
     }
 }
 
+// ------------------------------------------------------------ Monitoring Roles
+
+/// Monitoring log role filters matching `web/src/lib.ts` (`ROLES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MonitoringRole {
+    Dispatch,
+    Deploy,
+    Cleanup,
+}
+
+impl MonitoringRole {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dispatch => "배차 담당",
+            Self::Deploy => "배포 담당",
+            Self::Cleanup => "청소부",
+        }
+    }
+
+    pub const fn kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::Dispatch => &[
+                "tagged",
+                "assign",
+                "dispatch",
+                "adopt",
+                "rework",
+                "rework_cap",
+                "conflict_rework",
+                "unblock",
+                "abandoned",
+                "agent_exit",
+                "agent_limit",
+                "agent_stalled",
+                "agent_timeout",
+                "violation",
+                "asana_write",
+            ],
+            Self::Deploy => &["approve", "merge", "deploy", "release", "diff"],
+            Self::Cleanup => &["cleanup"],
+        }
+    }
+}
+
+fn is_word_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn starts_with_word(s: &str, word: &str) -> bool {
+    let Some(rest) = s.strip_prefix(word) else {
+        return false;
+    };
+    rest.bytes().next().is_none_or(|b| !is_word_char(b))
+}
+
+fn starts_with_cmd_containing(s: &str, needle: &str) -> bool {
+    let Some(rest) = s.strip_prefix("cmd_") else {
+        return false;
+    };
+    let word_len = rest.bytes().take_while(|b| is_word_char(*b)).count();
+    rest[..word_len].contains(needle)
+}
+
+fn starts_with_cmd_word(s: &str, suffix: &str) -> bool {
+    let Some(rest) = s.strip_prefix("cmd_") else {
+        return false;
+    };
+    let word_len = rest.bytes().take_while(|b| is_word_char(*b)).count();
+    rest[..word_len].ends_with(suffix)
+}
+
+/// Returns true if an event belongs to the given monitoring role (`ofRole` in `web/src/lib.ts`).
+pub fn event_matches_role(role: MonitoringRole, event: &EventRow) -> bool {
+    if role.kinds().contains(&event.kind.as_str()) {
+        return true;
+    }
+    if event.kind != "error" {
+        return false;
+    }
+    let msg = event.message.as_str();
+    match role {
+        MonitoringRole::Dispatch => {
+            starts_with_cmd_containing(msg, "dispatch")
+                || msg.contains("github issues")
+                || msg.contains("worktree create failed")
+                || msg.contains("launch failed")
+        }
+        MonitoringRole::Deploy => {
+            starts_with_cmd_word(msg, "diff")
+                || starts_with_word(msg, "approvals")
+                || starts_with_word(msg, "track")
+                || starts_with_word(msg, "release")
+                || starts_with_word(msg, "deploy")
+                || starts_with_word(msg, "deploys")
+                || msg.contains("staging merge failed")
+        }
+        MonitoringRole::Cleanup => {
+            starts_with_cmd_word(msg, "cleanup") || starts_with_word(msg, "cleanup")
+        }
+    }
+}
+
+/// Returns true if an automation name matches the given monitoring role (`ROLES[role].re`).
+pub fn automation_matches_role(role: MonitoringRole, name: &str) -> bool {
+    let lower = name.to_lowercase();
+    match role {
+        MonitoringRole::Dispatch => lower.contains("dispatch"),
+        MonitoringRole::Deploy => {
+            lower.contains("staging") || lower.contains("deploy") || lower.contains("release")
+        }
+        MonitoringRole::Cleanup => lower.contains("cleanup"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2156,5 +2270,60 @@ mod tests {
             now,
         );
         assert_eq!(partial_date.len(), 300);
+    }
+
+    #[test]
+    fn monitoring_role_filters_events_and_automations() {
+        let ev = |kind: &str, message: &str| EventRow {
+            id: 1,
+            ts: "2026-12-29T00:00:00Z".to_string(),
+            kind: kind.to_string(),
+            ticket_gid: None,
+            actor: None,
+            message: message.to_string(),
+            data_json: None,
+            run_id: None,
+            tick_id: None,
+        };
+
+        // Dispatch kinds and error patterns
+        assert!(event_matches_role(MonitoringRole::Dispatch, &ev("dispatch", "started")));
+        assert!(event_matches_role(MonitoringRole::Dispatch, &ev("agent_timeout", "timed out")));
+        assert!(event_matches_role(MonitoringRole::Dispatch, &ev("asana_write", "ok")));
+        assert!(event_matches_role(MonitoringRole::Dispatch, &ev("error", "cmd_dispatch failed")));
+        assert!(event_matches_role(MonitoringRole::Dispatch, &ev("error", "worktree create failed: x")));
+        assert!(event_matches_role(MonitoringRole::Dispatch, &ev("error", "launch failed: x")));
+        assert!(event_matches_role(MonitoringRole::Dispatch, &ev("error", "github issues 500")));
+        assert!(!event_matches_role(MonitoringRole::Dispatch, &ev("stage", "noisy")));
+        assert!(!event_matches_role(MonitoringRole::Dispatch, &ev("cleanup", "removed worktree")));
+
+        // Deploy kinds and error patterns (anchored to avoid cleanup mentioning deploy.yml)
+        assert!(event_matches_role(MonitoringRole::Deploy, &ev("approve", "approved")));
+        assert!(event_matches_role(MonitoringRole::Deploy, &ev("merge", "merged")));
+        assert!(event_matches_role(MonitoringRole::Deploy, &ev("deploy", "deployed")));
+        assert!(event_matches_role(MonitoringRole::Deploy, &ev("release", "released")));
+        assert!(event_matches_role(MonitoringRole::Deploy, &ev("diff", "diff updated")));
+        assert!(event_matches_role(MonitoringRole::Deploy, &ev("error", "cmd_diff failed")));
+        assert!(event_matches_role(MonitoringRole::Deploy, &ev("error", "staging merge failed: conflict")));
+        assert!(event_matches_role(MonitoringRole::Deploy, &ev("error", "deploys failed")));
+        assert!(!event_matches_role(MonitoringRole::Deploy, &ev("error", "cleanup touched deploy.yml")));
+        assert!(!event_matches_role(MonitoringRole::Deploy, &ev("error", "deployer helper")));
+
+        // Cleanup kinds and error patterns
+        assert!(event_matches_role(MonitoringRole::Cleanup, &ev("cleanup", "pruned")));
+        assert!(event_matches_role(MonitoringRole::Cleanup, &ev("error", "cmd_cleanup failed")));
+        assert!(event_matches_role(MonitoringRole::Cleanup, &ev("error", "cleanup: permission denied")));
+        assert!(!event_matches_role(MonitoringRole::Cleanup, &ev("error", "cmd_dispatch failed")));
+        assert!(!event_matches_role(MonitoringRole::Cleanup, &ev("error", "cleanupper")));
+
+        // Automation name matching
+        assert!(automation_matches_role(MonitoringRole::Dispatch, "ticket-pilot-dispatch"));
+        assert!(!automation_matches_role(MonitoringRole::Dispatch, "ticket-pilot-cleanup"));
+        assert!(automation_matches_role(MonitoringRole::Deploy, "ticket-pilot-staging"));
+        assert!(automation_matches_role(MonitoringRole::Deploy, "ticket-pilot-deploy"));
+        assert!(automation_matches_role(MonitoringRole::Deploy, "ticket-pilot-release"));
+        assert!(!automation_matches_role(MonitoringRole::Deploy, "ticket-pilot-dispatch"));
+        assert!(automation_matches_role(MonitoringRole::Cleanup, "ticket-pilot-cleanup"));
+        assert!(!automation_matches_role(MonitoringRole::Cleanup, "ticket-pilot-review"));
     }
 }

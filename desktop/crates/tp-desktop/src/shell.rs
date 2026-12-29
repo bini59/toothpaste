@@ -209,7 +209,10 @@ pub enum MonitoringSection {
     Hub,
     Metrics,
     ModelEval,
+    Dispatch,
     Reviews,
+    Deploy,
+    Cleanup,
     Log,
     SystemJobs,
     SettingsHistory,
@@ -346,7 +349,10 @@ impl NavRoute {
                 MonitoringSection::Hub => "#monitoring".to_string(),
                 MonitoringSection::Metrics => "#metrics".to_string(),
                 MonitoringSection::ModelEval => "#model-eval".to_string(),
+                MonitoringSection::Dispatch => "#dispatch".to_string(),
                 MonitoringSection::Reviews => "#reviews".to_string(),
+                MonitoringSection::Deploy => "#deploy".to_string(),
+                MonitoringSection::Cleanup => "#cleanup".to_string(),
                 MonitoringSection::Log => "#log".to_string(),
                 MonitoringSection::SystemJobs => "#jobs".to_string(),
                 MonitoringSection::SettingsHistory => "#history".to_string(),
@@ -404,7 +410,10 @@ impl NavRoute {
                 MonitoringSection::Hub => "모니터링".to_string(),
                 MonitoringSection::Metrics => "모니터링 · 지표".to_string(),
                 MonitoringSection::ModelEval => "모니터링 · 모델 평가".to_string(),
+                MonitoringSection::Dispatch => "모니터링 · 배차 담당".to_string(),
                 MonitoringSection::Reviews => "모니터링 · 리뷰어".to_string(),
+                MonitoringSection::Deploy => "모니터링 · 배포 담당".to_string(),
+                MonitoringSection::Cleanup => "모니터링 · 청소부".to_string(),
                 MonitoringSection::Log => "모니터링 · 전체 로그".to_string(),
                 MonitoringSection::SystemJobs => "모니터링 · 시스템 자동화".to_string(),
                 MonitoringSection::SettingsHistory => "모니터링 · 설정 이력".to_string(),
@@ -2130,7 +2139,10 @@ impl DesktopShell {
                                     MonitoringSection::Reviews => {
                                         self.fetch_monitoring_reviews(cx);
                                     }
-                                    MonitoringSection::Log => {
+                                    MonitoringSection::Dispatch
+                                    | MonitoringSection::Deploy
+                                    | MonitoringSection::Cleanup
+                                    | MonitoringSection::Log => {
                                         self.fetch_monitoring_log_data(cx);
                                     }
                                     MonitoringSection::SettingsHistory => {
@@ -8767,7 +8779,10 @@ impl DesktopShell {
                 "monitoring" => self.open_monitoring(MonitoringSection::Hub, cx),
                 "metrics" => self.open_monitoring(MonitoringSection::Metrics, cx),
                 "model-eval" => self.open_monitoring(MonitoringSection::ModelEval, cx),
+                "dispatch" => self.open_monitoring(MonitoringSection::Dispatch, cx),
                 "reviews" => self.open_monitoring(MonitoringSection::Reviews, cx),
+                "deploy" => self.open_monitoring(MonitoringSection::Deploy, cx),
+                "cleanup" => self.open_monitoring(MonitoringSection::Cleanup, cx),
                 "log" => self.open_monitoring(MonitoringSection::Log, cx),
                 "system-jobs" => self.open_monitoring(MonitoringSection::SystemJobs, cx),
                 "history" => self.open_monitoring(MonitoringSection::SettingsHistory, cx),
@@ -11667,7 +11682,10 @@ impl DesktopShell {
             MonitoringSection::Reviews => {
                 self.fetch_monitoring_reviews(cx);
             }
-            MonitoringSection::Log => {
+            MonitoringSection::Dispatch
+            | MonitoringSection::Deploy
+            | MonitoringSection::Cleanup
+            | MonitoringSection::Log => {
                 self.fetch_monitoring_log_data(cx);
             }
             MonitoringSection::SystemJobs => {
@@ -14487,10 +14505,25 @@ fn plan_inbox_route_transition(destination: InboxDestination) -> InboxNavigation
                         NavRoute::Monitoring(MonitoringSection::ModelEval),
                         InboxRouteEffect::Monitoring(MonitoringSection::ModelEval),
                     )
+                } else if tab == "dispatch" || hash == "#dispatch" {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Dispatch),
+                        InboxRouteEffect::Monitoring(MonitoringSection::Dispatch),
+                    )
                 } else if tab == "reviews" || hash == "#reviews" {
                     (
                         NavRoute::Monitoring(MonitoringSection::Reviews),
                         InboxRouteEffect::Monitoring(MonitoringSection::Reviews),
+                    )
+                } else if tab == "deploy" || hash == "#deploy" {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Deploy),
+                        InboxRouteEffect::Monitoring(MonitoringSection::Deploy),
+                    )
+                } else if tab == "cleanup" || hash == "#cleanup" {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Cleanup),
+                        InboxRouteEffect::Monitoring(MonitoringSection::Cleanup),
                     )
                 } else if tab == "log" || hash == "#log" {
                     (
@@ -16180,6 +16213,16 @@ mod tests {
             NavRoute::Monitoring(MonitoringSection::ModelEval).titlebar_label(&[]),
             "모니터링 · 모델 평가"
         );
+        for (sec, hash, title) in [
+            (MonitoringSection::Dispatch, "#dispatch", "모니터링 · 배차 담당"),
+            (MonitoringSection::Deploy, "#deploy", "모니터링 · 배포 담당"),
+            (MonitoringSection::Cleanup, "#cleanup", "모니터링 · 청소부"),
+        ] {
+            let route = NavRoute::Monitoring(sec);
+            assert_eq!(route.more_menu_active_label(), Some("모니터링"));
+            assert_eq!(route.hash(), hash);
+            assert_eq!(route.titlebar_label(&[]), title);
+        }
         assert_eq!(NavRoute::Help.more_menu_active_label(), Some("도움말"));
         assert_eq!(NavRoute::Start.more_menu_active_label(), Some("시작하기"));
         assert_eq!(NavRoute::Update.more_menu_active_label(), Some("업데이트"));
@@ -16269,6 +16312,23 @@ mod tests {
                 effect: InboxRouteEffect::Monitoring(MonitoringSection::ModelEval),
             })
         );
+        for (sec, tab, hash) in [
+            (MonitoringSection::Dispatch, "dispatch", "#dispatch"),
+            (MonitoringSection::Deploy, "deploy", "#deploy"),
+            (MonitoringSection::Cleanup, "cleanup", "#cleanup"),
+        ] {
+            assert_eq!(
+                plan_inbox_route_transition(InboxDestination::WebRoute {
+                    tab: tab.to_string(),
+                    sub: String::new(),
+                    hash: hash.to_string(),
+                }),
+                InboxNavigationTransition::Route(InboxRoutePlan {
+                    route: NavRoute::Monitoring(sec),
+                    effect: InboxRouteEffect::Monitoring(sec),
+                })
+            );
+        }
         assert_eq!(
             active_route_reload_plan(&NavRoute::Office),
             ActiveRouteReload::Office
@@ -16750,7 +16810,10 @@ mod tests {
             MonitoringSection::Hub,
             MonitoringSection::Metrics,
             MonitoringSection::ModelEval,
+            MonitoringSection::Dispatch,
             MonitoringSection::Reviews,
+            MonitoringSection::Deploy,
+            MonitoringSection::Cleanup,
             MonitoringSection::Log,
             MonitoringSection::SystemJobs,
             MonitoringSection::SettingsHistory,
