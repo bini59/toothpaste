@@ -771,6 +771,7 @@ pub(crate) enum ShellAsyncEvent {
         profile_id: String,
         state: Box<DashboardState>,
     },
+    OfficeAnimTick,
     ReleaseActionDone {
         profile_id: String,
         notice: Option<String>,
@@ -1184,6 +1185,7 @@ pub struct DesktopShell {
 impl Drop for DesktopShell {
     fn drop(&mut self) {
         self.model_eval_state.abort_poll();
+        self.office_state.abort_anim();
         if let Some(handle) = self.dev_poll_abort.take() {
             handle.abort();
         }
@@ -3321,6 +3323,14 @@ impl DesktopShell {
                 self.sync_tray_menu();
                 cx.notify();
             }
+            ShellAsyncEvent::OfficeAnimTick => {
+                if !matches!(self.route, NavRoute::Office) {
+                    self.office_state.abort_anim();
+                    return;
+                }
+                self.office_state.advance_anim_frame();
+                cx.notify();
+            }
             ShellAsyncEvent::ReleaseActionDone {
                 profile_id,
                 notice,
@@ -5048,7 +5058,7 @@ impl DesktopShell {
         self.gardener_state.reset_for_profile_switch();
         self.monitoring_state.reset_for_profile_switch();
         self.model_eval_state.reset_for_profile_switch();
-        self.office_state.reset_for_profile_switch();
+        self.office_state.reset_for_profile_switch(cx);
         self.help_state.reset_for_profile_switch();
         self.copied_code_block.reset();
         self.global_settings_state.reset_for_profile_switch();
@@ -5331,6 +5341,7 @@ impl DesktopShell {
         self.switch_active_session_to(profile_id, deleted_profile_id, window, cx);
         self.route = sanitize_route_for_profile_switch(&self.route, reset_scoped_route_params);
         self.sync_dev_server_poll();
+        self.sync_office_animation();
         self.sync_tray_menu();
         if profile_id.is_some() {
             self.load_projects(None, None, false, cx);
@@ -5506,6 +5517,7 @@ impl DesktopShell {
             self.route,
             NavRoute::Monitoring(MonitoringSection::ModelEval)
         );
+        let was_on_office = matches!(self.route, NavRoute::Office);
         let entry_load = plan_route_entry(&route);
         match &entry_load {
             RouteEntryLoad::GlobalChat { .. } => {
@@ -5555,7 +5567,11 @@ impl DesktopShell {
         {
             self.model_eval_state.leave_view();
         }
+        if was_on_office && !matches!(self.route, NavRoute::Office) {
+            self.office_state.leave_view();
+        }
         self.sync_dev_server_poll();
+        self.sync_office_animation();
         self.run_route_entry_load(entry_load, cx);
         self.sync_app_menus(cx);
         cx.notify();
@@ -5654,6 +5670,27 @@ impl DesktopShell {
             }
         });
         self.dev_poll_abort = Some(handle.abort_handle());
+    }
+
+    fn sync_office_animation(&mut self) {
+        let needs_anim = matches!(self.route, NavRoute::Office);
+        if !needs_anim {
+            self.office_state.abort_anim();
+            return;
+        }
+        if self.office_state.anim_abort.is_some() {
+            return;
+        }
+        let tx = self.event_tx.clone();
+        let handle = self.runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                if tx.send(ShellAsyncEvent::OfficeAnimTick).is_err() {
+                    break;
+                }
+            }
+        });
+        self.office_state.anim_abort = Some(handle.abort_handle());
     }
 
     pub(crate) fn set_ui_scale(
