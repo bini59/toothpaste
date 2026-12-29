@@ -28,6 +28,7 @@ to settle the review in this round.
    - Otherwise run the matching checks where applicable for what you changed: secret/OSS check (e.g. `scripts/oss-check.sh`), Python (`ruff check .` and `pyright`), `web/` (`cd web && npm run check`), `desktop/` (`cd desktop && cargo clippy --workspace --all-targets -- -D warnings`).
    Fix what you broke. Reread your new diff (`git diff {{HEAD_SHA}}..HEAD`) once before committing.
    Wait for a completion notification or use Monitor for background tasks. Avoid polling their output files with `cat`.
+   For E2E tests, builds, DB operations, or other shared-resource background tasks, do **not** poll with `ps`/`pgrep`/`sleep`; use `{{TP}} job run --lock <key> -- <cmd...>` and `{{TP}} job wait <id|name> [--tail <N>]` instead.
    If UI verification needs a local server, use `{{TP}} dev start --worktree "$PWD"` (and `{{TP}} dev stop --worktree "$PWD"` when done) first;
    if you must start a server manually, avoid multi-iteration `sleep`/`curl` polling loops.
    For browser screenshots, use `{{TP}} screenshot` instead of writing a Playwright script or running `--help`/`find`:

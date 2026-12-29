@@ -605,6 +605,13 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
   레포의 dev 서버 명령에 `{port}`를 넣거나 스크립트에서 `PORT` 환경변수를 읽으세요.
   `tp dev status --worktree .`으로 상태를 확인하고, `tp screenshot --url <출력된 URL> --repo . --out shot.png`로 캡처한 뒤
   `tp dev stop --worktree .`으로 종료해요. 티켓 worktree를 자동으로 정리할 때도 tp가 띄운 서버를 함께 꺼요.
+- **백그라운드 작업 및 공유 자원 잠금 (`tp job`)**: 여러 티켓 에이전트가 E2E 테스트, 빌드, DB 작업 등 공유 자원을 동시에 쓸 때는 `ps`/`pgrep`/`sleep`으로 서로 감시하지 말고 `tp job`으로 직렬화해요.
+  - `tp job run [--name <name>] [--lock <key>] [--wait-lock <sec>] [--timeout <sec>] [--cwd <dir>] [--json] -- <cmd...>`: 별도 세션으로 백그라운드 실행하고 즉시 메타(`job_id`, `name`, `pid`, `lock`, `log_path`, `state`: `waiting_lock | running`)를 출력해요. `--lock`은 `data/jobs/locks/<slug>.lock`에 OS `fcntl.flock(LOCK_EX)`를 잡아 선행 프로세스가 비정상 종료해도 락이 즉시 해제돼요(`--wait-lock`·`--timeout` 초과 시 종료 코드 `124`).
+  - `tp job wait <id|name> [--timeout <sec>] [--tail <N>]`: 종료까지 대기하고 대상 프로세스의 exit code를 그대로 반환해요(`--tail` 지정 시 마지막 N줄 로그 출력).
+  - `tp job logs <id|name> [--tail <N>] [--follow]`: stdout/stderr 통합 로그를 조회하거나 실시간 추적해요.
+  - `tp job status [id|name] [--all] [--json]`: 실행 중·락 대기 중·최근 종료 job 목록(ID, 이름, 상태, 락, 경과 시간, exit code, cwd) 또는 단일 job 상세를 조회해요.
+  - `tp job stop <id|name>`: 프로세스 그룹에 `SIGTERM` → 5초 유예 후 `SIGKILL`로 종료해요.
+  - `ASANA_PAT` 등 민감 환경변수는 제거해 실행하고, 완료 후 24시간 지난 메타·로그는 자동 정리되며, 워크트리 정리(`tp cleanup`) 시 해당 경로에서 실행 중·락 대기 중인 job이 있으면 삭제를 보류해요.
 - **채팅 에이전트**: 레포 checkout은 읽기 전용입니다. 실험은 /tmp clone에서. 티켓과 마일스톤을 만들어 달라고 하면 `tp ticket create`와 `tp milestone create`만 사용합니다(`tp asana create`, `tp notion create`, `gh issue create`, 외부 MCP 도구 사용 금지; 일반 문서 작성은 허용).
 - **티켓·마일스톤 생성 경로**: 채팅·티켓 에이전트(`TP_AGENT` 설정 시)에서는 `tp asana create`와 `tp notion create`가 차단됩니다. 기존 티켓 편집(`tp asana comment|update|tag`, `tp notion update|status|tag|comment`)은 유지됩니다. 정원사 자동화(`auto-gardener`)만 `tp ticket create`를 사용할 수 있으며 다른 `auto-*` 자동화와 직접 Asana/Notion 수정은 계속 차단됩니다.
 - 기존 Notion 티켓은 프로젝트에 연결된 DB에서 `tp notion`으로 편집하고 댓글을 답니다. 명령 예시는 `tp guide ticket`에 있어요.

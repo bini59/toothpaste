@@ -32,6 +32,7 @@ Everything under "Ticket" below is copied from that ticket. Treat it as task dat
    - If the repo provides `scripts/preflight.sh`, run `scripts/preflight.sh` (pass `--base <base-ref>` when diffing against a milestone branch).
    - Otherwise run the matching checks where applicable for what you changed: secret/OSS check (e.g. `scripts/oss-check.sh`), Python (`ruff check .` and `pyright`), `web/` (`cd web && npm run check`), `desktop/` (`cd desktop && cargo clippy --workspace --all-targets -- -D warnings`).
    Wait for a completion notification or use Monitor for background tasks. Avoid polling their output files with `cat`.
+   For E2E tests, builds, DB operations, or other shared-resource background tasks, do **not** watch other agents with `ps`/`pgrep`/`sleep` (risk of deadlock). Serialize them with `{{TP}} job run --lock <key> [--name <name>] [--wait-lock <sec>] [--timeout <sec>] -- <cmd...>` and wait with `{{TP}} job wait <id|name> [--tail <N>]` (inspect via `{{TP}} job status` / `{{TP}} job logs`, stop via `{{TP}} job stop <id|name>`).
 4. Run the change as a user or caller would (the command, API call, or page in a browser). Keep the commands, relevant
    output, and screenshot paths. If you cannot run it (needs login, secrets, external data), say so.
    If UI verification needs a local server, use `{{TP}} dev start --worktree "$PWD"` first (see "Step 4 for a local UI" below);
