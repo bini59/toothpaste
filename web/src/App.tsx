@@ -1,7 +1,7 @@
 import { forwardRef, lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { FolderGit2, type LucideIcon, type LucideProps, LayoutGrid, RefreshCw, Search, Star } from "lucide-react";
-import { Button, Header, Sidebar, cn, type BreadcrumbItem, type SidebarEntry, type SidebarItem } from "./ui";
+import { Button, Header, Sidebar, cn, type BreadcrumbItem, type SidebarEntry, type SidebarItem, type SidebarMore } from "./ui";
 import { OtherSubtasksConflict, fetchGardenerOverview, fetchRoutines, milestoneDone } from "./api";
 import {
   buildCompatibilityDismissKey,
@@ -10,7 +10,7 @@ import {
   isBannerDismissed,
 } from "./app/capabilities";
 import {
-  MONITORING, MONITORING_TABS, PALETTE_TABS, SECTIONS, TABS, parseAutomationSub, parseProjectSub,
+  MONITORING, MONITORING_TABS, PALETTE_TABS, SECTIONS, TABS, moreMenuActiveLabel, parseAutomationSub, parseProjectSub,
   projectHref, projectOfRepo, routineHref, type Tab,
 } from "./app/navigation";
 import {
@@ -270,6 +270,38 @@ export default function App({
   ];
   const inboxBadge = summarizeInboxBadge(projects, notificationSummary, nAlerts);
   const group = TABS[tab].group;
+  const serverUpdateVersion = s?.meta.version.update?.trim() || "";
+  const moreActiveLabel = moreMenuActiveLabel(tab);
+  const moreItems: SidebarItem[] = [
+    leaf("milestones"),
+    { ...leaf("gardener"), label: nGardenerPending ? `정원사 · ${nGardenerPending}` : "정원사" },
+    leaf("office"),
+    {
+      ...leaf("monitoring"),
+      active: tab === "monitoring" ? true : (group === MONITORING && tab !== "model-eval" ? "location" : false),
+    },
+    leaf("help"),
+    // until the first project exists (afterwards 설정 and the ⌘K palette still open it)
+    ...((projects && !projects.length) || tab === "start" ? [leaf("start")] : []),
+    // only when tp tick saw a newer release (or while on the page, so it stays after updating)
+    ...(serverUpdateVersion || tab === "update"
+      ? [{ ...leaf("update"), label: serverUpdateVersion ? `업데이트 ${serverUpdateVersion}` : "업데이트" }] : []),
+  ];
+  const moreTooltip = [
+    "더보기",
+    ...(moreActiveLabel ? [moreActiveLabel] : []),
+    ...(nGardenerPending > 0 ? [`정원사 제안 ${nGardenerPending}건`] : []),
+    ...(serverUpdateVersion ? [`서버 업데이트 ${serverUpdateVersion}`] : []),
+  ].join(" · ");
+  const moreEntry: SidebarMore = {
+    kind: "more",
+    label: "더보기",
+    activeLabel: moreActiveLabel,
+    badge: nGardenerPending > 0 ? String(nGardenerPending) : serverUpdateVersion ? "새 버전" : undefined,
+    badgeTone: nGardenerPending > 0 ? "warning" : serverUpdateVersion ? "info" : undefined,
+    tooltip: moreTooltip,
+    items: moreItems,
+  };
   const items: SidebarEntry[] = [
     {
       ...leaf("inbox"),
@@ -279,22 +311,12 @@ export default function App({
     },
     leaf("chat"),
     leaf("board"),
-    leaf("milestones"),
-    leaf("office"),
     { ...leaf("release"), label: nReady ? `배포 · ${nReady}` : "배포" },
     leaf("automations"),
-    { ...leaf("gardener"), label: nGardenerPending ? `정원사 · ${nGardenerPending}` : "정원사" },
+    leaf("model-eval"),
+    moreEntry,
     { label: "프로젝트", items: projectItems },
     leaf("tickets"),
-    // until the first project exists (afterwards 설정 and the ⌘K palette still open it)
-    ...(projects && !projects.length || tab === "start" ? [leaf("start")] : []),
-    // only when tp tick saw a newer release (or while on the page, so it stays after updating)
-    ...(s?.meta.version.update || tab === "update"
-      ? [{ ...leaf("update"), label: s?.meta.version.update ? `업데이트 ${s.meta.version.update}` : "업데이트" }] : []),
-  ];
-  const pinnedItems: SidebarItem[] = [
-    { ...leaf("monitoring"), active: group === MONITORING ? "location" : tab === "monitoring" },
-    leaf("help"),
   ];
   const activeInbox = profileInboxes[activeProfile.id];
   const connectionStatus: ActiveConnectionStatus =
@@ -376,7 +398,6 @@ export default function App({
           />
         }
         items={items}
-        pinnedItems={pinnedItems}
         collapsed={collapsed}
         onCollapsedChange={setCollapsed}
         mobileOpen={mobileOpen}
