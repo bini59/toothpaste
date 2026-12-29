@@ -60,17 +60,31 @@ export function GlobalChat({
     });
   }, []);
 
+  const prevMessageCountRef = useRef(0);
+  const prevSendingRef = useRef<typeof chat.sending>(null);
+
   useLayoutEffect(() => {
-    const changed = scrollTracker.current.onConversationChange(chat.selectedId || "empty");
-    scrollTracker.current.onMessageCountOrSendingChange();
-    void messageCount;
-    void chat.sending;
-    scrollToBottom();
-    if (!changed || typeof requestAnimationFrame !== "function") return;
-    const rafId = requestAnimationFrame(() => {
-      if (scrollTracker.current.isPinned()) scrollToBottom();
-    });
-    return () => cancelAnimationFrame(rafId);
+    const changedConversation = scrollTracker.current.onConversationChange(chat.selectedId || "empty");
+    const prevMessageCount = prevMessageCountRef.current;
+    const sentNewMessage = chat.sending !== null && prevSendingRef.current === null;
+    prevMessageCountRef.current = messageCount;
+    prevSendingRef.current = chat.sending;
+
+    if (changedConversation) {
+      scrollToBottom();
+      if (typeof requestAnimationFrame !== "function") return;
+      const rafId = requestAnimationFrame(() => {
+        if (scrollTracker.current.isPinned()) scrollToBottom();
+      });
+      return () => cancelAnimationFrame(rafId);
+    }
+
+    const initialMessagesLoaded = prevMessageCount === 0 && messageCount > 0;
+    const messagesChanged = messageCount !== prevMessageCount;
+    if (sentNewMessage || initialMessagesLoaded || (messagesChanged && scrollTracker.current.isPinned())) {
+      scrollTracker.current.onMessageCountOrSendingChange();
+      scrollToBottom();
+    }
   }, [chat.selectedId, messageCount, chat.sending, scrollToBottom]);
 
   useEffect(() => {

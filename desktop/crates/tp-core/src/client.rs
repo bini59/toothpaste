@@ -37,7 +37,7 @@ use crate::onboard::{
 use crate::profile::{ApiClientConfig, is_loopback_url, normalize_profile_url};
 use crate::settings::{
     AgentAccounts, AgentFallbackClearResponse, AgentInstructionFileResponse, AgentLoginState,
-    AgentModelsState, AsanaStatus,
+    AgentModelsState, AgentPreviewRequest, AgentPreviewResponse, AsanaStatus,
     ConfigRepoInfo, ConfigSaveResponse, ConfigState, GitHubDevice, GitHubDevicePollResult,
     GitHubStatus, LanShareResponse, LanStatus, McpMutationRequest, McpServerList, ModeInfo,
     ModePreviewResponse, ModeStartResponse, NotionAccounts, NotionChoice, NotionConnectResponse,
@@ -886,6 +886,14 @@ impl TpClient {
             None => json!({}),
         };
         self.post_json("/api/agent-fallback/clear", &body).await
+    }
+
+    pub async fn preview_agents(
+        &self,
+        req: &AgentPreviewRequest,
+    ) -> Result<AgentPreviewResponse, CoreError> {
+        self.post_config_json("/api/config/agent-preview", req)
+            .await
     }
 
     // ------------------------------------------------------------ Onboarding (/api/onboard/*)
