@@ -245,8 +245,204 @@ pub fn move_fallback_provider(order: &mut [String], index: usize, delta: isize) 
     true
 }
 
+pub const DEFAULT_STALL_ENABLED: bool = true;
+pub const DEFAULT_STALL_IDLE_MIN: u32 = 10;
+pub const DEFAULT_STALL_TOOL_MIN: u32 = 8;
+pub const DEFAULT_STALL_REPEAT_COUNT: u32 = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlobalStallConf {
+    pub enabled: bool,
+    pub idle_min: u32,
+    pub tool_min: u32,
+    pub repeat_count: u32,
+}
+
+impl Default for GlobalStallConf {
+    fn default() -> Self {
+        Self {
+            enabled: DEFAULT_STALL_ENABLED,
+            idle_min: DEFAULT_STALL_IDLE_MIN,
+            tool_min: DEFAULT_STALL_TOOL_MIN,
+            repeat_count: DEFAULT_STALL_REPEAT_COUNT,
+        }
+    }
+}
+
+pub fn normalize_stall_conf(value: Option<&GlobalStallConf>) -> GlobalStallConf {
+    value.cloned().unwrap_or_default()
+}
+
+fn deserialize_stall_conf<'de, D>(deserializer: D) -> Result<GlobalStallConf, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<GlobalStallConf>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 pub const AGENT_ROLE_CHAT: &str = "chat";
 pub const AGENT_ROLES: [&str; 4] = ["work", "review", "check", "chat"];
+
+pub fn agent_role_label(role: &str) -> &'static str {
+    match role {
+        "work" => "투입",
+        "review" => "리뷰",
+        "check" => "검사",
+        "chat" => "대화",
+        _ => "역할",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentPreviewSource {
+    Repo,
+    Role,
+    Global,
+    Cli,
+    Model,
+}
+
+impl AgentPreviewSource {
+    pub fn label_for_role(self, role: &str) -> String {
+        match self {
+            Self::Repo => "레포 설정".to_string(),
+            Self::Role => format!("전역 {} 카드", agent_role_label(role)),
+            Self::Global => "기본 도구".to_string(),
+            Self::Model => "모델 고정값".to_string(),
+            Self::Cli => "CLI 설정 따름".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentPreviewPoolEffortSource {
+    Pool,
+    Model,
+    Cli,
+}
+
+impl AgentPreviewPoolEffortSource {
+    pub fn hint(self) -> Option<&'static str> {
+        match self {
+            Self::Pool => None,
+            Self::Model => Some("추론 강도: 모델 고정값"),
+            Self::Cli => Some("추론 강도: CLI 설정 따름"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentPreviewValues {
+    pub tool: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub ultracode: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPreviewSources {
+    pub tool: AgentPreviewSource,
+    pub model: AgentPreviewSource,
+    pub effort: AgentPreviewSource,
+    pub ultracode: AgentPreviewSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentPreviewPoolItem {
+    pub tool: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub ultracode: bool,
+    pub effort_source: Option<AgentPreviewPoolEffortSource>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPreviewResolution {
+    pub values: AgentPreviewValues,
+    pub sources: AgentPreviewSources,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pool: Vec<AgentPreviewPoolItem>,
+}
+
+impl AgentPreviewResolution {
+    pub fn is_pool(&self) -> bool {
+        self.mode.as_deref() == Some(crate::automations::AGENT_MODE_POOL) && !self.pool.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentPreviewResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work: Option<AgentPreviewResolution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<AgentPreviewResolution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<AgentPreviewResolution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat: Option<AgentPreviewResolution>,
+}
+
+impl AgentPreviewResponse {
+    pub fn role(&self, role: &str) -> Option<&AgentPreviewResolution> {
+        match role {
+            "work" => self.work.as_ref(),
+            "review" => self.review.as_ref(),
+            "check" => self.check.as_ref(),
+            "chat" => self.chat.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPreviewRequest {
+    pub agent: String,
+    pub agents: HashMap<String, AgentConf>,
+    /// `None` omits the `repo_agent` key (global preview of all roles).
+    /// `Some(None)` sends `"repo_agent": null` (repo preview inheriting global).
+    /// `Some(Some(conf))` sends `"repo_agent": { ... }` (repo preview with override).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_agent: Option<Option<AgentConf>>,
+}
+
+impl AgentPreviewRequest {
+    /// Build a global settings preview request covering all `AGENT_ROLES`.
+    pub fn global(global: &GlobalConf) -> Self {
+        let mut agents = HashMap::new();
+        for role in AGENT_ROLES {
+            if let Some(conf) = global.agents.get(role) {
+                agents.insert(role.to_string(), conf.clone());
+            }
+        }
+        Self {
+            agent: global.agent.clone(),
+            agents,
+            repo_agent: None,
+        }
+    }
+
+    /// Build a repo-level preview request (presence of `repo_agent` asks backend for `work` only).
+    pub fn repo(global: &GlobalConf, repo_agent: Option<&AgentConf>) -> Self {
+        let mut agents = HashMap::new();
+        if let Some(work) = global.agents.get("work") {
+            agents.insert("work".to_string(), work.clone());
+        }
+        Self {
+            agent: global.agent.clone(),
+            agents,
+            repo_agent: Some(repo_agent.cloned()),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -263,6 +459,8 @@ pub struct GlobalConf {
     pub agent_max_min: u32,
     pub agent_max_tool_calls: u32,
     pub agent_max_tokens: u64,
+    #[serde(default, deserialize_with = "deserialize_stall_conf")]
+    pub stall: GlobalStallConf,
     pub agent_asana_write: bool,
     pub asana_tag: String,
     pub milestone_tag: String,
@@ -2059,5 +2257,101 @@ mod tests {
 
         global.agents.insert("chat".to_string(), empty_pool);
         assert!(!global.validate_agent_pools(&allowed).is_empty());
+    }
+
+    #[test]
+    fn agent_preview_request_and_response_round_trip() {
+        let mut global = GlobalConf {
+            agent: "codex".to_string(),
+            ..GlobalConf::default()
+        };
+        global.agents.insert(
+            "work".to_string(),
+            AgentConf {
+                tool: Some("claude".to_string()),
+                model: Some("opus".to_string()),
+                effort: Some("high".to_string()),
+                ultracode: Some(true),
+                ..AgentConf::default()
+            },
+        );
+        global.agents.insert(
+            "review".to_string(),
+            AgentConf {
+                model: Some("review-model".to_string()),
+                ..AgentConf::default()
+            },
+        );
+        // Unknown role keys must not be forwarded to the backend.
+        global
+            .agents
+            .insert("unknown".to_string(), AgentConf::default());
+
+        let global_req = AgentPreviewRequest::global(&global);
+        let global_json = serde_json::to_value(&global_req).unwrap();
+        assert_eq!(global_json["agent"], "codex");
+        assert!(global_json.get("repo_agent").is_none());
+        assert!(global_json["agents"].get("unknown").is_none());
+        assert_eq!(global_json["agents"]["work"]["tool"], "claude");
+
+        let repo_inherit_req = AgentPreviewRequest::repo(&global, None);
+        let repo_inherit_json = serde_json::to_value(&repo_inherit_req).unwrap();
+        assert!(repo_inherit_json.get("repo_agent").is_some());
+        assert!(repo_inherit_json["repo_agent"].is_null());
+        assert!(repo_inherit_json["agents"].get("review").is_none());
+
+        let override_conf = AgentConf {
+            effort: Some("low".to_string()),
+            ..AgentConf::default()
+        };
+        let repo_override_req = AgentPreviewRequest::repo(&global, Some(&override_conf));
+        let repo_override_json = serde_json::to_value(&repo_override_req).unwrap();
+        assert_eq!(repo_override_json["repo_agent"]["effort"], "low");
+
+        let raw_resp = serde_json::json!({
+            "work": {
+                "values": { "tool": "claude", "model": "opus", "effort": "high", "ultracode": true },
+                "sources": { "tool": "role", "model": "role", "effort": "role", "ultracode": "role" }
+            },
+            "review": {
+                "values": { "tool": "codex", "model": null, "effort": null, "ultracode": false },
+                "sources": { "tool": "global", "model": "cli", "effort": "cli", "ultracode": "cli" },
+                "mode": "pool",
+                "pool": [
+                    {
+                        "tool": "agy",
+                        "model": "gemini-helium-high",
+                        "effort": "high",
+                        "ultracode": false,
+                        "effort_source": "model",
+                        "label": "agy gemini-helium-high/high"
+                    }
+                ]
+            }
+        });
+        let resp: AgentPreviewResponse = serde_json::from_value(raw_resp).unwrap();
+        let work = resp.role("work").expect("work role");
+        assert!(!work.is_pool());
+        assert_eq!(work.values.tool, "claude");
+        assert_eq!(work.values.model.as_deref(), Some("opus"));
+        assert!(work.values.ultracode);
+        assert_eq!(work.sources.tool.label_for_role("work"), "전역 투입 카드");
+        assert_eq!(AgentPreviewSource::Repo.label_for_role("work"), "레포 설정");
+        assert_eq!(AgentPreviewSource::Global.label_for_role("review"), "기본 도구");
+        assert_eq!(AgentPreviewSource::Model.label_for_role("chat"), "모델 고정값");
+
+        let review = resp.role("review").expect("review role");
+        assert!(review.is_pool());
+        assert_eq!(review.pool.len(), 1);
+        assert_eq!(
+            review.pool[0].effort_source,
+            Some(AgentPreviewPoolEffortSource::Model)
+        );
+        assert_eq!(
+            review.pool[0].effort_source.and_then(|s| s.hint()),
+            Some("추론 강도: 모델 고정값")
+        );
+        assert!(resp.role("check").is_none());
+        assert!(resp.role("chat").is_none());
     }
 }

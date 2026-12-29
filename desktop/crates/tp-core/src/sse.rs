@@ -4,7 +4,9 @@ use crate::global_chat::{
 };
 use crate::types::{
     ChatBtwStreamDone, ChatBtwStreamEvent, ChatBtwStreamReady, ChatStreamDone, ChatStreamEvent,
-    ChatStreamReady, ChatStreamStatus, DashboardStreamEvent, DashboardStreamPayload, SseFrame,
+    ChatStreamReady, ChatStreamStatus, DashboardStreamEvent, DashboardStreamPayload,
+    RunStreamDelta, RunStreamDoneEvent, RunStreamEvent, RunStreamLogEvent, RunStreamSnapshot,
+    RunStreamStatusEvent, RunStreamToolEvent, SseFrame,
 };
 use bytes::Bytes;
 use futures_util::Stream;
@@ -426,5 +428,50 @@ impl GlobalChatStream {
             Err(e) => return Some(Err(e)),
         };
         Some(parse_global_chat_event(&frame))
+    }
+}
+
+pub fn parse_run_stream_event(frame: &SseFrame) -> Result<RunStreamEvent, CoreError> {
+    match frame.event.as_str() {
+        "snapshot" => Ok(RunStreamEvent::Snapshot(serde_json::from_str::<
+            RunStreamSnapshot,
+        >(&frame.data)?)),
+        "delta" => Ok(RunStreamEvent::Delta(serde_json::from_str::<
+            RunStreamDelta,
+        >(&frame.data)?)),
+        "tool" => Ok(RunStreamEvent::Tool(serde_json::from_str::<
+            RunStreamToolEvent,
+        >(&frame.data)?)),
+        "log" => Ok(RunStreamEvent::Log(serde_json::from_str::<
+            RunStreamLogEvent,
+        >(&frame.data)?)),
+        "status" => Ok(RunStreamEvent::Status(serde_json::from_str::<
+            RunStreamStatusEvent,
+        >(&frame.data)?)),
+        "done" => Ok(RunStreamEvent::Done(serde_json::from_str::<
+            RunStreamDoneEvent,
+        >(&frame.data)?)),
+        _ => Ok(RunStreamEvent::Unknown {
+            event: frame.event.clone(),
+            data: frame.data.clone(),
+        }),
+    }
+}
+
+pub struct RunStream {
+    inner: SseStream,
+}
+
+impl RunStream {
+    pub fn new(inner: SseStream) -> Self {
+        Self { inner }
+    }
+
+    pub async fn next_event(&mut self) -> Option<Result<RunStreamEvent, CoreError>> {
+        let frame = match self.inner.next_frame().await? {
+            Ok(f) => f,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(parse_run_stream_event(&frame))
     }
 }

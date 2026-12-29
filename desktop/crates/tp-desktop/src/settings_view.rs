@@ -1,6 +1,6 @@
 use crate::shell::{DesktopShell, display_app_version};
 use crate::start_update_view::render_server_update_card;
-use crate::theme::{ThemePreference, TpPalette, TpTheme};
+use crate::theme::{ThemePreference, TpPalette, TpTheme, palette_from_theme};
 use crate::ui::{
     PillTone, SegmentedOption, format_relative_time, pill_badge, segmented_control,
     server_color_badge, text_secondary_size, toggle_switch, toggle_switch_disabled,
@@ -17,14 +17,15 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, relative, rems,
 };
 use tp_core::{
-    AGENT_MODE_POOL, AGENT_MODE_SINGLE, AgentAccounts, AgentConf, AgentLoginState,
-    AgentModelsState, AgentPoolEntry, AsanaStatus, ConfigChange, ConfigSaveFlow, ConfigState,
-    DEFAULT_AGENT_FALLBACK_ORDER, DesktopPlatform, DesktopUpdateRelease, DownloadProgress,
-    GitHubDevice, GitHubStatus, GlobalConf, LanStatus, McpServerList, ModeInfo,
-    ModePreviewResponse, NotionAccounts, NotificationPriority, ServerProfile, ServerUpdateInfo,
-    SkillDetail, SkillEntry, SkillsInventory, TunnelStatus, diff_json_object, format_config_value,
-    format_timestamp_value, hideable_project_candidates, move_fallback_provider,
-    role_supports_agent_pool, summarize_release_notes,
+    AGENT_MODE_POOL, AGENT_MODE_SINGLE, AGENT_ROLES, AgentAccounts, AgentConf, AgentLoginState,
+    AgentModelsState, AgentPoolEntry, AgentPreviewResponse, AgentPreviewSource, AsanaStatus,
+    ConfigChange, ConfigSaveFlow, ConfigState, DEFAULT_AGENT_FALLBACK_ORDER, DesktopPlatform,
+    DesktopUpdateRelease, DownloadProgress, GitHubDevice, GitHubStatus, GlobalConf, LanStatus,
+    McpServerList, ModeInfo, ModePreviewResponse, NotionAccounts, NotificationPriority,
+    RequestSlot, RequestToken, ServerProfile, ServerUpdateInfo, SkillDetail, SkillEntry,
+    SkillsInventory, ThemeList, TunnelStatus, agent_role_label, diff_json_object,
+    format_config_value, format_timestamp_value, hideable_project_candidates,
+    move_fallback_provider, role_supports_agent_pool, summarize_release_notes,
 };
 
 const RELEASES_FALLBACK_URL: &str = "https://github.com/bini59/toothpaste/releases";
@@ -158,6 +159,9 @@ pub struct GlobalSettingsInputs {
     pub agent_max_min: Entity<InputState>,
     pub agent_max_tool_calls: Entity<InputState>,
     pub agent_max_tokens: Entity<InputState>,
+    pub stall_idle_min: Entity<InputState>,
+    pub stall_tool_min: Entity<InputState>,
+    pub stall_repeat_count: Entity<InputState>,
     pub agent_fallback_threshold: Entity<InputState>,
     pub agent_fallback_cooldown_min: Entity<InputState>,
     pub review_max_parallel: Entity<InputState>,
@@ -201,6 +205,9 @@ impl GlobalSettingsInputs {
             agent_max_min: cx.new(|cx| InputState::new(window, cx).placeholder("45")),
             agent_max_tool_calls: cx.new(|cx| InputState::new(window, cx).placeholder("0")),
             agent_max_tokens: cx.new(|cx| InputState::new(window, cx).placeholder("0")),
+            stall_idle_min: cx.new(|cx| InputState::new(window, cx).placeholder("10")),
+            stall_tool_min: cx.new(|cx| InputState::new(window, cx).placeholder("8")),
+            stall_repeat_count: cx.new(|cx| InputState::new(window, cx).placeholder("4")),
             agent_fallback_threshold: cx.new(|cx| InputState::new(window, cx).placeholder("98")),
             agent_fallback_cooldown_min: cx.new(|cx| InputState::new(window, cx).placeholder("30")),
             review_max_parallel: cx.new(|cx| InputState::new(window, cx).placeholder("1~8")),
@@ -277,6 +284,15 @@ impl GlobalSettingsInputs {
         self.agent_max_tokens.update(cx, |s, cx| {
             s.set_value(g.agent_max_tokens.to_string(), window, cx)
         });
+        self.stall_idle_min.update(cx, |s, cx| {
+            s.set_value(g.stall.idle_min.to_string(), window, cx)
+        });
+        self.stall_tool_min.update(cx, |s, cx| {
+            s.set_value(g.stall.tool_min.to_string(), window, cx)
+        });
+        self.stall_repeat_count.update(cx, |s, cx| {
+            s.set_value(g.stall.repeat_count.to_string(), window, cx)
+        });
         self.agent_fallback_threshold.update(cx, |s, cx| {
             s.set_value(
                 g.agent_fallback.utilization_threshold.to_string(),
@@ -349,6 +365,21 @@ impl GlobalSettingsInputs {
         }
         if let Ok(v) = self.agent_max_tokens.read(cx).value().trim().parse::<u64>() {
             g.agent_max_tokens = v;
+        }
+        if let Ok(v) = self.stall_idle_min.read(cx).value().trim().parse::<u32>() {
+            g.stall.idle_min = v;
+        }
+        if let Ok(v) = self.stall_tool_min.read(cx).value().trim().parse::<u32>() {
+            g.stall.tool_min = v;
+        }
+        if let Ok(v) = self
+            .stall_repeat_count
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+        {
+            g.stall.repeat_count = v;
         }
         if let Ok(v) = self
             .agent_fallback_threshold
@@ -448,6 +479,9 @@ impl GlobalSettingsInputs {
         check_u32(&self.agent_max_min, "에이전트 최대 실행 (분)", &mut errs);
         check_u32(&self.agent_max_tool_calls, "에이전트 최대 툴콜 수", &mut errs);
         check_u64(&self.agent_max_tokens, "에이전트 최대 토큰 수", &mut errs);
+        check_u32(&self.stall_idle_min, "정체 감지: 무활동 (분)", &mut errs);
+        check_u32(&self.stall_tool_min, "정체 감지: 단일 도구 (분)", &mut errs);
+        check_u32(&self.stall_repeat_count, "정체 감지: 반복 횟수", &mut errs);
         check_u32(&self.agent_fallback_threshold, "사전 회피 임계치 (%)", &mut errs);
         check_u32(&self.agent_fallback_cooldown_min, "기본 쿨다운 (분)", &mut errs);
         check_u32(&self.review_max_parallel, "동시 리뷰 PR 수", &mut errs);
@@ -473,6 +507,9 @@ impl GlobalSettingsInputs {
             &self.agent_max_min,
             &self.agent_max_tool_calls,
             &self.agent_max_tokens,
+            &self.stall_idle_min,
+            &self.stall_tool_min,
+            &self.stall_repeat_count,
             &self.agent_fallback_threshold,
             &self.agent_fallback_cooldown_min,
             &self.review_max_parallel,
@@ -501,6 +538,48 @@ impl GlobalSettingsInputs {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AgentPreviewState {
+    pub slot: RequestSlot<()>,
+    pub loading: bool,
+    pub response: Option<AgentPreviewResponse>,
+    pub error: Option<String>,
+    pub selected_role: Option<String>,
+}
+
+impl AgentPreviewState {
+    pub fn reset(&mut self) {
+        self.slot.reset();
+        self.loading = false;
+        self.response = None;
+        self.error = None;
+        self.selected_role = None;
+    }
+
+    pub fn begin(&mut self) -> RequestToken {
+        self.loading = true;
+        self.error = None;
+        self.slot.begin_with(())
+    }
+
+    pub fn finish(&mut self, token: RequestToken, res: Result<AgentPreviewResponse, String>) -> bool {
+        if self.slot.finish(token).is_none() {
+            return false;
+        }
+        self.loading = false;
+        match res {
+            Ok(data) => {
+                self.response = Some(data);
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+        true
+    }
+}
+
 pub struct GlobalSettingsState {
     pub section: GlobalSettingsSection,
     pub config: Option<ConfigState>,
@@ -509,6 +588,7 @@ pub struct GlobalSettingsState {
     pub draft: GlobalConf,
     pub inputs_synced: bool,
     pub save_flow: ConfigSaveFlow,
+    pub agent_preview: AgentPreviewState,
 
     // Agent accounts & models
     pub accounts: Option<AgentAccounts>,
@@ -597,6 +677,11 @@ pub struct GlobalSettingsState {
     pub start_name_saving: bool,
     pub start_name_error: Option<String>,
 
+    // Server themes (GET /api/themes)
+    pub themes: Option<ThemeList>,
+    pub themes_loading: bool,
+    pub themes_error: Option<String>,
+
     pub inputs: GlobalSettingsInputs,
 }
 
@@ -610,6 +695,7 @@ impl GlobalSettingsState {
             draft: GlobalConf::default(),
             inputs_synced: false,
             save_flow: ConfigSaveFlow::default(),
+            agent_preview: AgentPreviewState::default(),
             accounts: None,
             accounts_loading: false,
             accounts_error: None,
@@ -681,6 +767,9 @@ impl GlobalSettingsState {
             cors_error: None,
             start_name_saving: false,
             start_name_error: None,
+            themes: None,
+            themes_loading: false,
+            themes_error: None,
             inputs: GlobalSettingsInputs::new(window, cx),
         }
     }
@@ -692,6 +781,7 @@ impl GlobalSettingsState {
         self.draft = GlobalConf::default();
         self.inputs_synced = false;
         self.save_flow.reset();
+        self.agent_preview.reset();
         self.accounts = None;
         self.accounts_loading = false;
         self.accounts_error = None;
@@ -737,6 +827,9 @@ impl GlobalSettingsState {
         self.mode_error = None;
         self.export_notice = None;
         self.cors_error = None;
+        self.themes = None;
+        self.themes_loading = false;
+        self.themes_error = None;
     }
 
     pub fn effective_draft(&self, cx: &App) -> GlobalConf {
@@ -3307,6 +3400,275 @@ fn apply_role_agent_mode_change(
     }
 }
 
+pub fn render_agent_preview_card(
+    id_prefix: &'static str,
+    state: &AgentPreviewState,
+    is_repo: bool,
+    global_work_pool_len: usize,
+    has_repo_override: bool,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let desc = if is_repo {
+        "이 레포의 티켓 작업에 적용돼요."
+    } else {
+        "투입은 레포별 설정이 비어 있을 때, 대화는 대화별 설정이 비어 있을 때 적용돼요."
+    };
+    let action_label = if state.response.is_some() {
+        "미리보기 갱신"
+    } else {
+        "미리보기 실행"
+    };
+    let mut card = section_card(
+        "적용 설정 미리보기",
+        Some(desc.to_string()),
+        Some(
+            Button::new(format!("{id_prefix}-run"))
+                .secondary()
+                .icon(IconName::RefreshCw)
+                .loading(state.loading)
+                .label(action_label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if is_repo {
+                        this.preview_repo_agents(cx);
+                    } else {
+                        this.preview_global_agents(cx);
+                    }
+                }))
+                .into_any_element(),
+        ),
+        palette,
+    );
+
+    if !is_repo {
+        let selected = state.selected_role.as_deref();
+        let all_btn = Button::new(format!("{id_prefix}-role-all")).small().label("전체");
+        let all_btn = if selected.is_none() {
+            all_btn.primary()
+        } else {
+            all_btn.secondary()
+        };
+        let role_buttons = h_flex()
+            .gap_1p5()
+            .flex_wrap()
+            .child(all_btn.on_click(cx.listener(|this, _, _, cx| {
+                this.global_settings_state.agent_preview.selected_role = None;
+                cx.notify();
+            })))
+            .children(AGENT_ROLES.iter().map(|role| {
+                let is_sel = selected == Some(*role);
+                let role_key = (*role).to_string();
+                let btn = Button::new(format!("{id_prefix}-role-{role}"))
+                    .small()
+                    .label(agent_role_label(role));
+                let btn = if is_sel { btn.primary() } else { btn.secondary() };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.global_settings_state.agent_preview.selected_role = Some(role_key.clone());
+                    cx.notify();
+                }))
+            }));
+        card = card.child(role_buttons);
+    }
+
+    if let Some(err) = &state.error {
+        card = card.child(
+            div()
+                .rounded_md()
+                .border_1()
+                .border_color(palette.danger.s200)
+                .bg(palette.danger.s50)
+                .px_3()
+                .py_2()
+                .text_size(text_secondary_size())
+                .text_color(palette.danger.s700)
+                .child(err.clone()),
+        );
+    }
+
+    match &state.response {
+        None if state.loading => {
+            card = card.child(
+                div()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.text_muted)
+                    .child("미리보기 불러오는 중…"),
+            );
+        }
+        None if state.error.is_none() => {
+            card = card.child(
+                div()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.text_muted)
+                    .child("미리보기 실행을 누르면 현재 초안 기준으로 적용될 도구·모델·추론 강도를 확인해요."),
+            );
+        }
+        None => {}
+        Some(preview) => {
+            let roles_to_show: Vec<&'static str> = if is_repo {
+                vec!["work"]
+            } else if let Some(sel) = state.selected_role.as_deref() {
+                AGENT_ROLES.iter().copied().filter(|r| *r == sel).collect()
+            } else {
+                AGENT_ROLES.to_vec()
+            };
+            let mut grid = h_flex().flex_wrap().gap_3().items_stretch();
+            for role in roles_to_show {
+                let Some(row) = preview.role(role) else {
+                    continue;
+                };
+                let is_pool = row.is_pool();
+                let overridden_work_pool =
+                    is_repo && role == "work" && !is_pool && global_work_pool_len > 0 && has_repo_override;
+                let mut box_el = v_flex()
+                    .flex_1()
+                    .min_w(px(210.0))
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.grey.s50)
+                    .p_3();
+
+                if !is_repo || is_pool {
+                    let mut header = h_flex().gap_2().items_center().flex_wrap();
+                    if !is_repo {
+                        header = header.child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child(agent_role_label(role)),
+                        );
+                    }
+                    if is_repo && is_pool {
+                        header = header.child(pill_badge("전역 투입 카드 따름", PillTone::Info, palette, None));
+                    }
+                    if is_pool {
+                        header = header.child(pill_badge(
+                            format!("랜덤 풀 · {}개", row.pool.len()),
+                            if is_repo { PillTone::Neutral } else { PillTone::Info },
+                            palette,
+                            None,
+                        ));
+                    }
+                    box_el = box_el.child(header);
+                }
+
+                if is_pool {
+                    let hint = if role == "review" {
+                        "리뷰마다 균등 랜덤 선택"
+                    } else {
+                        "작업마다 균등 랜덤 선택"
+                    };
+                    box_el = box_el
+                        .child(div().text_xs().text_color(palette.text_muted).child(hint))
+                        .child(v_flex().gap_1p5().children(row.pool.iter().map(|item| {
+                            v_flex()
+                                .gap_0p5()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.surface)
+                                .px_2p5()
+                                .py_1p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(palette.text_main)
+                                        .child(item.label.clone()),
+                                )
+                                .when_some(item.effort_source.and_then(|s| s.hint()), |col, h| {
+                                    col.child(div().text_xs().text_color(palette.text_muted).child(h))
+                                })
+                        })));
+                } else {
+                    if overridden_work_pool {
+                        box_el = box_el.child(
+                            div()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(palette.warning.s200)
+                                .bg(palette.warning.s50)
+                                .px_2p5()
+                                .py_1p5()
+                                .text_xs()
+                                .text_color(palette.warning.s800)
+                                .child(format!(
+                                    "레포 설정 우선 · 전역 투입 랜덤 풀({global_work_pool_len}개)을 덮어써요"
+                                )),
+                        );
+                    }
+                    let mut fields: Vec<(&'static str, AgentPreviewSource, String)> = vec![
+                        ("도구", row.sources.tool, row.values.tool.clone()),
+                        (
+                            "모델",
+                            row.sources.model,
+                            row.values.model.clone().unwrap_or_default(),
+                        ),
+                        (
+                            "추론 강도",
+                            row.sources.effort,
+                            row.values.effort.clone().unwrap_or_default(),
+                        ),
+                    ];
+                    if row.values.tool == "claude" {
+                        fields.push((
+                            "ultracode",
+                            row.sources.ultracode,
+                            if row.values.ultracode { "켬" } else { "끔" }.to_string(),
+                        ));
+                    }
+                    box_el = box_el.child(v_flex().gap_1p5().children(fields.into_iter().map(
+                        |(label, source, value)| {
+                            h_flex()
+                                .justify_between()
+                                .items_start()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .flex_shrink_0()
+                                        .child(label),
+                                )
+                                .child(if source == AgentPreviewSource::Cli {
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_main)
+                                        .child("CLI 설정 따름")
+                                        .into_any_element()
+                                } else {
+                                    v_flex()
+                                        .items_end()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(palette.text_main)
+                                                .child(value),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .child(source.label_for_role(role)),
+                                        )
+                                        .into_any_element()
+                                })
+                        },
+                    )));
+                }
+                grid = grid.child(box_el);
+            }
+            card = card.child(grid);
+        }
+    }
+
+    card.into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_role_agent_picker(
     role: &'static str,
@@ -3733,14 +4095,68 @@ pub fn render_settings_view(
         (_, GlobalSettingsSection::Theme) => {
             // App Theme works even before config loads
             let pref = shell.theme_preference;
+            let selected_theme_id = shell.selected_theme_id.clone();
+            let active_custom_id = selected_theme_id
+                .as_deref()
+                .filter(|id| !matches!(*id, "auto" | "light" | "dark"))
+                .map(str::to_string);
+            let custom_themes: Vec<tp_core::ThemeEntry> = st
+                .themes
+                .as_ref()
+                .map(|l| l.custom_themes().cloned().collect())
+                .unwrap_or_default();
+            let warning_items: Vec<String> = st
+                .themes
+                .as_ref()
+                .map(|l| {
+                    l.warning_themes()
+                        .flat_map(|t| t.warnings.iter().map(move |w| format!("{}: {}", t.file, w)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let user_dir = st
+                .themes
+                .as_ref()
+                .map(|l| l.user_dir.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "~/tp-work/themes".to_string());
+            let missing_selected_custom = active_custom_id.as_ref().filter(|id| {
+                st.themes
+                    .as_ref()
+                    .is_some_and(|l| l.find_usable(id).is_none())
+            });
+            let active_builtin_opt: Option<ThemePreference> = if active_custom_id.is_some() {
+                None
+            } else {
+                Some(pref)
+            };
+            let reload_btn = {
+                let shell_weak = cx.entity().downgrade();
+                Button::new("reload-server-themes")
+                    .label(if st.themes_loading {
+                        "불러오는 중..."
+                    } else {
+                        "다시 불러오기"
+                    })
+                    .icon(IconName::Redo)
+                    .small()
+                    .outline()
+                    .disabled(st.themes_loading)
+                    .on_click(move |_, _, cx| {
+                        let _ = shell_weak.update(cx, |this, cx| {
+                            this.load_server_themes(cx);
+                        });
+                    })
+                    .into_any_element()
+            };
             let server_theme = st.draft.theme.clone();
             v_flex()
                 .gap_4()
                 .child(
                     section_card(
                         "데스크톱 앱 테마",
-                        Some("이 데스크톱 앱의 색 테마를 즉시 바꿀 수 있어요.".to_string()),
-                        None,
+                        Some("이 데스크톱 앱의 색 테마를 즉시 바꾸고 로컬에 저장해요.".to_string()),
+                        Some(reload_btn),
                         palette,
                     )
                     .child(setting_row(
@@ -3751,28 +4167,243 @@ pub fn render_settings_view(
                             segmented_control(
                                 "app-theme",
                                 &[
-                                    SegmentedOption::new(ThemePreference::System, "시스템"),
-                                    SegmentedOption::new(ThemePreference::Light, "라이트"),
-                                    SegmentedOption::new(ThemePreference::Dark, "다크"),
+                                    SegmentedOption::new(Some(ThemePreference::System), "시스템"),
+                                    SegmentedOption::new(Some(ThemePreference::Light), "라이트"),
+                                    SegmentedOption::new(Some(ThemePreference::Dark), "다크"),
                                 ],
-                                &pref,
+                                &active_builtin_opt,
                                 palette,
                                 move |tp, _, window, cx| {
-                                    let _ = shell_weak.update(cx, |this, cx| {
-                                        this.set_theme_preference(tp, window, cx);
-                                    });
+                                    if let Some(pref) = tp {
+                                        let _ = shell_weak.update(cx, |this, cx| {
+                                            this.set_theme_preference(pref, window, cx);
+                                        });
+                                    }
                                 },
                             )
                         },
                         palette,
-                    )),
+                    ))
+                    .when_some(missing_selected_custom, |card, missing_id| {
+                        card.child(
+                            div()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(palette.warning.s200)
+                                .bg(palette.warning.s50)
+                                .px_3()
+                                .py_2()
+                                .text_xs()
+                                .text_color(palette.warning.s800)
+                                .child(format!(
+                                    "선택한 커스텀 테마('{missing_id}')를 이 서버에서 찾을 수 없어 기본 테마로 표시하고 있어요."
+                                )),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .border_t_1()
+                            .border_color(palette.border)
+                            .pt_3()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(palette.text_main)
+                                            .child("서버 커스텀 테마"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child(user_dir),
+                                    ),
+                            )
+                            .when(st.themes_loading && st.themes.is_none(), |col| {
+                                col.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child("서버 테마 목록을 불러오는 중이에요..."),
+                                )
+                            })
+                            .when(
+                                !st.themes_loading && custom_themes.is_empty(),
+                                |col| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child("서버에 등록된 커스텀 테마가 없어요. 위 폴더에 JSON 파일을 추가한 뒤 다시 불러와 보세요."),
+                                    )
+                                },
+                            )
+                            .when(!custom_themes.is_empty(), |col| {
+                                col.child(
+                                    h_flex().flex_wrap().gap_2().children(
+                                        custom_themes.iter().enumerate().map(|(idx, entry)| {
+                                            let preview = palette_from_theme(entry);
+                                            let is_selected =
+                                                active_custom_id.as_deref() == Some(entry.id.as_str());
+                                            let theme_id = entry.id.clone();
+                                            let display_name = if entry.name.trim().is_empty() {
+                                                entry.id.clone()
+                                            } else {
+                                                entry.name.clone()
+                                            };
+                                            let base_label = if entry.is_dark_base() {
+                                                "다크 기반"
+                                            } else {
+                                                "라이트 기반"
+                                            };
+                                            let shell_weak = cx.entity().downgrade();
+                                            v_flex()
+                                                .id(("app-custom-theme", idx))
+                                                .w(px(210.0))
+                                                .gap_2()
+                                                .rounded_lg()
+                                                .border_1()
+                                                .border_color(if is_selected {
+                                                    palette.primary
+                                                } else {
+                                                    palette.border
+                                                })
+                                                .bg(if is_selected {
+                                                    palette.primary_scale.s50
+                                                } else {
+                                                    palette.grey.s50
+                                                })
+                                                .p_3()
+                                                .cursor_pointer()
+                                                .on_click(move |_, window, cx| {
+                                                    let tid = theme_id.clone();
+                                                    let _ = shell_weak.update(cx, |this, cx| {
+                                                        this.set_custom_theme(&tid, window, cx);
+                                                    });
+                                                })
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .rounded_md()
+                                                        .border_1()
+                                                        .border_color(preview.border)
+                                                        .bg(preview.background)
+                                                        .p_2()
+                                                        .child(
+                                                            div()
+                                                                .h(px(14.0))
+                                                                .w(px(26.0))
+                                                                .rounded_sm()
+                                                                .bg(preview.surface)
+                                                                .border_1()
+                                                                .border_color(preview.border),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .h(px(14.0))
+                                                                .w(px(14.0))
+                                                                .rounded_full()
+                                                                .bg(preview.primary),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .h(px(14.0))
+                                                                .w(px(14.0))
+                                                                .rounded_full()
+                                                                .bg(preview.accent),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .h(px(14.0))
+                                                                .w(px(14.0))
+                                                                .rounded_full()
+                                                                .bg(preview.text_main),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .flex_1()
+                                                                .truncate()
+                                                                .text_sm()
+                                                                .font_medium()
+                                                                .text_color(palette.text_main)
+                                                                .child(display_name),
+                                                        )
+                                                        .when(is_selected, |r| {
+                                                            r.child(pill_badge(
+                                                                "적용 중",
+                                                                PillTone::Primary,
+                                                                palette,
+                                                                None,
+                                                            ))
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(palette.text_muted)
+                                                        .truncate()
+                                                        .child(format!("{base_label} · {}", entry.file)),
+                                                )
+                                        }),
+                                    ),
+                                )
+                            })
+                            .when_some(st.themes_error.as_ref(), |col, err| {
+                                col.child(
+                                    div()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(palette.warning.s200)
+                                        .bg(palette.warning.s50)
+                                        .px_3()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(palette.warning.s800)
+                                        .child(format!("테마 목록을 불러오지 못했어요: {err}")),
+                                )
+                            })
+                            .when(!warning_items.is_empty(), |col| {
+                                col.child(
+                                    v_flex()
+                                        .gap_1()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(palette.warning.s200)
+                                        .bg(palette.warning.s50)
+                                        .px_3()
+                                        .py_2()
+                                        .children(warning_items.iter().map(|w| {
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.warning.s800)
+                                                .child(format!("• {w}"))
+                                        })),
+                                )
+                            }),
+                    ),
                 )
                 .when(st.config.is_some(), |col| {
-                    let server_theme_key = match server_theme.as_str() {
-                        "light" => "light",
-                        "dark" => "dark",
-                        _ => "auto",
+                    let server_theme_builtin: Option<&str> = match server_theme.as_str() {
+                        "light" => Some("light"),
+                        "dark" => Some("dark"),
+                        "" | "auto" => Some("auto"),
+                        _ => None,
                     };
+                    let custom_for_srv = custom_themes.clone();
                     col.child(
                         section_card(
                             "서버 웹 대시보드 테마",
@@ -3788,23 +4419,77 @@ pub fn render_settings_view(
                                 segmented_control(
                                     "srv-theme",
                                     &[
-                                        SegmentedOption::new("auto", "auto (시스템)"),
-                                        SegmentedOption::new("light", "light"),
-                                        SegmentedOption::new("dark", "dark"),
+                                        SegmentedOption::new(Some("auto"), "auto (시스템)"),
+                                        SegmentedOption::new(Some("light"), "light"),
+                                        SegmentedOption::new(Some("dark"), "dark"),
                                     ],
-                                    &server_theme_key,
+                                    &server_theme_builtin,
                                     palette,
                                     move |id, _, _, cx| {
-                                        let _ = shell_weak.update(cx, |this, cx| {
-                                            this.global_settings_state.draft.theme =
-                                                id.to_string();
-                                            cx.notify();
-                                        });
+                                        if let Some(theme_id) = id {
+                                            let _ = shell_weak.update(cx, |this, cx| {
+                                                this.global_settings_state.draft.theme =
+                                                    theme_id.to_string();
+                                                cx.notify();
+                                            });
+                                        }
                                     },
                                 )
                             },
                             palette,
-                        )),
+                        ))
+                        .when(!custom_for_srv.is_empty(), |card| {
+                            card.child(setting_row(
+                                "커스텀 테마",
+                                Some("서버에서 제공하는 테마를 기본값으로 지정할 수 있어요.".to_string()),
+                                h_flex().flex_wrap().gap_1p5().children(
+                                    custom_for_srv.iter().enumerate().map(|(idx, entry)| {
+                                        let is_active = server_theme == entry.id;
+                                        let tid = entry.id.clone();
+                                        let label = if entry.name.trim().is_empty() {
+                                            entry.id.clone()
+                                        } else {
+                                            entry.name.clone()
+                                        };
+                                        let shell_weak = cx.entity().downgrade();
+                                        div()
+                                            .id(("srv-custom-theme", idx))
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(if is_active {
+                                                palette.primary
+                                            } else {
+                                                palette.border
+                                            })
+                                            .bg(if is_active {
+                                                palette.primary_scale.s50
+                                            } else {
+                                                palette.surface
+                                            })
+                                            .px_2p5()
+                                            .py_1()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(if is_active {
+                                                palette.primary_scale.s800
+                                            } else {
+                                                palette.text_main
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, cx| {
+                                                let next = tid.clone();
+                                                let _ = shell_weak.update(cx, |this, cx| {
+                                                    this.global_settings_state.draft.theme = next;
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(label)
+                                    }),
+                                )
+                                .into_any_element(),
+                                palette,
+                            ))
+                        }),
                     )
                 })
                 .into_any_element()
@@ -4024,6 +4709,40 @@ pub fn render_settings_view(
                             palette,
                         ),
                         setting_row(
+                            "에이전트 정체 감지 알림",
+                            Some("무활동·단일 도구 지연·반복 명령/오류를 감지해 알림과 경고 배지로 알려요 (자동 종료 안 함 · stall.enabled).".to_string()),
+                            toggle_switch(
+                                "global-stall-enabled-toggle",
+                                st.draft.stall.enabled,
+                                if st.draft.stall.enabled { "켜짐" } else { "꺼짐" },
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.global_settings_state.draft.stall.enabled =
+                                        !this.global_settings_state.draft.stall.enabled;
+                                    cx.notify();
+                                }),
+                            ),
+                            palette,
+                        ),
+                        setting_row(
+                            "정체 감지: 무활동 (분)",
+                            Some("새 에이전트 활동이 이 시간 동안 없으면 알림 · 0 = 비활성 (stall.idle_min)".to_string()),
+                            div().w(px(120.0)).child(Input::new(&st.inputs.stall_idle_min)).into_any_element(),
+                            palette,
+                        ),
+                        setting_row(
+                            "정체 감지: 단일 도구 (분)",
+                            Some("실행 중인 단일 도구가 이 시간을 넘기면 알림 · 0 = 비활성 (stall.tool_min)".to_string()),
+                            div().w(px(120.0)).child(Input::new(&st.inputs.stall_tool_min)).into_any_element(),
+                            palette,
+                        ),
+                        setting_row(
+                            "정체 감지: 반복 횟수",
+                            Some("동일 명령 연속 반복 또는 동일 오류 반복 임계치 · 0 = 비활성 (stall.repeat_count)".to_string()),
+                            div().w(px(120.0)).child(Input::new(&st.inputs.stall_repeat_count)).into_any_element(),
+                            palette,
+                        ),
+                        setting_row(
                             "Asana 쓰기 허용",
                             Some("끄면 채팅·티켓 에이전트가 Asana를 읽기 전용으로만 써요.".to_string()),
                             toggle_switch(
@@ -4095,6 +4814,15 @@ pub fn render_settings_view(
                     cfg,
                     palette,
                     Vec::new(),
+                    cx,
+                ))
+                .child(render_agent_preview_card(
+                    "global-agent-preview",
+                    &st.agent_preview,
+                    false,
+                    0,
+                    false,
+                    palette,
                     cx,
                 ))
                 .into_any_element()
@@ -5568,5 +6296,35 @@ mod tests {
         assert_eq!(entry.ultracode, Some(true));
         toggle_pool_entry_ultracode(&mut entry);
         assert_eq!(entry.ultracode, None);
+    }
+
+    #[test]
+    fn agent_preview_state_ignores_stale_responses_and_resets() {
+        let mut st = AgentPreviewState::default();
+        let t1 = st.begin();
+        assert!(st.loading);
+        let t2 = st.begin();
+
+        // Stale response for t1 is ignored.
+        assert!(!st.finish(t1, Err("stale".to_string())));
+        assert!(st.loading);
+        assert!(st.error.is_none());
+
+        // Latest response for t2 succeeds and clears loading.
+        let resp = AgentPreviewResponse::default();
+        assert!(st.finish(t2, Ok(resp.clone())));
+        assert!(!st.loading);
+        assert_eq!(st.response, Some(resp));
+        assert!(st.error.is_none());
+
+        // Reset (e.g. profile switch) clears response, error, selected role, and in-flight slot.
+        st.selected_role = Some("work".to_string());
+        let t3 = st.begin();
+        st.reset();
+        assert!(!st.loading);
+        assert!(st.response.is_none());
+        assert!(st.error.is_none());
+        assert!(st.selected_role.is_none());
+        assert!(!st.finish(t3, Ok(AgentPreviewResponse::default())));
     }
 }

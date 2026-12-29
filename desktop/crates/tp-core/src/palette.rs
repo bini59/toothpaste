@@ -74,7 +74,10 @@ const DEFAULT_SCREENS: &[(&str, &str, &str)] = &[
     ("monitoring", "모니터링", "지표 · 리뷰 · 로그 · 시스템 자동화 · 설정 이력"),
     ("metrics", "지표", "도달률 · 토큰 · 작업/리뷰 시간 · CI/CD · 채팅 압축"),
     ("model-eval", "모델 평가", "실운영 모델 비교 · 골든셋 벤치마크"),
+    ("dispatch", "배차 담당", "티켓 배정 · 작업 시작 · 배차 자동화 로그"),
     ("reviews", "리뷰어", "PR AI 리뷰 목록 · 판정 · 본문"),
+    ("deploy", "배포 담당", "승인 · staging 머지 · 배포 자동화 로그"),
+    ("cleanup", "청소부", "워크트리 · 브랜치 정리 자동화 로그"),
     ("log", "전체 로그", "이벤트 · tp tick 자동화 스냅샷"),
     ("system-jobs", "시스템 자동화", "launchd · cron · Codex 앱 로그"),
     ("history", "설정 이력", "전역 · 저장소 · 프로젝트 변경 내역"),
@@ -445,5 +448,14 @@ mod tests {
 
         let by_eval = filter_palette_items(&items, "모델 평가", 20);
         assert!(by_eval.iter().any(|i| i.id == "screen:model-eval"));
+
+        let by_dispatch = filter_palette_items(&items, "배차 담당", 20);
+        assert!(by_dispatch.iter().any(|i| i.id == "screen:dispatch"));
+
+        let by_deploy = filter_palette_items(&items, "배포 담당", 20);
+        assert!(by_deploy.iter().any(|i| i.id == "screen:deploy"));
+
+        let by_cleanup = filter_palette_items(&items, "청소부", 20);
+        assert!(by_cleanup.iter().any(|i| i.id == "screen:cleanup"));
     }
 }
