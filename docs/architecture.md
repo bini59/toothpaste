@@ -38,7 +38,7 @@ open (untagged)
 ```
 
 - **Milestones**: Subtasks flow `reviewed -> approving -> milestone -> done` with their milestone; milestone tickets (`ms:<parent>:<repo>`) begin in `collecting` and pause in `ms_hold` before opening the combined `milestone/<parent> -> staging` PR.
-- **Priority queue**: When `tp dispatch` allocates `max_active_runs` slots (default `3`), `conflict` runs first, then `rework`, then newly `queued` tickets.
+- **Priority queue**: When `tp dispatch` allocates `max_active_runs` slots (default `3`), `blocked` tickets release their slot while waiting for a reply. Available slots go to answered `blocked` tickets first (oldest reply first), then `conflict`, then `rework`, then newly `queued` tickets.
 
 ---
 
