@@ -39,7 +39,7 @@ import subprocess
 import tempfile
 
 from . import runner as R
-from . import devserver, stall, worktree_dev
+from . import devserver, jobs, stall, worktree_dev
 from .config_runtime import project_map
 from .effects import active_effects
 from .integrations.github import gh_json
@@ -216,6 +216,12 @@ def _busy(con, path: str, wt: dict) -> str | None:
     srv = _listening_in(os.path.realpath(path), worktree_dev.managed_pid(worktree_dev.record(con, path)))
     if srv:
         return f"워크트리에서 서버 실행 중: {srv[0]}"
+    if (eff := active_effects()) is None or not eff.deterministic:
+        active_jobs = jobs.active_jobs_in(path)
+        if active_jobs:
+            first = active_jobs[0]
+            label = first.get("name") or first.get("job_id")
+            return f"워크트리에서 백그라운드 작업 실행 중: {label} ({first['state']})"
     return None
 
 
