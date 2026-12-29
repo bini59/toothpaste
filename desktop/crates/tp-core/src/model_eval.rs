@@ -334,6 +334,22 @@ impl ModelEvalLiveEntry {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
+pub struct ModelEvalUnattributedBucket {
+    pub count: i64,
+    pub new_tokens: f64,
+    pub duration_s: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ModelEvalUnattributedSummary {
+    pub shared: ModelEvalUnattributedBucket,
+    pub integration: ModelEvalUnattributedBucket,
+    pub unknown: ModelEvalUnattributedBucket,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ModelEvalLiveResponse {
     pub role: ModelEvalRole,
     pub days: ModelEvalDays,
@@ -342,6 +358,7 @@ pub struct ModelEvalLiveResponse {
     pub formula: String,
     pub axes: Vec<ModelEvalAxis>,
     pub models: Vec<ModelEvalLiveEntry>,
+    pub unattributed: Option<ModelEvalUnattributedSummary>,
 }
 
 // ------------------------------------------------------------ Benchmark Models

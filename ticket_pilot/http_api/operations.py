@@ -157,6 +157,7 @@ def get_model_eval_live(req):
         with closing(db()) as con:
             con.execute("BEGIN")
             data = MEL.live_scorecard(con, role=role, days=raw_days)
+            con.commit()
     except ValueError as e:
         return req._send(400, {"error": str(e)})
     return req._send(200, data)
