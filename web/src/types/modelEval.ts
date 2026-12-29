@@ -38,6 +38,18 @@ export interface LiveModelRow {
   score: number | null;
 }
 
+interface LiveUnattributedBucket {
+  count: number;
+  new_tokens: number;
+  duration_s: number;
+}
+
+interface LiveUnattributedSummary {
+  shared: LiveUnattributedBucket;
+  integration: LiveUnattributedBucket;
+  unknown: LiveUnattributedBucket;
+}
+
 export interface LiveScorecardResponse {
   role: ModelEvalRole;
   days: number | "all";
@@ -46,6 +58,7 @@ export interface LiveScorecardResponse {
   formula: string;
   axes: ModelEvalAxis[];
   models: LiveModelRow[];
+  unattributed?: LiveUnattributedSummary;
 }
 
 interface BenchmarkSuiteCaseSummary {

@@ -262,7 +262,9 @@ class AgentStreamParserTest(unittest.TestCase):
         ]) + "\n", encoding="utf-8")
         err_reader = agent_stream.TurnStreamReader(err_log, "claude")
         err_events = err_reader.poll(eof=True)
-        self.assertEqual(err_reader.tools, [{"id": "t2", "name": "Bash", "status": "failed", "summary": "false"}])
+        self.assertEqual(err_reader.snapshot()["tools"], [{"id": "t2", "name": "Bash", "status": "failed", "summary": "false"}])
+        self.assertIsNotNone(err_reader.tools[0]["started_at"])
+        self.assertIsNotNone(err_reader.tools[0]["finished_at"])
         self.assertEqual(err_events[-1], {"type": "status", "phase": "error", "detail": "boom"})
 
     def test_codex_jsonl_stderr_fallback_and_session(self):
@@ -330,10 +332,12 @@ class AgentStreamParserTest(unittest.TestCase):
         err_reader = agent_stream.TurnStreamReader(err_only, "codex")
         err_events = err_reader.poll(eof=True)
         self.assertIn({"type": "status", "phase": "thinking", "detail": ""}, err_events)
-        self.assertEqual(err_reader.tools, [
+        self.assertEqual(err_reader.snapshot()["tools"], [
             {"id": "codex-err-1", "name": "command_execution", "status": "failed", "summary": "pytest tests/test_chat_stream.py"},
             {"id": "codex-err-2", "name": "context7", "status": "running", "summary": ""},
         ])
+        self.assertIsNotNone(err_reader.tools[0]["finished_at"])
+        self.assertIsNone(err_reader.tools[1]["finished_at"])
 
 
 class ChatStreamHTTPTest(unittest.TestCase):

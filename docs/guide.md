@@ -128,6 +128,8 @@ Docker로 바꾼 동안에는 호스트 설치용 `tp update`, `tp setup`, `tp m
   - `.log.json`에 `model`/`effort`가 비어 있는 실행은 수집 시점에 Codex `.log` 헤더(`model:`, `reasoning effort:`)와 세션 트랜스크립트(Codex 롤아웃, Claude `message.model`, Agy `PLANNER_RESPONSE.model`)에서 실제 실행 모델을 폴백으로 채웁니다. `none`처럼 유효 목록 밖의 노력도 값은 비우고(`NULL`), Claude는 `.log.json`이나 기존 기록이 계열 별칭(`opus`/`sonnet`/`fable`/`haiku`)일 때도 세션 `.jsonl`의 `message.model`(예: `claude-opus-5-5`)이 확인되면 실제 실행 버전 ID로 기록·백필합니다(세션 파일이 없으면 기존 별칭 유지). 그래서 실운영 비교와 벤치마크에서 버전별 성능이 섞이지 않고 분리돼 집계됩니다.
   - Claude 모델 목록은 로컬 `~/.claude/cache/model-catalog/*-cc.json`(`CLAUDE_CONFIG_DIR` 존중, `.badges.json` 제외, 최신 `fetchedAt` 기준)에서 버전별 모델(`main` 우선, 구버전 `overflow` 포함)과 기존 설정 하위 호환 별칭(`Opus (최신 · 5.5)` 등)을 읽어오며, 캐시가 없거나 손상되면 기본 별칭 목록으로 폴백합니다.
   - **작업** 종합 점수는 1회 통과(0.30)·자율성(0.20)·CI 통과(0.20)·속도(0.15)·토큰 효율(0.15) 가중 평균, **리뷰** 종합 점수는 정밀도(0.30)·검출률(0.30)·지적 밀도(0.15)·속도(0.10)·토큰 효율(0.15) 가중 평균으로 계산해요.
+  - 마일스톤(`ms:`) 티켓 자체는 작업 점수의 표본(`n`)에서 빼고, 마일스톤 반려와 수정 토큰·시간은 변경 파일과 리뷰 본문의 `file:line`을 기준으로 문제를 만든 하위 티켓(한 파일만 바꾼 하위 티켓, 또는 여러 하위 티켓이 바꾼 파일이면 문제 줄을 마지막으로 바꾼 하위 티켓)이나 새 문제·덜 고친 문제를 만든 마일스톤 수정 모델에 집계해요. 한 티켓에 지적이 여러 개여도 1회 통과 실패는 한 번만 세고, 책임 티켓이 여럿이면 마일스톤 수정 토큰·시간을 똑같이 나눠 더해요. 줄을 특정할 수 없는 **공동(`shared`)**, base 브랜치 충돌 같은 **통합 비용(`integration`)**, 경로가 없거나 연결할 수 없는 **미확인(`unknown`)**은 모델 점수에서 빼고 건수·토큰·시간을 API 응답(`unattributed`)에 따로 담아요. 책임 판정 결과는 DB에 저장해 재사용하므로 화면을 열 때마다 git을 다시 실행하지 않으며, 레포나 커밋이 없어도 미확인으로 안전하게 처리해요.
+  - 리뷰 지적이 없는 `blocked`(예: CI 러너 문제)는 1회 통과 실패로 세지 않아요.
 
 - **벤치마크 실행**:
   - 아직 실운영 기록이 없는 카탈로그 모델(`codex` / `claude` / `agy`)도 후보 칩으로 선택해 실행·비교할 수 있어요(**카탈로그 새로고침**으로 최신 목록을 다시 불러와요).
@@ -332,8 +334,9 @@ Notion 하위 티켓을 만들 때는 같은 작업 DB의 부모 키(`APP-1`, �
 - 배포 대기: staging에 들어감, 머지됨, 배포 중, 마일스톤에 합침.
 - 완료: 프로덕션에서 확인됨. 그 밖에 닫힘(배정 해제, 완료됨), 건너뜀, 미투입.
 
-동시에 일하는 티켓 수는 설정 `max_active_runs`(기본 3)까지이고, 이미 투입된 에이전트가 막히면 답장하거나 그만둘 때까지 자리를 차지합니다. 충돌 수정과 리뷰 수정이 새 티켓보다 먼저 자리를 받아요.
+동시에 일하는 티켓 수는 설정 `max_active_runs`(기본 3)까지이고, 막혀서 답장을 기다리는 티켓은 실행 슬롯을 반환합니다. 슬롯이 비면 답장이 도착한 막힘 티켓(먼저 답장한 순)이 가장 먼저 재개되고, 그다음 충돌 수정, 리뷰 수정, 새 티켓 순으로 자리를 받아요. 답장을 보냈는데 슬롯이 가득 차 있으면 **답장 보냄 · 재실행 대기** 상태로 유지되다가 빈 슬롯이 생길 때 자동으로 재개됩니다.
 에이전트가 `agent_max_min`(기본 240분), `agent_max_tool_calls`(기본 300회), `agent_max_tokens`(기본 40,000,000토큰) 중 하나를 넘기면 안전하게 중단되고 막힘이 됩니다(각 항목 `0` = 제한 없음).
+그 전에 정체 감지(`global.stall`: 기본 `enabled: true`, `idle_min: 10`, `tool_min: 8`, `repeat_count: 4`, 각 수치 `0` = 해당 규칙 비활성)가 무활동·단일 도구 장시간 실행·동일 명령 연속 반복·동일 오류 반복을 감지하면 강제 종료 없이 수신함·푸시 알림(`agent_stalled`, `action`)과 보드 카드·티켓 상세 경고 배너로 알려 줍니다. 같은 실행·유형에 대해서는 1회만 알리고, 새 활동이 관측되거나 실행이 종료·재시작되면 정체 경고 상태가 자동으로 해제됩니다. **설정 → 에이전트 → 투입**에서 임계치를 조정하거나 끌 수 있습니다.
 
 **여러 레포에 걸친 티켓**: 프로젝트에 레포가 여럿이면 티켓은 "레포 선택 필요"가 됩니다. 자동화가 확실한 경우에만 레포를
 고르고, 애매하면 사람이 보드 카드의 레포 선택에서 고릅니다(`tp assign <키> <레포>`). 한 티켓은 한 레포에서만 작업해요.
@@ -466,6 +469,13 @@ BLOCKED의 뜻, 답장, 그만두기.
 - **프로젝트 막힘**: 채팅 옆 **막힘 N**에서 프로젝트 보드의 막힘 티켓을 고르면 최신 막힘 지점으로 이동합니다. 작업 지시, 에이전트 질문, 답장, 실행 결과와 관련 PR·리뷰를 볼 수 있습니다. 설정 오류에는 관련 설정 링크가 표시됩니다.
   답장을 보낸 뒤 설정 오류가 생겨도 재실행 전까지 상세에서 **답장 취소**를 누를 수 있습니다. 상세를 열어 둔 사이 질문이 바뀌면 화면이 최신 기록을 다시 불러옵니다.
   막힌 항목이 모두 해소되면 탭이 사라집니다. 열려 있던 상세에서 이전 설정 오류와 작업 기록을 계속 읽을 수 있고 주소를 공유해 다시 열 수 있습니다.
+- **실행 중 관찰**: `투입됨`·`작업 중` 카드에는 실행 중인 에이전트·모델, 경과 시간, 최근 완료된 도구 호출 2건과 진행 중 1건, 최근 활동 시각 및 누적 tool calls가 표시됩니다(활성 실행이 있을 때만 `/api/runs/activity`를 3초마다 폴링하고 없으면 중단).
+  카드의 **상세/개입 열기**를 누르면 티켓 상세 화면(`#projects/<프로젝트>/blocked/<gid>`)에서 `/api/runs/stream` 실시간 스트림으로 도구 타임라인, 출력 및 stderr/로그를 확인할 수 있습니다.
+- **작업 중 개입**: 에이전트가 스스로 `BLOCKED`를 선언하기 전에도 보드 카드 또는 티켓 상세 화면 하단에서 개입할 수 있습니다.
+  - **일시정지** (`POST /api/tickets/pause`): 실행 프로세스만 중단하고 워크트리·브랜치·미커밋 변경을 유지한 채 `block_reason='paused'` 막힘 상태로 옮겨 실행 슬롯을 즉시 반환합니다.
+  - **추가 지시** (`POST /api/tickets/steer`): 진행 중인 에이전트를 중단하고 기존 세션 ID로 재개(`resume`)하거나, 재개가 불가능하면 워크트리 스냅샷과 `prompts/steer_brief.md`로 재실행합니다. 막힘/일시정지 상태에서는 답장 큐에 등록해 재개합니다.
+  - **이어서 실행** (`POST /api/tickets/resume`): `paused` 상태의 티켓에 기본 재개 지시(또는 메모)를 남겨 우선 재개합니다.
+  - **에이전트 교체** (`POST /api/tickets/switch-agent`): 도구(`claude`/`codex`/`agy`)·모델·effort와 인계 메모를 지정해 `runs.agent_json`에 `manual: true`로 저장하고(레포 기본 에이전트 설정보다 우선), 워크트리 스냅샷과 `prompts/handoff_brief.md`로 새 에이전트를 실행합니다.
 
 ## deploy · 배포
 배포 방식 4가지, 배포 열차, 프로덕션 확인과 완료 처리.
@@ -605,6 +615,13 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
   레포의 dev 서버 명령에 `{port}`를 넣거나 스크립트에서 `PORT` 환경변수를 읽으세요.
   `tp dev status --worktree .`으로 상태를 확인하고, `tp screenshot --url <출력된 URL> --repo . --out shot.png`로 캡처한 뒤
   `tp dev stop --worktree .`으로 종료해요. 티켓 worktree를 자동으로 정리할 때도 tp가 띄운 서버를 함께 꺼요.
+- **백그라운드 작업 및 공유 자원 잠금 (`tp job`)**: 여러 티켓 에이전트가 E2E 테스트, 빌드, DB 작업 등 공유 자원을 동시에 쓸 때는 `ps`/`pgrep`/`sleep`으로 서로 감시하지 말고 `tp job`으로 직렬화해요.
+  - `tp job run [--name <name>] [--lock <key>] [--wait-lock <sec>] [--timeout <sec>] [--cwd <dir>] [--json] -- <cmd...>`: 별도 세션으로 백그라운드 실행하고 즉시 메타(`job_id`, `name`, `pid`, `lock`, `log_path`, `state`: `waiting_lock | running`)를 출력해요. `--lock`은 `data/jobs/locks/<slug>.lock`에 OS `fcntl.flock(LOCK_EX)`를 잡아 선행 프로세스가 비정상 종료해도 락이 즉시 해제돼요(`--wait-lock`·`--timeout` 초과 시 종료 코드 `124`).
+  - `tp job wait <id|name> [--timeout <sec>] [--tail <N>]`: 종료까지 대기하고 대상 프로세스의 exit code를 그대로 반환해요(`--tail` 지정 시 마지막 N줄 로그 출력).
+  - `tp job logs <id|name> [--tail <N>] [--follow]`: stdout/stderr 통합 로그를 조회하거나 실시간 추적해요.
+  - `tp job status [id|name] [--all] [--json]`: 실행 중·락 대기 중·최근 종료 job 목록(ID, 이름, 상태, 락, 경과 시간, exit code, cwd) 또는 단일 job 상세를 조회해요.
+  - `tp job stop <id|name>`: 프로세스 그룹에 `SIGTERM` → 5초 유예 후 `SIGKILL`로 종료해요.
+  - `ASANA_PAT` 등 민감 환경변수는 제거해 실행하고, 완료 후 24시간 지난 메타·로그는 자동 정리되며, 워크트리 정리(`tp cleanup`) 시 해당 경로에서 실행 중·락 대기 중인 job이 있으면 삭제를 보류해요.
 - **채팅 에이전트**: 레포 checkout은 읽기 전용입니다. 실험은 /tmp clone에서. 티켓과 마일스톤을 만들어 달라고 하면 `tp ticket create`와 `tp milestone create`만 사용합니다(`tp asana create`, `tp notion create`, `gh issue create`, 외부 MCP 도구 사용 금지; 일반 문서 작성은 허용).
 - **티켓·마일스톤 생성 경로**: 채팅·티켓 에이전트(`TP_AGENT` 설정 시)에서는 `tp asana create`와 `tp notion create`가 차단됩니다. 기존 티켓 편집(`tp asana comment|update|tag`, `tp notion update|status|tag|comment`)은 유지됩니다. 정원사 자동화(`auto-gardener`)만 `tp ticket create`를 사용할 수 있으며 다른 `auto-*` 자동화와 직접 Asana/Notion 수정은 계속 차단됩니다.
 - 기존 Notion 티켓은 프로젝트에 연결된 DB에서 `tp notion`으로 편집하고 댓글을 답니다. 명령 예시는 `tp guide ticket`에 있어요.

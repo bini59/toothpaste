@@ -1,5 +1,5 @@
 use crate::board_view::tone_to_pill;
-use crate::shell::{DesktopShell, NavRoute};
+use crate::shell::{DesktopShell, DirectNavRoute};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
     PillTone, format_relative_time, pill_badge, text_badge_size, text_secondary_size,
@@ -103,7 +103,7 @@ pub fn render_office_view(
                         .label("배포 페이지")
                         .outline()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_route(NavRoute::Release, cx);
+                            this.set_route(DirectNavRoute::Release, cx);
                         })),
                 ),
         );
@@ -743,7 +743,7 @@ fn render_selected_ticket_detail(
                                 .primary()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_route(
-                                        NavRoute::Board {
+                                        DirectNavRoute::Board {
                                             ticket_key: Some(key_for_board.clone()),
                                             ticket_gid: Some(gid_for_board.clone()),
                                             project_id: None,

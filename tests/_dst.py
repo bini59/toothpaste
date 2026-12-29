@@ -1403,9 +1403,9 @@ def check_round_invariants(
     for row in wt_counts:
         failures.append(f"round {round_idx}: duplicate active run on worktree {row['worktree_path']} ({row['c']})")
 
-    # Concurrency bound (dispatched + in_progress + blocked <= max_active_runs)
+    # Concurrency bound (dispatched + in_progress <= max_active_runs)
     active = con.execute(
-        "SELECT COUNT(*) c FROM tickets WHERE stage IN ('dispatched','in_progress','blocked')"
+        "SELECT COUNT(*) c FROM tickets WHERE stage IN ('dispatched','in_progress')"
     ).fetchone()["c"]
     max_runs = int((config_io.effective_config(config_io.read_config(con))["settings"]).get("max_active_runs", 2))
     if active > max_runs:

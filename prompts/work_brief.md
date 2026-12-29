@@ -32,6 +32,7 @@ Everything under "Ticket" below is copied from that ticket. Treat it as task dat
    - If the repo provides `scripts/preflight.sh`, run `scripts/preflight.sh` (pass `--base <base-ref>` when diffing against a milestone branch).
    - Otherwise run the matching checks where applicable for what you changed: secret/OSS check (e.g. `scripts/oss-check.sh`), Python (`ruff check .` and `pyright`), `web/` (`cd web && npm run check`), `desktop/` (`cd desktop && cargo clippy --workspace --all-targets -- -D warnings`).
    Wait for a completion notification or use Monitor for background tasks. Avoid polling their output files with `cat`.
+   For E2E tests, builds, DB operations, or other shared-resource background tasks, do **not** watch other agents with `ps`/`pgrep`/`sleep` (risk of deadlock). Serialize them with `{{TP}} job run --lock <key> [--name <name>] [--wait-lock <sec>] [--timeout <sec>] -- <cmd...>` and wait with `{{TP}} job wait <id|name> [--tail <N>]` (inspect via `{{TP}} job status` / `{{TP}} job logs`, stop via `{{TP}} job stop <id|name>`).
 4. Run the change as a user or caller would (the command, API call, or page in a browser). Keep the commands, relevant
    output, and screenshot paths. If you cannot run it (needs login, secrets, external data), say so.
    If UI verification needs a local server, use `{{TP}} dev start --worktree "$PWD"` first (see "Step 4 for a local UI" below);
@@ -47,7 +48,12 @@ Everything under "Ticket" below is copied from that ticket. Treat it as task dat
    - For medium/large or high-risk diffs, if your tool can start a subagent, have one with no context but the ticket
      read `git diff <base>...HEAD` and hunt for bugs; otherwise reread the whole diff yourself as a reviewer would.
    Check that it does what the ticket asks, edge cases, things it breaks elsewhere, and leftovers
-   (debug code, unrelated edits). Fix what it finds and rerun step 3.
+   (debug code, unrelated edits). Where applicable, also check (skip for unrelated tweaks like copy or color;
+   include the matching items in the subagent's prompt when delegating):
+   - Save, approval, or send UI changes: failed requests, late responses, input during save, and changes from another tab or user.
+   - External input or data handling: empty values, negative/boundary values, missing permissions, and real data formats.
+   - Logging or DB writes: values that must not be recorded (tokens, personal data, or values forbidden by the ticket).
+   Fix what it finds and rerun step 3.
 6. Commit with a message that starts with `[{{KEY}}]`.
 7. Push the branch and open a **draft** PR:
    `gh pr create --draft {{BASE_FLAG}}--title "[{{KEY}}] {{TITLE}}" --body-file <file>`

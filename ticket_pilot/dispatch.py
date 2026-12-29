@@ -157,7 +157,7 @@ def _worktree_for(con, t, repo, name, base, existing):
 
 def _dispatch(con, dry_run, log, only):
     st = settings()
-    active = con.execute("SELECT count(*) c FROM tickets WHERE stage IN ('dispatched','in_progress','blocked')").fetchone()["c"]
+    active = con.execute("SELECT count(*) c FROM tickets WHERE stage IN ('dispatched','in_progress')").fetchone()["c"]
     slots = max(0, st["max_active_runs"] - active)
     if only:
         found = find_ticket_row(con, only)
@@ -169,13 +169,28 @@ def _dispatch(con, dry_run, log, only):
         params = ()
     cands = con.execute("SELECT * FROM tickets WHERE stage IN ('conflict','rework','queued') AND milestone_error IS NULL"
                         + where + " ORDER BY stage='queued', due_on IS NULL, due_on", params).fetchall()
-    log(f"dispatch: active={active} slots={slots} conflict={sum(t['stage'] == 'conflict' for t in cands)} "
-        f"rework={sum(t['stage'] == 'rework' for t in cands)} "
-        f"queued={sum(t['stage'] == 'queued' for t in cands)}")
     done = []
     existing = None
-    answered = con.execute("SELECT * FROM tickets WHERE stage='blocked' AND reply IS NOT NULL AND milestone_error IS NULL"
-                           + where, params).fetchall()
+    answered = con.execute(
+        "SELECT * FROM tickets WHERE stage='blocked' AND reply IS NOT NULL AND milestone_error IS NULL"
+        + where + """
+        ORDER BY COALESCE(
+            (SELECT MAX(e.ts) FROM events e WHERE e.ticket_gid = tickets.gid AND e.kind = 'reply'),
+            (SELECT MAX(r.updated_at) FROM runs r WHERE r.ticket_gid = tickets.gid),
+            first_seen,
+            ''
+        ) ASC,
+        COALESCE(
+            (SELECT MAX(e.id) FROM events e WHERE e.ticket_gid = tickets.gid AND e.kind = 'reply'),
+            0
+        ) ASC,
+        gid ASC""",
+        params,
+    ).fetchall()
+    log(f"dispatch: active={active} slots={slots} answered={len(answered)} "
+        f"conflict={sum(t['stage'] == 'conflict' for t in cands)} "
+        f"rework={sum(t['stage'] == 'rework' for t in cands)} "
+        f"queued={sum(t['stage'] == 'queued' for t in cands)}")
     # no agent starts without tp's own GitHub token (TP-112); escalation to the owner and triage still run.
     # The error event is written once per disconnect, not every precheck.
     gh_ok = dry_run or github_token() is not None
@@ -191,12 +206,18 @@ def _dispatch(con, dry_run, log, only):
     def retry_error(t):
         return notion_tickets.retry_error(con, t) or resume_staging_error(con, t)
 
-    # answered BLOCKED tickets already hold a slot, so they go before the slot limit
+    # answered BLOCKED tickets take highest priority when slots are available
     for t in answered if gh_ok else ():
+        if not slots:
+            break
         if err := retry_error(t):
             log(f"{t['key']}: {err}")
-        elif review.unblock(con, t, dry_run=dry_run, log=log):
+            continue
+        if review.unblock(con, t, dry_run=dry_run, log=log):
             done.append(t["key"])
+            slots -= 1
+        elif dry_run:
+            slots -= 1
     # rework past the round cap goes to the owner instead of the agent; that needs no slot
     def cap_of(t):
         r = latest_run(con, t["gid"])
@@ -292,7 +313,8 @@ def _dispatch(con, dry_run, log, only):
                 setup, prep = prepare_worktree(repo["repo"], repo["path"], wt["path"])
                 description = R.describe(launch_agent)
                 handle = R.launch(wt["path"], brief, name, setup=setup, repo_path=repo["path"], agent=launch_agent,
-                                  capture_final=True, repo=repo["repo"], wake_targets=("review",))
+                                  capture_final=True, repo=repo["repo"], wake_targets=("review",),
+                                  stream_events=True, split_stderr=True)
         except notion.NotionError as e:
             event(con, "error", f"{t['key']}: {e}", t["gid"])
             con.commit()

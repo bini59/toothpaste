@@ -28,7 +28,7 @@ from ..domain import (
     sql_check_in,
 )
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # TP-91 project tables (also what _migrate_projects recreates). project_map: derived from config_projects (load_map);
 # project_gid links tickets to repos: Asana gid or notion:<tp project id>, otherwise NULL.
@@ -597,6 +597,15 @@ CREATE TABLE IF NOT EXISTS model_eval_results (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS model_eval_results_run ON model_eval_results(run_id, id);
+CREATE TABLE IF NOT EXISTS milestone_review_attributions (
+  review_id INTEGER PRIMARY KEY REFERENCES reviews(id) ON DELETE CASCADE,
+  ms_ticket_gid TEXT NOT NULL,
+  head_sha TEXT NOT NULL DEFAULT '',
+  attributions_json TEXT NOT NULL DEFAULT '[]',
+  algo_version INTEGER NOT NULL DEFAULT 1,
+  computed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS milestone_review_attributions_ms ON milestone_review_attributions(ms_ticket_gid);
 """
 
 SCHEMA = (

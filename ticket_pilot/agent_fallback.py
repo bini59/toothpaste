@@ -85,6 +85,17 @@ def parse_pinned_agent(raw: object) -> dict[str, Any] | None:
     return norm
 
 
+def is_manual_pinned_agent(raw: object) -> bool:
+    """Return True when runs.agent_json was explicitly set by a manual agent switch."""
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    try:
+        parsed: Any = json.loads(raw)
+    except ValueError:
+        return False
+    return isinstance(parsed, Mapping) and bool(cast(Mapping[str, Any], parsed).get("manual"))
+
+
 def _now_utc(now_dt: datetime | None = None) -> datetime:
     if now_dt is not None:
         return now_dt.astimezone(timezone.utc) if now_dt.tzinfo else now_dt.replace(tzinfo=timezone.utc)

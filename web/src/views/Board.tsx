@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { projectHref } from "../app/navigation";
 import { getActiveProfile, profileScopeKey } from "../app/profiles";
+import { ACTIVE_RUN_STAGES, useRunsActivity } from "../app/runActivity";
 import { Button, Card } from "../ui";
 import { Select } from "../components/Select";
 import { TicketCard, MilestoneCard } from "../components/TicketCard";
@@ -14,6 +15,8 @@ export interface BoardActions {
   onOverride: (gid: string, reason: string) => void;
   onReply: (gid: string, text: string) => void;
   onDrop: (gid: string) => void;
+  onPause?: (gid: string) => void;
+  onResume?: (gid: string) => void;
 }
 interface Props extends BoardActions {
   s: State;
@@ -38,6 +41,8 @@ export function Board({ s, I, project, projects, ...actions }: Props) {
   const sel = proj && projs.includes(proj) ? proj : ""; // a saved project that no longer has tickets falls back to 전체
   const mine = (t: Ticket) => (project ? inProject(s, I, t, project) : !sel || projOf(t) === sel);
   const tickets = s.tickets.filter((t) => mine(t) && onBoard(t));
+  const hasActiveRun = tickets.some((t) => ACTIVE_RUN_STAGES.includes(t.stage));
+  const runActivities = useRunsActivity(hasActiveRun);
   const hidden = s.tickets.filter((t) => mine(t) && !onBoard(t) && t.stage !== "open" && !t.completed).length;
   const tagged = groupBoardTickets(s, tickets.filter((t) => t.stage !== "open"));
   const inc = groupBoardTickets(s, openTickets(s).filter((t) => mine(t) && onBoard(t)));
@@ -68,7 +73,19 @@ export function Board({ s, I, project, projects, ...actions }: Props) {
                   it.kind === "milestone" ? (
                     <MilestoneCard key={it.key} group={it.group} />
                   ) : (
-                    <TicketCard key={it.key} t={it.ticket} s={s} I={I} projects={projects} repoBadge={!!project} {...actions} />
+                    <TicketCard
+                      key={it.key}
+                      t={it.ticket}
+                      s={s}
+                      I={I}
+                      projects={projects}
+                      repoBadge={!!project}
+                      activity={(() => {
+                        const r = (I.runBy[it.ticket.gid] || []).at(-1);
+                        return r ? (runActivities?.[String(r.id)] ?? null) : null;
+                      })()}
+                      {...actions}
+                    />
                   ),
                 )
               ) : (
