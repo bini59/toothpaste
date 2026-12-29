@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { ExternalMilestoneSubtask, OtherSubtasksConflict } from "../api";
+import { ACTIVE_RUN_STAGES, useRunsActivity } from "../app/runActivity";
 import { Badge, Button, Card } from "../ui";
 import { ConfirmButton } from "../components/ConfirmButton";
 import { DevServerPanel } from "../components/DevServer";
@@ -292,12 +293,30 @@ export function navigateMilestoneBack(
 
 function Detail({ m, ...p }: Props & { m: Milestone }) {
   const { s, I } = p;
+  const hasActiveSubtask = m.subtasks.some((t) => ACTIVE_RUN_STAGES.includes(t.stage));
+  const runActivities = useRunsActivity(hasActiveSubtask);
   const canGoBack = Boolean(p.canGoBack);
   const branch = "milestone/" + (m.gid.startsWith("gh:") ? m.gid.replace(/[:/#]/g, "-").replaceAll("..", "+") : m.gid.replace(/^notion:/, ""));
-  const card = (t: Milestone["subtasks"][number]) => (
-    <TicketCard key={t.gid} t={t} s={s} I={I} projects={p.projects} onAssign={p.onAssign} onSkip={p.onSkip} onApprove={p.onApprove}
-      onOverride={p.onOverride} onReply={p.onReply} onDrop={p.onDrop} inMilestoneView />
-  );
+  const card = (t: Milestone["subtasks"][number]) => {
+    const r = (I.runBy[t.gid] || []).at(-1);
+    return (
+      <TicketCard
+        key={t.gid}
+        t={t}
+        s={s}
+        I={I}
+        projects={p.projects}
+        onAssign={p.onAssign}
+        onSkip={p.onSkip}
+        onApprove={p.onApprove}
+        onOverride={p.onOverride}
+        onReply={p.onReply}
+        onDrop={p.onDrop}
+        inMilestoneView
+        activity={r ? (runActivities?.[String(r.id)] ?? null) : null}
+      />
+    );
+  };
   return (
     <>
       {canGoBack ? (

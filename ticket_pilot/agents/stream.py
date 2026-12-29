@@ -4,12 +4,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 TEXT_LIMIT = 200_000
 LOG_LIMIT = 4000
 MAX_TOOLS = 100
+SEEN_TOOL_IDS_LIMIT = 2000
 SUMMARY_LIMIT = 140
 INPUT_JSON_BUF_LIMIT = 4096
 
@@ -124,20 +127,34 @@ class _LineTailer:
 class TurnStreamReader:
     """Incrementally parse one running chat turn's stdout/JSONL stream and stderr tail."""
 
-    def __init__(self, log: Path, agent: str | None) -> None:
+    def __init__(
+        self,
+        log: Path,
+        agent: str | None,
+        *,
+        include_timestamps: bool = False,
+        use_mtime: bool = False,
+    ) -> None:
         self.log_path = log
         self.agent = agent or ""
         self.stream_path = Path(f"{log}.stream.jsonl") if self.agent == "agy" else log
         self._stream_tailer = _LineTailer(self.stream_path)
         self._err_tailer = _LineTailer(Path(f"{log}.err"))
+        self._include_timestamps = include_timestamps
+        self._use_mtime = use_mtime
+        self._polled = False
+        self._event_ts: float | None = None
 
         self.text = ""
         self.tools: list[dict] = []
         self.log = ""
         self.final_text = ""
+        self.total_tool_calls = 0
+        self.last_event_at: float | None = None
         self._saw_json = False
 
         self._tool_index: dict[str, int] = {}
+        self._seen_tool_ids: OrderedDict[str, None] = OrderedDict()
         self._agy_step_len: dict[int, int] = {}
         self._agy_thoughts: set[int] = set()
 
@@ -153,11 +170,39 @@ class TurnStreamReader:
         self._codex_stderr_exec_pending = False
         self._codex_stderr_seq = 0
 
+    def _file_mtime(self) -> float | None:
+        mtimes: list[float] = []
+        for path in (self.stream_path, Path(f"{self.log_path}.err")):
+            try:
+                mtimes.append(os.path.getmtime(path))
+            except OSError:
+                continue
+        return max(mtimes) if mtimes else None
+
+    def _tool_payload(self, entry: dict) -> dict:
+        if self._include_timestamps:
+            return dict(entry)
+        return {
+            "id": entry["id"],
+            "name": entry["name"],
+            "status": entry["status"],
+            "summary": entry["summary"],
+        }
+
     def snapshot(self) -> dict[str, Any]:
+        return {
+            "text": self.text,
+            "tools": [self._tool_payload(t) for t in self.tools],
+            "log": self.log,
+        }
+
+    def activity_snapshot(self) -> dict[str, Any]:
         return {
             "text": self.text,
             "tools": [dict(t) for t in self.tools],
             "log": self.log,
+            "total_tool_calls": self.total_tool_calls,
+            "last_event_at": self.last_event_at,
         }
 
     def _emit_delta(self, delta: str, events: list[dict]) -> None:
@@ -167,28 +212,54 @@ class TurnStreamReader:
         events.append({"type": "delta", "text": delta})
 
     def _upsert_tool(self, tid: str, name: str, status: str, summary: str, events: list[dict]) -> None:
-        entry = {"id": tid, "name": name or "tool", "status": status, "summary": summary}
+        ts = self._event_ts if self._event_ts is not None else time.time()
         idx = self._tool_index.get(tid)
         if idx is not None:
             existing = self.tools[idx]
+            finished_at = existing.get("finished_at")
+            if status in ("completed", "failed") and finished_at is None:
+                finished_at = ts
+            elif status == "running":
+                finished_at = None
             merged = {
                 "id": tid,
                 "name": name or existing["name"],
                 "status": status,
                 "summary": summary if summary else existing["summary"],
+                "started_at": existing.get("started_at"),
+                "finished_at": finished_at,
             }
-            if merged == existing:
+            if (
+                merged["name"] == existing["name"]
+                and merged["status"] == existing["status"]
+                and merged["summary"] == existing["summary"]
+            ):
                 return
             self.tools[idx] = merged
-            events.append({"type": "tool", **merged})
+            events.append({"type": "tool", **self._tool_payload(merged)})
             return
+        entry = {
+            "id": tid,
+            "name": name or "tool",
+            "status": status,
+            "summary": summary,
+            "started_at": ts,
+            "finished_at": ts if status in ("completed", "failed") else None,
+        }
         if len(self.tools) >= MAX_TOOLS:
             dropped = self.tools.pop(0)
             self._tool_index.pop(dropped["id"], None)
             self._tool_index = {t["id"]: i for i, t in enumerate(self.tools)}
         self._tool_index[tid] = len(self.tools)
         self.tools.append(entry)
-        events.append({"type": "tool", **entry})
+        if tid in self._seen_tool_ids:
+            self._seen_tool_ids.move_to_end(tid)
+        else:
+            self._seen_tool_ids[tid] = None
+            self.total_tool_calls += 1
+            while len(self._seen_tool_ids) > SEEN_TOOL_IDS_LIMIT:
+                self._seen_tool_ids.popitem(last=False)
+        events.append({"type": "tool", **self._tool_payload(entry)})
 
     def _finish_running_tools(self, status: str, events: list[dict]) -> None:
         for t in list(self.tools):
@@ -196,6 +267,13 @@ class TurnStreamReader:
                 self._upsert_tool(t["id"], t["name"], status, t["summary"], events)
 
     def poll(self, *, eof: bool = False) -> list[dict[str, Any]]:
+        is_initial = not self._polled
+        self._polled = True
+        mtime = self._file_mtime()
+        if (is_initial or self._use_mtime) and mtime is not None:
+            self._event_ts = mtime
+        else:
+            self._event_ts = time.time()
         events: list[dict] = []
         for line in self._stream_tailer.read_lines(eof=eof):
             self._handle_stream_line(line, events)
@@ -207,6 +285,10 @@ class TurnStreamReader:
             if self.agent == "codex" and not self._codex_json_tools:
                 for line in err_lines:
                     self._parse_codex_stderr(line, events)
+        if events:
+            self.last_event_at = self._event_ts
+        elif is_initial and self.last_event_at is None and mtime is not None:
+            self.last_event_at = mtime
         return events
 
     def _handle_stream_line(self, line: str, events: list[dict]) -> None:
@@ -556,12 +638,14 @@ class TurnStreamReader:
                 return
 
 
-def extract_final_text(log: Path, agent: str | None) -> str:
+def extract_final_text(log: Path, agent: str | None, *, plain_fallback: bool = True) -> str:
     """Extract clean assistant response text from a stream-json log, or fall back to plain text."""
     reader = TurnStreamReader(log, agent)
     reader.poll(eof=True)
     if reader._saw_json:
         return (reader.final_text or reader.text).strip()
+    if not plain_fallback:
+        return ""
     try:
         return log.read_text(errors="replace").strip()
     except OSError:

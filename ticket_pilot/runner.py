@@ -19,7 +19,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import uuid
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -369,7 +371,7 @@ def _raw_launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_
     write_exit = 'printf "%s\\n" "$code" > "$TP_EXIT.tmp" && mv -f "$TP_EXIT.tmp" "$TP_EXIT"'
     invoke = f'"$@" < "$TP_PROMPT"; code=$?; {write_exit}'
     final_env = {}
-    if capture_final and a["tool"] == "claude" and not compact:
+    if capture_final and a["tool"] == "claude" and not compact and not a["stream_events"]:
         invoke = f'"$@" < "$TP_PROMPT" > "$TP_FINAL_ANSWER"; code=$?; cat "$TP_FINAL_ANSWER"; {write_exit}'
         final_env["TP_FINAL_ANSWER"] = f"{log}.last"
     gardener_preamble = 'export TP_GARDENER_HANDLE="$$ $TP_GARDENER_LOG"; ' if tag == "auto-gardener" else ""
@@ -766,13 +768,52 @@ def _read_meta(log: Path) -> dict:
         return {}
 
 
-def open_stream(handle: str | None) -> agent_stream.TurnStreamReader | None:
+ACTIVITY_CACHE_MAX = 32
+_activity_lock = threading.Lock()
+_FileSig = tuple[int, int, int]
+_ActivityEntry = tuple[tuple[str, _FileSig, _FileSig, str], agent_stream.TurnStreamReader, threading.Lock]
+_activity_cache: OrderedDict[str, _ActivityEntry] = OrderedDict()
+
+
+def _file_sig(path: Path) -> _FileSig:
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return (-1, -1, -1)
+
+
+def _can_reuse_file(prev: _FileSig, cur: _FileSig) -> bool:
+    if prev == cur:
+        return True
+    if prev[0] == -1:
+        # File did not exist previously; safe to tail incrementally from offset 0.
+        return True
+    # File existed before: require same inode and non-shrinking size.
+    return cur[0] == prev[0] and cur[1] >= prev[1]
+
+
+def _empty_activity(running_state: bool = False, meta: dict | None = None) -> dict[str, Any]:
+    m = meta or {}
+    return {
+        "running": running_state,
+        "agent": m.get("agent") or "",
+        "model": m.get("model"),
+        "started_at": m.get("started"),
+        "last_event_at": None,
+        "tool_count": 0,
+        "current_tool": None,
+        "recent_tools": [],
+    }
+
+
+def open_stream(handle: str | None, *, include_timestamps: bool = False) -> agent_stream.TurnStreamReader | None:
     """Create an incremental stream parser for a launched turn handle."""
     _, log = _parts(handle)
     if not log:
         return None
     meta = _read_meta(log)
-    return agent_stream.TurnStreamReader(log, meta.get("agent"))
+    return agent_stream.TurnStreamReader(log, meta.get("agent"), include_timestamps=include_timestamps)
 
 
 def stream_snapshot(handle: str | None) -> dict[str, Any]:
@@ -784,10 +825,69 @@ def stream_snapshot(handle: str | None) -> dict[str, Any]:
     return reader.snapshot()
 
 
+def run_activity_summary(handle: str | None) -> dict[str, Any]:
+    """Incrementally parse a run's stream/stderr log via a bounded LRU cache keyed by file stat."""
+    _, log = _parts(handle)
+    if not log:
+        return _empty_activity()
+    meta = _read_meta(log)
+    agent = str(meta.get("agent") or "")
+    stream_path = Path(f"{log}.stream.jsonl") if agent == "agy" else log
+    err_path = Path(f"{log}.err")
+    s_sig = _file_sig(stream_path)
+    e_sig = _file_sig(err_path)
+    sig = (str(stream_path), s_sig, e_sig, agent)
+    cache_key = str(log)
+    with _activity_lock:
+        cached = _activity_cache.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            _activity_cache.move_to_end(cache_key)
+            _, reader, entry_lock = cached
+            needs_poll = False
+        else:
+            if (
+                cached is not None
+                and cached[0][0] == sig[0]
+                and cached[0][3] == agent
+                and _can_reuse_file(cached[0][1], s_sig)
+                and _can_reuse_file(cached[0][2], e_sig)
+            ):
+                reader = cached[1]
+                entry_lock = cached[2]
+            else:
+                reader = agent_stream.TurnStreamReader(log, agent, include_timestamps=True, use_mtime=True)
+                entry_lock = threading.Lock()
+            _activity_cache[cache_key] = (sig, reader, entry_lock)
+            _activity_cache.move_to_end(cache_key)
+            while len(_activity_cache) > ACTIVITY_CACHE_MAX:
+                _activity_cache.popitem(last=False)
+            needs_poll = True
+    # Perform disk I/O outside the global cache lock, serialized only per-reader.
+    with entry_lock:
+        if needs_poll:
+            reader.poll(eof=False)
+        tools = [dict(t) for t in reader.tools]
+        tool_count = reader.total_tool_calls
+        last_event_at = reader.last_event_at
+    current_tool = next((t for t in reversed(tools) if t["status"] == "running"), None)
+    recent_tools = [t for t in tools if t["status"] in ("completed", "failed")][-2:]
+    return {
+        "running": running(handle),
+        "agent": agent,
+        "model": meta.get("model"),
+        "started_at": meta.get("started"),
+        "last_event_at": last_event_at,
+        "tool_count": tool_count,
+        "current_tool": current_tool,
+        "recent_tools": recent_tools,
+    }
+
+
 def _raw_last_message(handle: str | None, limit: int = 4000, *, final_only: bool = False, end: float | None = None) -> str:
     """Read the agent's final message, keeping the end where the question usually is.
 
-    With final_only, use the dedicated output file or the session's assistant text within the execution window.
+    With final_only, prefer the dedicated output file (.last), then stream-json output when enabled,
+    then the session transcript within the execution window.
     """
     _, log = _parts(handle)
     if not log:
@@ -795,7 +895,7 @@ def _raw_last_message(handle: str | None, limit: int = 4000, *, final_only: bool
     meta = _read_meta(log)
     final = Path(f"{log}.last")
     for f in (final,) if final_only else (final, log):
-        if f == log and meta.get("stream_events") and meta.get("agent") in ("claude", "codex"):
+        if f == log and meta.get("stream_events") and meta.get("agent") in ("claude", "codex", "agy"):
             text = agent_stream.extract_final_text(log, meta.get("agent"))
         else:
             try:
@@ -804,6 +904,10 @@ def _raw_last_message(handle: str | None, limit: int = 4000, *, final_only: bool
                 continue
             if f == log:
                 text = agent_output(text).strip()
+        if text:
+            return text if len(text) <= limit else "…" + text[-limit:]
+    if final_only and meta.get("stream_events") and meta.get("agent") in ("claude", "codex", "agy"):
+        text = agent_stream.extract_final_text(log, meta.get("agent"), plain_fallback=False)
         if text:
             return text if len(text) <= limit else "…" + text[-limit:]
     if final_only:

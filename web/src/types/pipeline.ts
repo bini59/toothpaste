@@ -29,6 +29,26 @@ export type Stage =
 
 type RunState = "active" | "finished" | "abandoned";
 type RunOrigin = "dispatch" | "adopt" | "milestone";
+export type RunToolStatus = "running" | "completed" | "failed";
+export interface RunTool {
+  id: string;
+  name: string;
+  status: RunToolStatus;
+  summary: string;
+  started_at?: number | null;
+  finished_at?: number | null;
+}
+export interface RunActivitySummary {
+  running: boolean;
+  agent: string;
+  model?: string | null;
+  started_at: number | null;
+  last_event_at: number | null;
+  tool_count: number;
+  current_tool: RunTool | null;
+  recent_tools: RunTool[];
+}
+export type RunsActivityMap = Record<string, RunActivitySummary>;
 type WorkspaceStatus = "todo" | "in-progress" | "in-review" | "completed";
 type BlockReason = "blocked" | "violation" | "agent_exit" | "agent_timeout" | "agent_limit" | "rework_cap" | "check_fail";
 type PRState = "OPEN" | "MERGED" | "CLOSED";

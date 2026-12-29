@@ -79,6 +79,8 @@ ROUTES = {
         "/api/global-chat/file": Route(global_chat.get_file, Query.REQUIRED),
         "/api/state": Route(tickets.get_state),
         "/api/stream": Route(stream.get_stream),
+        "/api/runs/activity": Route(tickets.get_runs_activity, Query.OPTIONAL),
+        "/api/runs/stream": Route(tickets.get_run_stream, Query.REQUIRED),
         "/api/tickets/history": Route(tickets.get_history, Query.OPTIONAL),
         "/api/reviews": Route(tickets.get_reviews),
         "/api/check-log": Route(tickets.get_check_log, Query.REQUIRED),
