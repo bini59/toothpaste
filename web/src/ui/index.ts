@@ -5,5 +5,5 @@ export { cn } from "./cn";
 export { Header, type BreadcrumbItem } from "./Header";
 export { Input } from "./Input";
 export { SegmentedControl, type SegmentedOption } from "./SegmentedControl";
-export { Sidebar, type SidebarEntry, type SidebarItem } from "./Sidebar";
+export { Sidebar, type SidebarEntry, type SidebarItem, type SidebarMore } from "./Sidebar";
 export { Switch } from "./Switch";

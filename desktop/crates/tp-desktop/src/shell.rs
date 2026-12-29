@@ -442,8 +442,10 @@ impl NavRoute {
 
     pub fn more_menu_active_label(&self) -> Option<&'static str> {
         match self {
+            Self::Milestones { .. } => Some("마일스톤"),
             Self::Gardener => Some("정원사"),
             Self::Office => Some("작업실"),
+            Self::Monitoring(MonitoringSection::ModelEval) => None,
             Self::Monitoring(_) => Some("모니터링"),
             Self::Help => Some("도움말"),
             Self::Start => Some("시작하기"),
@@ -453,7 +455,6 @@ impl NavRoute {
             | Self::Board { .. }
             | Self::Tickets
             | Self::Blocked { .. }
-            | Self::Milestones { .. }
             | Self::Release
             | Self::Automations
             | Self::Project { .. }
@@ -13397,22 +13398,6 @@ impl DesktopShell {
                         }),
                     ))
                     .child(sidebar_nav_item(
-                        "nav-milestones",
-                        IconName::Network,
-                        "마일스톤",
-                        matches!(self.route, NavRoute::Milestones { .. }),
-                        None,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_route(
-                                DirectNavRoute::Milestones {
-                                    milestone_gid: None,
-                                },
-                                cx,
-                            );
-                        }),
-                    ))
-                    .child(sidebar_nav_item(
                         "nav-release",
                         IconName::ArrowUp,
                         "배포",
@@ -13439,6 +13424,17 @@ impl DesktopShell {
                         theme,
                         cx.listener(|this, _, _, cx| {
                             this.open_automations_list(cx);
+                        }),
+                    ))
+                    .child(sidebar_nav_item(
+                        "nav-model-eval",
+                        IconName::ChartPie,
+                        "모델 평가",
+                        matches!(self.route, NavRoute::Monitoring(MonitoringSection::ModelEval)),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_monitoring(MonitoringSection::ModelEval, cx);
                         }),
                     ))
                     .child(render_sidebar_more_trigger(&more_indicator, theme, cx))
@@ -13513,6 +13509,22 @@ impl DesktopShell {
                             .child("더보기"),
                     )
                     .child(sidebar_nav_item(
+                        "nav-milestones",
+                        IconName::Network,
+                        "마일스톤",
+                        matches!(self.route, NavRoute::Milestones { .. }),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_route(
+                                DirectNavRoute::Milestones {
+                                    milestone_gid: None,
+                                },
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(sidebar_nav_item(
                         "nav-gardener",
                         IconName::CircleCheck,
                         "정원사",
@@ -13545,7 +13557,10 @@ impl DesktopShell {
                         "nav-monitoring",
                         IconName::Info,
                         "모니터링",
-                        matches!(self.route, NavRoute::Monitoring(_)),
+                        matches!(
+                            self.route,
+                            NavRoute::Monitoring(section) if section != MonitoringSection::ModelEval
+                        ),
                         None,
                         theme,
                         cx.listener(|this, _, _, cx| {
@@ -16143,10 +16158,24 @@ mod tests {
             ticket_gid: None,
         }
         .is_more_menu_route());
-        assert!(!NavRoute::Milestones {
+        assert_eq!(
+            NavRoute::Milestones {
+                milestone_gid: None,
+            }
+            .more_menu_active_label(),
+            Some("마일스톤")
+        );
+        assert!(NavRoute::Milestones {
             milestone_gid: None,
         }
         .is_more_menu_route());
+        assert_eq!(
+            NavRoute::Milestones {
+                milestone_gid: Some("ms-1".to_string()),
+            }
+            .more_menu_active_label(),
+            Some("마일스톤")
+        );
         assert!(!NavRoute::Release.is_more_menu_route());
         assert!(!NavRoute::Automations.is_more_menu_route());
         assert!(!NavRoute::Project {
@@ -16170,8 +16199,9 @@ mod tests {
         );
         assert_eq!(
             NavRoute::Monitoring(MonitoringSection::ModelEval).more_menu_active_label(),
-            Some("모니터링")
+            None
         );
+        assert!(!NavRoute::Monitoring(MonitoringSection::ModelEval).is_more_menu_route());
         assert_eq!(
             NavRoute::Monitoring(MonitoringSection::ModelEval).hash(),
             "#model-eval"
