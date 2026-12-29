@@ -1,6 +1,8 @@
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Global, Hsla, Pixels, SharedString, Window, WindowAppearance, px, rgb};
-use tp_core::{ProfileColor, normalize_ui_scale_percent};
+use gpui_kit::{
+    App, Global, Hsla, Pixels, Rgba, SharedString, Window, WindowAppearance, px, rgb,
+};
+use tp_core::{ProfileColor, ThemeEntry, normalize_ui_scale_percent};
 
 pub const BASE_REM_SIZE_PX: f32 = 16.0;
 
@@ -37,6 +39,135 @@ impl ThemePreference {
             Self::Light => false,
             Self::Dark => true,
         }
+    }
+
+    pub fn from_theme_id(id: Option<&str>) -> Self {
+        match id.map(str::trim) {
+            Some("light") => Self::Light,
+            Some("dark") => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    pub fn as_theme_id(self) -> Option<&'static str> {
+        match self {
+            Self::System => None,
+            Self::Light => Some("light"),
+            Self::Dark => Some("dark"),
+        }
+    }
+}
+
+/// Parse a CSS hex color (`#rgb`, `#rrggbb`, or `#rrggbbaa`) into `Hsla`.
+/// Returns `None` for any invalid or non-hex string.
+pub fn parse_hex_color(raw: &str) -> Option<Hsla> {
+    let s = raw.trim();
+    let hex = s.strip_prefix('#')?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        3 => {
+            let mut it = hex.chars();
+            let r = it.next()?.to_digit(16)? as u8;
+            let g = it.next()?.to_digit(16)? as u8;
+            let b = it.next()?.to_digit(16)? as u8;
+            let val =
+                (((r << 4) | r) as u32) << 16 | (((g << 4) | g) as u32) << 8 | ((b << 4) | b) as u32;
+            Some(rgb(val).into())
+        }
+        6 => {
+            let val = u32::from_str_radix(hex, 16).ok()?;
+            Some(rgb(val).into())
+        }
+        8 => {
+            let val = u32::from_str_radix(hex, 16).ok()?;
+            let r = ((val >> 24) & 0xff) as f32 / 255.0;
+            let g = ((val >> 16) & 0xff) as f32 / 255.0;
+            let b = ((val >> 8) & 0xff) as f32 / 255.0;
+            let a = (val & 0xff) as f32 / 255.0;
+            Some(Rgba { r, g, b, a }.into())
+        }
+        _ => None,
+    }
+}
+
+fn apply_scale_token(scale: &mut ColorScale, step: &str, color: Hsla) -> bool {
+    match step {
+        "50" => scale.s50 = color,
+        "100" => scale.s100 = color,
+        "200" => scale.s200 = color,
+        "300" => scale.s300 = color,
+        "400" => scale.s400 = color,
+        "500" => scale.s500 = color,
+        "600" => scale.s600 = color,
+        "700" => scale.s700 = color,
+        "800" => scale.s800 = color,
+        "900" => scale.s900 = color,
+        _ => return false,
+    }
+    true
+}
+
+/// Build a `TpPalette` from a server `ThemeEntry`, overlaying parsed hex tokens
+/// on top of the entry's base (`light` or `dark`) palette.
+/// Unknown or malformed tokens are safely ignored.
+pub fn palette_from_theme(theme: &ThemeEntry) -> TpPalette {
+    let mut palette = if theme.is_dark_base() {
+        dark_palette()
+    } else {
+        light_palette()
+    };
+
+    for (raw_key, raw_val) in &theme.tokens {
+        let key = raw_key.trim().strip_prefix("--").unwrap_or(raw_key.trim());
+        let Some(color) = parse_hex_color(raw_val) else {
+            continue;
+        };
+        match key {
+            "color-background" => palette.background = color,
+            "color-surface" => palette.surface = color,
+            "color-primary" => palette.primary = color,
+            "color-secondary" => palette.secondary = color,
+            "color-text-main" => palette.text_main = color,
+            "color-text-muted" => palette.text_muted = color,
+            "color-accent" => palette.accent = color,
+            "color-border" => palette.border = color,
+            other => {
+                if let Some(step) = other.strip_prefix("color-grey-") {
+                    apply_scale_token(&mut palette.grey, step, color);
+                } else if let Some(step) = other.strip_prefix("color-primary-") {
+                    apply_scale_token(&mut palette.primary_scale, step, color);
+                } else if let Some(step) = other.strip_prefix("color-secondary-") {
+                    apply_scale_token(&mut palette.secondary_scale, step, color);
+                } else if let Some(step) = other.strip_prefix("color-success-") {
+                    apply_scale_token(&mut palette.success, step, color);
+                } else if let Some(step) = other.strip_prefix("color-warning-") {
+                    apply_scale_token(&mut palette.warning, step, color);
+                } else if let Some(step) = other.strip_prefix("color-danger-") {
+                    apply_scale_token(&mut palette.danger, step, color);
+                } else if let Some(step) = other.strip_prefix("color-info-") {
+                    apply_scale_token(&mut palette.info, step, color);
+                }
+            }
+        }
+    }
+
+    palette
+}
+
+pub fn resolve_active_palette(
+    preference: ThemePreference,
+    appearance: WindowAppearance,
+    custom_theme: Option<&ThemeEntry>,
+) -> TpPalette {
+    if let Some(entry) = custom_theme.filter(|t| t.ok) {
+        return palette_from_theme(entry);
+    }
+    if preference.is_dark(appearance) {
+        dark_palette()
+    } else {
+        light_palette()
     }
 }
 
@@ -423,6 +554,16 @@ fn resolve_typography(cx: &App) -> TpTypography {
 pub fn apply_tp_theme(
     preference: ThemePreference,
     ui_scale_percent: u16,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    apply_tp_theme_with_custom(preference, None, ui_scale_percent, window, cx);
+}
+
+pub fn apply_tp_theme_with_custom(
+    preference: ThemePreference,
+    custom_theme: Option<&ThemeEntry>,
+    ui_scale_percent: u16,
     mut window: Option<&mut Window>,
     cx: &mut App,
 ) {
@@ -436,12 +577,8 @@ pub fn apply_tp_theme(
         .as_ref()
         .map(|w| w.appearance())
         .unwrap_or_else(|| cx.window_appearance());
-    let is_dark = preference.is_dark(appearance);
-    let palette = if is_dark {
-        dark_palette()
-    } else {
-        light_palette()
-    };
+    let palette = resolve_active_palette(preference, appearance, custom_theme);
+    let is_dark = palette.is_dark;
     let mut typography = resolve_typography(cx);
     // Keep `Theme::font_size` aligned with the scaled 16px root rem size because
     // `gpui_component`'s `WindowStateHost::prepare` resets `window.rem_size` from
@@ -663,5 +800,98 @@ mod tests {
         assert_eq!(rem_size_for_scale(50), px(14.4));
         assert_eq!(mono_font_size_for_scale(DEFAULT_UI_SCALE_PERCENT), px(13.0));
         assert_eq!(mono_font_size_for_scale(120), px(15.6));
+    }
+
+    #[test]
+    fn parse_hex_color_supports_rgb_rrggbb_rrggbbaa_and_rejects_invalid() {
+        assert_eq!(parse_hex_color("#4e60c0"), Some(hex(0x4e60c0)));
+        assert_eq!(parse_hex_color("  #4E60C0  "), Some(hex(0x4e60c0)));
+        assert_eq!(parse_hex_color("#abc"), Some(hex(0xaabbcc)));
+        let rgba = parse_hex_color("#ff000080").expect("8-digit hex");
+        assert!((rgba.a - (0x80 as f32 / 255.0)).abs() < 0.01);
+
+        assert_eq!(parse_hex_color(""), None);
+        assert_eq!(parse_hex_color("4e60c0"), None);
+        assert_eq!(parse_hex_color("#12"), None);
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(parse_hex_color("#1234567"), None);
+        assert_eq!(parse_hex_color("#gggggg"), None);
+        assert_eq!(parse_hex_color("red; } body { display: none"), None);
+        assert_eq!(parse_hex_color("url(http://evil.example)"), None);
+    }
+
+    #[test]
+    fn palette_from_theme_overlays_tokens_and_falls_back_to_base() {
+        let mut tokens = std::collections::HashMap::new();
+        tokens.insert("color-primary".to_string(), "#112233".to_string());
+        tokens.insert("--color-surface".to_string(), "#222428".to_string());
+        tokens.insert("color-grey-500".to_string(), "#abcdef".to_string());
+        tokens.insert("color-background".to_string(), "invalid!".to_string());
+        tokens.insert("unknown-token".to_string(), "#000000".to_string());
+
+        let entry = ThemeEntry {
+            id: "corp-dark".to_string(),
+            file: "corp-dark.json".to_string(),
+            name: "Corp Dark".to_string(),
+            base: "dark".to_string(),
+            builtin: false,
+            tokens,
+            warnings: Vec::new(),
+            ok: true,
+        };
+
+        let p = palette_from_theme(&entry);
+        let dark = dark_palette();
+        assert!(p.is_dark);
+        assert_eq!(p.primary, hex(0x112233));
+        assert_eq!(p.surface, hex(0x222428));
+        assert_eq!(p.grey.s500, hex(0xabcdef));
+        // Invalid token falls back to base dark palette.
+        assert_eq!(p.background, dark.background);
+        assert_eq!(p.border, dark.border);
+        assert_eq!(p.text_main, dark.text_main);
+    }
+
+    #[test]
+    fn resolve_active_palette_ignores_broken_custom_theme() {
+        let broken = ThemeEntry {
+            id: "broken".to_string(),
+            base: "dark".to_string(),
+            ok: false,
+            ..ThemeEntry::default()
+        };
+        let p = resolve_active_palette(
+            ThemePreference::Light,
+            WindowAppearance::Dark,
+            Some(&broken),
+        );
+        assert_eq!(p, light_palette());
+    }
+
+    #[test]
+    fn theme_preference_round_trips_theme_id() {
+        assert_eq!(
+            ThemePreference::from_theme_id(None),
+            ThemePreference::System
+        );
+        assert_eq!(
+            ThemePreference::from_theme_id(Some("auto")),
+            ThemePreference::System
+        );
+        assert_eq!(
+            ThemePreference::from_theme_id(Some("light")),
+            ThemePreference::Light
+        );
+        assert_eq!(
+            ThemePreference::from_theme_id(Some("dark")),
+            ThemePreference::Dark
+        );
+        assert_eq!(
+            ThemePreference::from_theme_id(Some("corp")),
+            ThemePreference::System
+        );
+        assert_eq!(ThemePreference::System.as_theme_id(), None);
+        assert_eq!(ThemePreference::Light.as_theme_id(), Some("light"));
+        assert_eq!(ThemePreference::Dark.as_theme_id(), Some("dark"));
     }
 }

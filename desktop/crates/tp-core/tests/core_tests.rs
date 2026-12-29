@@ -20,7 +20,7 @@ use tp_core::{
     build_compatibility_dismiss_key, chat_agent_select_effort, chat_agent_select_model,
     chat_agent_select_tool, compare_versions, evaluate_server_capabilities, is_loopback_url,
     mark_inbox_target_read, mark_multi_profile_all_read, mark_multi_profile_info_read,
-    merge_multi_profile_inbox, merge_scoped_inbox, normalize_profile_url,
+    merge_multi_profile_inbox, merge_scoped_inbox, normalize_profile_url, normalize_theme_id,
     normalize_ui_scale_percent, notification_kind_label, parse_global_chat_event, parse_semver,
     plan_open_inbox_item, profile_web_url, resolve_inbox_destination,
     resolve_notification_priority, sanitize_inbox_href, step_ui_scale_down, step_ui_scale_up,
@@ -1950,6 +1950,107 @@ fn ui_scale_normalization_stepping_and_persistence() {
 
     let reopened_again = ProfileStore::open(config, tokens).expect("reopen again");
     assert_eq!(reopened_again.ui_scale_percent(), 100);
+}
+
+#[test]
+fn theme_id_normalizes_and_persists_in_profile_store() {
+    assert_eq!(normalize_theme_id(None), None);
+    assert_eq!(normalize_theme_id(Some("")), None);
+    assert_eq!(normalize_theme_id(Some("  ")), None);
+    assert_eq!(normalize_theme_id(Some("auto")), None);
+    assert_eq!(normalize_theme_id(Some("AUTO")), None);
+    assert_eq!(normalize_theme_id(Some("dark")), Some("dark".to_string()));
+    assert_eq!(
+        normalize_theme_id(Some("  corp-dark  ")),
+        Some("corp-dark".to_string())
+    );
+
+    let config = Arc::new(MemoryConfigBackend::new());
+    let tokens = Arc::new(MemoryTokenStore::new());
+    let store = ProfileStore::open(config.clone(), tokens.clone()).expect("open");
+    assert_eq!(store.theme_id(), None);
+
+    assert_eq!(
+        store.set_theme_id(Some("corp-dark")).expect("set corp-dark"),
+        Some("corp-dark".to_string())
+    );
+    assert_eq!(store.theme_id(), Some("corp-dark".to_string()));
+
+    let reopened = ProfileStore::open(config.clone(), tokens.clone()).expect("reopen");
+    assert_eq!(reopened.theme_id(), Some("corp-dark".to_string()));
+
+    // Resetting to auto omits the default field from persisted JSON.
+    assert_eq!(reopened.set_theme_id(Some("auto")).expect("reset"), None);
+    assert_eq!(reopened.theme_id(), None);
+    let json = config.snapshot().expect("persisted json");
+    assert!(!json.contains("theme_id"));
+}
+
+#[tokio::test]
+async fn tp_client_fetches_and_filters_themes() {
+    let (base_url, _recorded, _handle) = spawn_mock_server(|req| {
+        if req.method == "GET" && req.path == "/api/themes" {
+            MockReply::json(
+                200,
+                serde_json::json!({
+                    "selected": "corp",
+                    "user_dir": "/home/user/tp-work/themes",
+                    "themes": [
+                        {
+                            "id": "light",
+                            "file": "light.json",
+                            "name": "Light",
+                            "base": "light",
+                            "builtin": true,
+                            "tokens": {},
+                            "warnings": [],
+                            "ok": true
+                        },
+                        {
+                            "id": "corp",
+                            "file": "corp.json",
+                            "name": "Corp Dark",
+                            "base": "dark",
+                            "builtin": false,
+                            "tokens": { "color-primary": "#112233" },
+                            "warnings": [],
+                            "ok": true
+                        },
+                        {
+                            "id": "broken",
+                            "file": "broken.json",
+                            "name": "broken",
+                            "base": "light",
+                            "builtin": false,
+                            "tokens": {},
+                            "warnings": ["JSON parse error"],
+                            "ok": false
+                        }
+                    ]
+                }),
+            )
+        } else {
+            MockReply::json(404, serde_json::json!({ "error": "not found" }))
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, None)).expect("client");
+    let list = client.get_themes().await.expect("get_themes");
+    assert_eq!(list.selected, "corp");
+    assert_eq!(list.user_dir, "/home/user/tp-work/themes");
+    assert_eq!(list.themes.len(), 3);
+    assert!(list.find_usable("corp").is_some());
+    assert!(list.find_usable("broken").is_none());
+
+    let custom: Vec<_> = list.custom_themes().collect();
+    assert_eq!(custom.len(), 1);
+    assert_eq!(custom[0].id, "corp");
+    assert!(custom[0].is_dark_base());
+
+    let warnings: Vec<_> = list.warning_themes().collect();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].id, "broken");
 }
 
 #[tokio::test]

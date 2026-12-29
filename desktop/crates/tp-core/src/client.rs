@@ -56,7 +56,7 @@ use crate::types::{
     ExternalMilestoneSubtask, FileTokenResponse, InboxResponse, LanMe, LanMeOutcome,
     MilestoneDoneRequest, NotificationPriority, OkResponse, ProjectMemory,
     ProjectMemorySaveResponse, ProjectsResponse, ReplyRequest, ReviewsResponse, ServerMeta,
-    ServerMetaProbe, SkipRequest, TicketHistoryDetail,
+    ServerMetaProbe, SkipRequest, ThemeList, TicketHistoryDetail,
 };
 use crate::usage::AgentUsage;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, HeaderMap, HeaderValue, ORIGIN};
@@ -1873,6 +1873,10 @@ impl TpClient {
     }
 
     // ------------------------------------------------------------ Model Eval (/api/model-eval/*)
+
+    pub async fn get_themes(&self) -> Result<ThemeList, CoreError> {
+        self.get_json("/api/themes").await
+    }
 
     pub async fn get_model_eval_live(
         &self,
