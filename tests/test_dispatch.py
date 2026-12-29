@@ -554,6 +554,11 @@ class BriefPromptGuidanceTest(DispatchFixture):
         self.assertIn("tracks CI automatically", work_brief)
         self.assertIn("dev start --worktree", work_brief)
         self.assertIn("polling loops", work_brief)
+        self.assertIn("skip for unrelated tweaks like copy or color", work_brief)
+        self.assertIn("include the matching items in the subagent's prompt when delegating", work_brief)
+        self.assertIn("Save, approval, or send UI changes:", work_brief)
+        self.assertIn("External input or data handling:", work_brief)
+        self.assertIn("Logging or DB writes:", work_brief)
 
         run = {"branch": "tp/t-388", "worktree_path": str(self.root / "worktrees" / "t-388"), "log_path": ""}
         pr = {"url": "https://example.com/pr/99", "number": 99, "head_sha": "abc1234", "base": "dev"}
