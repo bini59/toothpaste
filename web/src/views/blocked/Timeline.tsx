@@ -55,7 +55,8 @@ export function pendingReplyRecord({ ticket, current_block, timeline }: TicketHi
 const labels: Record<string, string> = {
   instruction: "작업 지시", agent_message: "에이전트", workspace_memo: "에이전트 메모", block: "막힘",
   reply: "오너 답장", run: "워크트리", execution: "에이전트 실행", pr: "PR", check: "검사", review: "리뷰",
-  configuration: "설정 오류", reply_cancelled: "답장 취소", unblock: "에이전트 재실행", agent_exit: "에이전트 종료",
+  configuration: "설정 오류", reply_cancelled: "답장 취소", pause: "일시정지", steer: "추가 지시", agent_switch: "에이전트 교체",
+  unblock: "에이전트 재실행", agent_exit: "에이전트 종료",
   agent_timeout: "실행 시간 초과", agent_limit: "툴콜·토큰 상한 초과", agent_stalled: "에이전트 정체 의심", rework_cap: "리뷰 수정 상한", stage: "단계 변경",
 };
 const timeFormat = new Intl.DateTimeFormat("ko-KR", { dateStyle: "short", timeStyle: "short" });

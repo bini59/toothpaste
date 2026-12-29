@@ -226,7 +226,9 @@ export default function App({
   const onOverride = (gid: string, reason: string) => act("/api/check-override", { ticket: gid, reason });
   const onReply = (gid: string, text: string) => act("/api/reply", { ticket: gid, text });
   const onDrop = (gid: string) => act("/api/drop", { ticket: gid });
-  const actions = { onAssign, onSkip, onApprove, onOverride, onReply, onDrop };
+  const onPause = (gid: string) => act("/api/tickets/pause", { ticket: gid });
+  const onResume = (gid: string) => act("/api/tickets/resume", { ticket: gid });
+  const actions = { onAssign, onSkip, onApprove, onOverride, onReply, onDrop, onPause, onResume };
   const onMilestoneDone = async (parent: string, cancel: boolean, force = false): Promise<OtherSubtasksConflict | null> => {
     try {
       await milestoneDone(parent, cancel, force);

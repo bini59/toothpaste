@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ArrowLeft } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Pause, Play, RefreshCw, Send } from "lucide-react";
 import { getJson, post } from "../api";
 import { blockedTicketHref, projectHref } from "../app/navigation";
 import { invalidateDashboardQueries, queryErrorMessage, queryKeys, withTimeout } from "../app/query";
@@ -10,6 +10,172 @@ import type { Project, RunStall, Ticket } from "../types";
 import { Badge, Button, cn } from "../ui";
 import { LiveRunPanel } from "./blocked/LiveRunPanel";
 import { ExternalLink, linkClass, pendingReplyRecord, TicketTimeline, type TicketHistory } from "./blocked/Timeline";
+
+const AGENT_TOOLS = ["claude", "codex", "agy"] as const;
+
+function TicketInterventionBar({ gid, stage, isPaused, pendingReply, hideSteerForm, onError, onChanged }: {
+  gid: string; stage: string; isPaused: boolean; pendingReply: boolean; hideSteerForm?: boolean;
+  onError: (message: string) => void; onChanged: () => Promise<void>;
+}) {
+  const isActive = stage === "dispatched" || stage === "in_progress";
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState<"" | "steer" | "pause" | "resume" | "switch">("");
+  const [showSwitch, setShowSwitch] = useState(false);
+  const [tool, setTool] = useState<(typeof AGENT_TOOLS)[number]>("claude");
+  const [model, setModel] = useState("");
+  const [effort, setEffort] = useState("");
+  const [note, setNote] = useState("");
+
+  const runAction = async (kind: "steer" | "pause" | "resume" | "switch", fn: () => Promise<unknown>, after?: () => void) => {
+    setBusy(kind);
+    onError("");
+    try {
+      await fn();
+      after?.();
+    } catch (e) {
+      onError((e as Error).message);
+    } finally {
+      await onChanged();
+      setBusy("");
+    }
+  };
+
+  return (
+    <div data-testid="ticket-intervention-bar" className="space-y-2 border-t border-border bg-surface p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        {isActive && (
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={busy === "pause"}
+            disabled={busy !== ""}
+            onClick={() => void runAction("pause", () => post("/api/tickets/pause", { ticket: gid }))}
+          >
+            <Pause className="h-3.5 w-3.5" aria-hidden /> 일시정지
+          </Button>
+        )}
+        {isPaused && !pendingReply && (
+          <Button
+            size="sm"
+            variant="primary"
+            loading={busy === "resume"}
+            disabled={busy !== ""}
+            onClick={() => void runAction("resume", () => post("/api/tickets/resume", { ticket: gid, text: text.trim() || undefined }), () => setText(""))}
+          >
+            <Play className="h-3.5 w-3.5" aria-hidden /> 이어서 실행
+          </Button>
+        )}
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={busy !== ""}
+          aria-expanded={showSwitch}
+          onClick={() => setShowSwitch((v) => !v)}
+        >
+          <RefreshCw className="h-3.5 w-3.5" aria-hidden /> 에이전트 교체
+        </Button>
+      </div>
+
+      {!pendingReply && !hideSteerForm && (
+        <form
+          className="flex flex-col items-end gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (busy || !text.trim()) return;
+            void runAction("steer", () => post("/api/tickets/steer", { ticket: gid, text }), () => setText(""));
+          }}
+        >
+          <textarea
+            aria-label="추가 지시"
+            placeholder={isActive ? "작업 중인 에이전트에게 추가 지시 보내기…" : "추가 지시 입력…"}
+            rows={2}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            className="w-full resize-y rounded-lg border border-border bg-surface px-3 py-2 text-sm text-text-main"
+          />
+          <Button type="submit" size="sm" loading={busy === "steer"} disabled={busy !== "" || !text.trim()}>
+            <Send className="h-3.5 w-3.5" aria-hidden /> 추가 지시 보내기
+          </Button>
+        </form>
+      )}
+
+      {showSwitch && (
+        <form
+          className="space-y-2 rounded-lg border border-border bg-grey-50 p-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (busy) return;
+            const agent: Record<string, string> = { tool };
+            if (model.trim()) agent.model = model.trim();
+            if (effort.trim()) agent.effort = effort.trim();
+            void runAction(
+              "switch",
+              () => post("/api/tickets/switch-agent", { ticket: gid, agent, note: note.trim() }),
+              () => {
+                setNote("");
+                setShowSwitch(false);
+              },
+            );
+          }}
+        >
+          <div className="grid gap-2 sm:grid-cols-3">
+            <label className="flex flex-col gap-1 text-xs text-text-muted">
+              도구
+              <select
+                aria-label="에이전트 도구"
+                value={tool}
+                onChange={(e) => setTool(e.target.value as (typeof AGENT_TOOLS)[number])}
+                className="rounded-md border border-border bg-surface px-2 py-1.5 text-sm text-text-main"
+              >
+                {AGENT_TOOLS.map((t) => (
+                  <option key={t} value={t}>{t}</option>
+                ))}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-xs text-text-muted">
+              모델 (선택)
+              <input
+                type="text"
+                aria-label="에이전트 모델"
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                placeholder="기본값"
+                className="rounded-md border border-border bg-surface px-2 py-1.5 text-sm text-text-main"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-xs text-text-muted">
+              effort (선택)
+              <input
+                type="text"
+                aria-label="에이전트 effort"
+                value={effort}
+                onChange={(e) => setEffort(e.target.value)}
+                placeholder="기본값"
+                className="rounded-md border border-border bg-surface px-2 py-1.5 text-sm text-text-main"
+              />
+            </label>
+          </div>
+          <textarea
+            aria-label="인계 메모"
+            placeholder="새 에이전트에게 전달할 인계 메모 (선택)…"
+            rows={2}
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            className="w-full resize-y rounded-lg border border-border bg-surface px-3 py-2 text-sm text-text-main"
+          />
+          <div className="flex justify-end gap-2">
+            <Button type="button" size="sm" variant="secondary" disabled={busy !== ""} onClick={() => setShowSwitch(false)}>
+              취소
+            </Button>
+            <Button type="submit" size="sm" loading={busy === "switch"} disabled={busy !== ""}>
+              에이전트 교체 실행
+            </Button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+}
 
 function TicketReply({ project, gid, recordId, pending, onError, onChanged }: {
   project: string; gid: string; recordId: string; pending: boolean;
@@ -50,20 +216,24 @@ function TicketReply({ project, gid, recordId, pending, onError, onChanged }: {
 }
 
 /** @testonly */
-export function TicketDetail({ history, settingsHref, onChanged, activeRunId, stall }: {
-  history: TicketHistory; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null; stall?: RunStall | null;
+export function TicketDetail({ history, settingsHref, onChanged, activeRunId, stall, activeRunBlockReason }: {
+  history: TicketHistory; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null; stall?: RunStall | null; activeRunBlockReason?: string | null;
 }) {
   const { project, ticket, current_block: block } = history;
   const [replyError, setReplyError] = useState("");
   const cancelRecord = pendingReplyRecord(history);
   const replyRecord = block?.can_reply && !block.reply_pending ? block.record_id : null;
   const actionRecord = cancelRecord ?? replyRecord;
+  const isActiveStage = ticket.stage === "dispatched" || ticket.stage === "in_progress";
+  const isPaused = ticket.stage === "blocked" && activeRunBlockReason === "paused";
+  const showIntervention = activeRunId != null && (isActiveStage || ticket.stage === "blocked");
   return (
     <>
       <div className="space-y-1 border-b border-border p-3">
         <div className="flex flex-wrap items-center gap-2 text-xs">
           {ticket.url ? <ExternalLink url={ticket.url} label={ticket.key} /> : <span>{ticket.key}</span>}
           <StageBadge stage={ticket.stage} />
+          {isPaused && <Badge status="warning">일시정지됨</Badge>}
         </div>
         <h2 className="wrap-anywhere text-sm font-bold text-text-main">{ticket.name}</h2>
       </div>
@@ -87,12 +257,23 @@ export function TicketDetail({ history, settingsHref, onChanged, activeRunId, st
         <TicketReply key={actionRecord} project={project} gid={ticket.gid} recordId={actionRecord}
           pending={cancelRecord !== null} onError={setReplyError} onChanged={onChanged} />
       )}
+      {showIntervention && (
+        <TicketInterventionBar
+          gid={ticket.gid}
+          stage={ticket.stage}
+          isPaused={isPaused}
+          pendingReply={cancelRecord !== null}
+          hideSteerForm={actionRecord !== null}
+          onError={setReplyError}
+          onChanged={onChanged}
+        />
+      )}
     </>
   );
 }
 
-function TicketHistoryView({ projectId, gid, settingsHref, onChanged, activeRunId, stall }: {
-  projectId: string; gid: string; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null; stall?: RunStall | null;
+function TicketHistoryView({ projectId, gid, settingsHref, onChanged, activeRunId, stall, activeRunBlockReason }: {
+  projectId: string; gid: string; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null; stall?: RunStall | null; activeRunBlockReason?: string | null;
 }) {
   const queryClient = useQueryClient();
   const streamConnected = useStreamConnected();
@@ -124,14 +305,22 @@ function TicketHistoryView({ projectId, gid, settingsHref, onChanged, activeRunI
         <Button size="sm" variant="secondary" onClick={() => void reload()}>다시 시도</Button>
         {notFound && <a href={projectHref(projectId, "board")} className={linkClass}>프로젝트 보드 열기</a>}
       </div>}
-      {history ? <TicketDetail history={history} settingsHref={settingsHref} onChanged={afterReply} activeRunId={activeRunId} stall={stall} />
-        : !error && <p role="status" className="p-3 text-sm text-text-muted">작업 기록을 불러오는 중…</p>}
+      {history ? (
+        <TicketDetail
+          history={history}
+          settingsHref={settingsHref}
+          onChanged={afterReply}
+          activeRunId={activeRunId}
+          stall={stall}
+          activeRunBlockReason={activeRunBlockReason}
+        />
+      ) : !error && <p role="status" className="p-3 text-sm text-text-muted">작업 기록을 불러오는 중…</p>}
     </>
   );
 }
 
-export function BlockedTickets({ project, tickets, gid, settingsHref, onChanged, activeRunId, activeRunStall }: {
-  project: Project; tickets: Ticket[]; gid: string; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null; activeRunStall?: RunStall | null;
+export function BlockedTickets({ project, tickets, gid, settingsHref, onChanged, activeRunId, activeRunStall, activeRunBlockReason }: {
+  project: Project; tickets: Ticket[]; gid: string; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null; activeRunStall?: RunStall | null; activeRunBlockReason?: string | null;
 }) {
   const backHref = tickets.length > 0 ? projectHref(project.id, "blocked") : projectHref(project.id, "board");
   const backLabel = tickets.length > 0 ? "막힘 목록" : "보드";
@@ -155,7 +344,16 @@ export function BlockedTickets({ project, tickets, gid, settingsHref, onChanged,
           <a href={backHref} className={cn("flex items-center gap-1 border-b border-border px-3 py-2 text-xs lg:hidden", linkClass)}>
             <ArrowLeft aria-hidden className="h-3.5 w-3.5" /> {backLabel}
           </a>
-          <TicketHistoryView key={gid} projectId={project.id} gid={gid} settingsHref={settingsHref} onChanged={onChanged} activeRunId={activeRunId} stall={activeRunStall} />
+          <TicketHistoryView
+            key={gid}
+            projectId={project.id}
+            gid={gid}
+            settingsHref={settingsHref}
+            onChanged={onChanged}
+            activeRunId={activeRunId}
+            stall={activeRunStall}
+            activeRunBlockReason={activeRunBlockReason}
+          />
         </section>
       ) : tickets.length > 0 && <p className="hidden flex-1 p-4 text-sm text-text-muted lg:block">티켓을 선택해 막힌 내용을 확인하세요.</p>}
     </div>

@@ -1,20 +1,25 @@
 """Shared ticket stages and pipeline entry points."""
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Sequence
 
-from . import contracts
+from . import agent_env, agent_fallback, contracts
 from . import metrics_usage as MU  # noqa: F401
 from . import notifications as N
 from . import pr_tracking, review, stall, wake
 from . import runner as R
+from .config_schema import AGENTS
 from .dispatch import chosen_repo, dispatch, resume_staging_error  # noqa: F401
 from .domain import (
     DROPPABLE_STAGES,
+    BlockReason,
     RunOrigin,
     RunState,
     Stage,
+    WorkspaceStatus,
+    run_block_reason,
     slug,  # noqa: F401
 )
 from .pr_tracking import VIOLATION, latest_run, repo_paths, run_pr  # noqa: F401
@@ -188,3 +193,250 @@ def drop(ticket_ref: str):
     restage(con)
     con.commit()
     wake.notify(("dispatch", "cleanup"), reason="pipeline:drop", con=con)
+
+
+# ---------------------------------------------------------------- mid-flight intervention (TOOTHPASTE-681)
+
+ACTIVE_INTERVENTION_STAGES = (Stage.DISPATCHED, Stage.IN_PROGRESS)
+INTERVENTION_STAGES = (Stage.DISPATCHED, Stage.IN_PROGRESS, Stage.BLOCKED)
+DEFAULT_RESUME_TEXT = "이전 작업을 계속 이어서 진행해 주세요."
+
+
+class InterventionError(ValueError):
+    """Expected validation or state conflict error during pause/steer/resume/switch-agent."""
+
+    def __init__(self, message: str, *, status: int = 409):
+        super().__init__(message)
+        self.status = status
+
+
+def _active_run_for_intervention(con, ticket_ref: str, allowed_stages: tuple[Stage, ...]):
+    t = find_ticket(con, ticket_ref)
+    if t["stage"] not in allowed_stages:
+        raise InterventionError(f"{t['key']} 티켓은 현재 단계({t['stage']})에서 이 작업을 할 수 없어요", status=409)
+    r = latest_run(con, t["gid"])
+    if not r or r["state"] != RunState.ACTIVE or not r["worktree_path"]:
+        raise InterventionError(f"{t['key']} 티켓에 활성 실행이 없어요", status=409)
+    return t, r
+
+
+def pause(ticket_ref: str) -> dict:
+    """Stop an active ticket agent without discarding its worktree/branch/uncommitted changes."""
+    con = db()
+    try:
+        t, r = _active_run_for_intervention(con, ticket_ref, ACTIVE_INTERVENTION_STAGES)
+        stopped = R.stop(r["terminal"]) if R.is_handle(r["terminal"]) else False
+        # runs.ws_status CHECK only allows todo|in-progress|in-review|completed;
+        # block_reason='paused' transitions the ticket to Stage.BLOCKED and frees the slot.
+        con.execute(
+            "UPDATE runs SET ws_status=?, block_reason=?, ws_comment=?, updated_at=? WHERE id=?",
+            (WorkspaceStatus.TODO, BlockReason.PAUSED, "일시정지됨", now(), r["id"]),
+        )
+        stall.clear_state(con, r["id"])
+        event(
+            con,
+            "pause",
+            f"{t['key']}: 일시정지됨 ({r['worktree_name']})",
+            t["gid"],
+            run_id=r["id"],
+            data={"repo": r["repo"], "worktree": r["worktree_name"], "stopped": stopped},
+        )
+        restage(con, ticket_gid=t["gid"])
+        con.commit()
+        wake.notify(("dispatch",), reason="pipeline:pause", con=con)
+        return {"ok": True, "run_id": r["id"], "stopped": stopped}
+    finally:
+        con.close()
+
+
+def _mark_paused_after_failed_relaunch(con, t, r, reason_note: str) -> None:
+    con.execute(
+        "UPDATE runs SET ws_status=?, block_reason=?, ws_comment=?, updated_at=? WHERE id=?",
+        (WorkspaceStatus.TODO, BlockReason.PAUSED, reason_note[:120], now(), r["id"]),
+    )
+    stall.clear_state(con, r["id"])
+    restage(con, ticket_gid=t["gid"])
+    con.commit()
+
+
+def steer(ticket_ref: str, text: str) -> dict:
+    """Send a mid-flight instruction: resume existing session when possible, else relaunch with handoff snapshot."""
+    instruction = (text or "").strip()
+    if not instruction:
+        raise InterventionError("추가 지시 내용을 입력해 주세요", status=400)
+    con = db()
+    try:
+        t, r = _active_run_for_intervention(con, ticket_ref, INTERVENTION_STAGES)
+        if t["stage"] == Stage.BLOCKED:
+            request_reply(t["gid"], instruction, db=lambda: con)
+            event(
+                con,
+                "steer",
+                f"{t['key']}: 대기 중인 티켓에 추가 지시 전달",
+                t["gid"],
+                detail=instruction,
+                run_id=r["id"],
+                data={"repo": r["repo"], "mode": "queued"},
+            )
+            con.commit()
+            wake.notify(("dispatch",), reason="pipeline:steer", con=con)
+            return {"ok": True, "run_id": r["id"], "mode": "queued"}
+
+        stopped_live = False
+        if R.is_handle(r["terminal"]) and R.running(r["terminal"]):
+            stopped_live = R.stop(r["terminal"])
+
+        resume_sid = None
+        if r["terminal"]:
+            sess_tool, sess_id = R.session(r["terminal"])
+            if sess_id and (not sess_tool or sess_tool == review.resolve_run_agent_tool(r)):
+                resume_sid = sess_id
+
+        mode = "handoff"
+        handle = None
+        if resume_sid:
+            try:
+                handle = review.relaunch(
+                    con, r, instruction, f"{slug(t['key'])}-steer", ticket=t, resume=resume_sid,
+                )
+                if handle is not None:
+                    mode = "session_resume"
+            except Exception as e:  # noqa: BLE001
+                event(
+                    con,
+                    "error",
+                    f"{t['key']}: steer session resume failed, falling back to handoff: {e}",
+                    t["gid"],
+                    run_id=r["id"],
+                )
+                handle = None
+
+        if handle is None:
+            brief = review.build_steer_brief(t, r, instruction, con=con)
+            try:
+                handle = review.relaunch(con, r, brief, f"{slug(t['key'])}-steer", ticket=t)
+            except Exception as e:  # noqa: BLE001
+                event(con, "error", f"{t['key']}: steer launch failed: {e}", t["gid"], run_id=r["id"])
+                if stopped_live:
+                    _mark_paused_after_failed_relaunch(con, t, r, "일시정지됨 (추가 지시 재실행 실패)")
+                else:
+                    con.commit()
+                raise InterventionError(f"추가 지시 재실행에 실패했어요: {e}", status=500) from e
+            if handle is None:
+                if stopped_live:
+                    _mark_paused_after_failed_relaunch(con, t, r, "일시정지됨 (에이전트 한도 도달)")
+                raise InterventionError("사용 가능한 에이전트가 없어요 (한도 도달)", status=503)
+
+        comment = f"steer: {instruction}"[:120]
+        con.execute(
+            "UPDATE runs SET state=?, ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
+            (RunState.ACTIVE, WorkspaceStatus.IN_PROGRESS, comment, handle, now(), r["id"]),
+        )
+        stall.clear_state(con, r["id"])
+        event(
+            con,
+            "steer",
+            f"{t['key']}: 추가 지시로 재실행 ({r['worktree_name']})",
+            t["gid"],
+            detail=instruction,
+            run_id=r["id"],
+            data={"repo": r["repo"], "mode": mode, "resumed_session": mode == "session_resume"},
+        )
+        restage(con, ticket_gid=t["gid"])
+        con.commit()
+        return {"ok": True, "run_id": r["id"], "mode": mode, "terminal": handle}
+    finally:
+        con.close()
+
+
+def resume(ticket_ref: str, text: str | None = None) -> dict:
+    """Queue a paused ticket for dispatch resume (reusing its session when available)."""
+    con = db()
+    try:
+        t, r = _active_run_for_intervention(con, ticket_ref, (Stage.BLOCKED,))
+        if run_block_reason(r) != BlockReason.PAUSED:
+            raise InterventionError(f"{t['key']} 티켓은 일시정지 상태가 아니에요", status=409)
+        instruction = (text or "").strip() or DEFAULT_RESUME_TEXT
+        request_reply(t["gid"], instruction, db=lambda: con)
+        con.commit()
+        wake.notify(("dispatch",), reason="pipeline:resume", con=con)
+        return {"ok": True, "run_id": r["id"]}
+    finally:
+        con.close()
+
+
+def switch_agent(ticket_ref: str, agent: dict, note: str = "") -> dict:
+    """Switch a ticket's run to another agent (persisted with manual=True) and relaunch with a handoff snapshot."""
+    if not isinstance(agent, dict):
+        raise InterventionError("agent 설정이 올바르지 않아요", status=400)
+    raw_tool = str(agent.get("tool") or "").strip()
+    if raw_tool not in AGENTS:
+        raise InterventionError(f"지원하지 않는 에이전트예요: {raw_tool or '(empty)'}", status=400)
+    norm_agent = agent_env.normalize_pool_item(agent)
+    manual_agent = {**norm_agent, "manual": True}
+    clean_note = (note or "").strip()
+
+    con = db()
+    try:
+        t, r = _active_run_for_intervention(con, ticket_ref, INTERVENTION_STAGES)
+        prev_pinned = agent_fallback.parse_pinned_agent(r["agent_json"] if "agent_json" in r.keys() else None)
+        prev_tool = (
+            prev_pinned["tool"]
+            if prev_pinned
+            else ((R.session(r["terminal"])[0] if r["terminal"] else None) or review.resolve_run_agent_tool(r))
+        )
+        manual_json = json.dumps(manual_agent, ensure_ascii=False)
+        candidate_run = dict(r) | {"agent_json": manual_json}
+
+        stopped_live = False
+        if R.is_handle(r["terminal"]) and R.running(r["terminal"]):
+            stopped_live = R.stop(r["terminal"])
+
+        brief = review.build_handoff_brief(
+            t, candidate_run, clean_note, con=con, from_agent=prev_tool, to_agent=manual_agent["tool"],
+        )
+        try:
+            handle = review.relaunch(con, candidate_run, brief, f"{slug(t['key'])}-handoff", ticket=t)
+        except Exception as e:  # noqa: BLE001
+            event(con, "error", f"{t['key']}: agent switch launch failed: {e}", t["gid"], run_id=r["id"])
+            if stopped_live:
+                _mark_paused_after_failed_relaunch(con, t, r, "일시정지됨 (에이전트 교체 실패)")
+            else:
+                con.commit()
+            raise InterventionError(f"에이전트 교체 실행에 실패했어요: {e}", status=500) from e
+        if handle is None:
+            if stopped_live:
+                _mark_paused_after_failed_relaunch(con, t, r, "일시정지됨 (선택한 에이전트 한도 도달)")
+            raise InterventionError("선택한 에이전트를 실행할 수 없어요 (한도 도달)", status=503)
+
+        comment = f"switched agent: {manual_agent['tool']}"[:120]
+        block_id = N.preserve_block(con, r) if t["stage"] == Stage.BLOCKED else None
+        if t["stage"] == Stage.BLOCKED:
+            preserve_pending_reply(con, t, block_id)
+            N.read_blocked(con, t["gid"])
+            con.execute("UPDATE tickets SET reply=NULL WHERE gid=?", (t["gid"],))
+        con.execute(
+            "UPDATE runs SET state=?, ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, agent_json=?, updated_at=? WHERE id=?",
+            (RunState.ACTIVE, WorkspaceStatus.IN_PROGRESS, comment, handle, manual_json, now(), r["id"]),
+        )
+        stall.clear_state(con, r["id"])
+        event(
+            con,
+            "agent_switch",
+            f"{t['key']}: 에이전트 교체 ({prev_tool or '?'} -> {manual_agent['tool']})",
+            t["gid"],
+            detail=clean_note or None,
+            block_id=block_id,
+            run_id=r["id"],
+            data={
+                "repo": r["repo"],
+                "from": prev_tool,
+                "to": manual_agent["tool"],
+                "agent": manual_agent,
+            },
+        )
+        restage(con, ticket_gid=t["gid"])
+        con.commit()
+        return {"ok": True, "run_id": r["id"], "agent": manual_agent, "terminal": handle}
+    finally:
+        con.close()

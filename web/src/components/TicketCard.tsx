@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, CheckCircle2, Loader2, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Loader2, Pause, Play, XCircle } from "lucide-react";
 import { Badge, Button, Card } from "../ui";
 import { blockedTicketHref } from "../app/navigation";
 import {
@@ -27,6 +27,8 @@ interface Props {
   onOverride: (gid: string, reason: string) => void;
   onReply: (gid: string, text: string) => void;
   onDrop: (gid: string) => void;
+  onPause?: (gid: string) => void;
+  onResume?: (gid: string) => void;
   /** shown inside its milestone's detail page: no link back to it */
   inMilestoneView?: boolean;
   /** 프로젝트 board (TP-91): badges with the ticket's repos */
@@ -120,7 +122,7 @@ function BlockedCardFallback({ t, reason, onReply }: { t: Ticket; reason?: strin
   );
 }
 
-export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onOverride, onReply, onDrop, inMilestoneView, repoBadge, activity }: Props) {
+export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onOverride, onReply, onDrop, onPause, onResume, inMilestoneView, repoBadge, activity }: Props) {
   const blocked = BLOCKED_COLUMN.stages.includes(t.stage);
   const isActiveRun = ACTIVE_RUN_STAGES.includes(t.stage);
   // Match the inbox's first eligible project (settings order, with 미분류 last).
@@ -140,6 +142,9 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
     </ConfirmButton>
   );
   const run = (I.runBy[t.gid] || []).at(-1);
+  const isPaused = t.stage === "blocked" && run?.block_reason === "paused";
+  const showPauseBtn = isActiveRun && !!onPause;
+  const showResumeBtn = isPaused && !!onResume && !t.reply;
   const pr = [...(I.prBy[t.gid] || [])].sort((a, b) => b.number - a.number)[0];
   // the AI review of the current head, same as the host check (release.approval_target); tp check failures
   // (source 'check') show as the check badges
@@ -200,6 +205,8 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
     showFallback ||
     blockedProject ||
     activeRunProject ||
+    showPauseBtn ||
+    showResumeBtn ||
     showMilestoneLink ||
     canDrop ||
     PENDING.includes(t.stage) ||
@@ -319,14 +326,29 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
             </Button>
           )}
           {showFallback && <BlockedCardFallback t={t} reason={blockError || run?.ws_comment} onReply={onReply} />}
+          {showResumeBtn && (
+            <Button size="sm" className="w-full" onClick={() => onResume?.(t.gid)}>
+              <Play className="h-3.5 w-3.5" aria-hidden /> 이어서 실행
+            </Button>
+          )}
+          {showPauseBtn && (
+            <Button
+              size="sm"
+              variant={run?.stall ? "primary" : "secondary"}
+              className="w-full"
+              onClick={() => onPause?.(t.gid)}
+            >
+              <Pause className="h-3.5 w-3.5" aria-hidden /> 일시정지
+            </Button>
+          )}
           {blockedProject && (
             <a href={blockedTicketHref(blockedProject.id, t.gid)} className="ui-button ui-button-sm ui-button-primary w-full">
-              막힘 채팅 열기
+              {isPaused ? "상세/개입 열기" : "막힘 채팅 열기"}
             </a>
           )}
           {activeRunProject && (
             <a href={blockedTicketHref(activeRunProject.id, t.gid)} className="ui-button ui-button-sm ui-button-secondary w-full">
-              실행 상세 열기
+              상세/개입 열기
             </a>
           )}
           {showMilestoneLink && milestoneOf && (

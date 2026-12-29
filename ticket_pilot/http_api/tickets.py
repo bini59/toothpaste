@@ -476,6 +476,62 @@ def post_drop(req, body):
     return req._send(200, {"ok": True})
 
 
+def post_pause(req, body):
+    ticket = body.get("ticket")
+    if not isinstance(ticket, str) or not ticket.strip():
+        return req._send(400, {"error": "ticket이 필요해요"})
+    try:
+        res = P.pause(ticket)
+    except P.InterventionError as e:
+        return req._send(e.status, {"error": str(e)})
+    return req._send(200, res)
+
+
+def post_steer(req, body):
+    ticket = body.get("ticket")
+    text = body.get("text")
+    if not isinstance(ticket, str) or not ticket.strip():
+        return req._send(400, {"error": "ticket이 필요해요"})
+    if not isinstance(text, str) or not text.strip():
+        return req._send(400, {"error": "text가 필요해요"})
+    try:
+        res = P.steer(ticket, text)
+    except P.InterventionError as e:
+        return req._send(e.status, {"error": str(e)})
+    return req._send(200, res)
+
+
+def post_resume(req, body):
+    ticket = body.get("ticket")
+    if not isinstance(ticket, str) or not ticket.strip():
+        return req._send(400, {"error": "ticket이 필요해요"})
+    text = body.get("text")
+    if text is not None and not isinstance(text, str):
+        return req._send(400, {"error": "text는 문자열이어야 해요"})
+    try:
+        res = P.resume(ticket, text)
+    except P.InterventionError as e:
+        return req._send(e.status, {"error": str(e)})
+    return req._send(200, res)
+
+
+def post_switch_agent(req, body):
+    ticket = body.get("ticket")
+    agent = body.get("agent")
+    note = body.get("note") or ""
+    if not isinstance(ticket, str) or not ticket.strip():
+        return req._send(400, {"error": "ticket이 필요해요"})
+    if not isinstance(agent, dict):
+        return req._send(400, {"error": "agent 객체가 필요해요"})
+    if not isinstance(note, str):
+        return req._send(400, {"error": "note는 문자열이어야 해요"})
+    try:
+        res = P.switch_agent(ticket, agent, note)
+    except P.InterventionError as e:
+        return req._send(e.status, {"error": str(e)})
+    return req._send(200, res)
+
+
 def post_milestone_done(req, body):
     # only records it; the host tick opens the milestone PRs (milestone.py)
     cancel = bool(body.get("cancel"))

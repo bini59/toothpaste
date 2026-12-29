@@ -133,6 +133,7 @@ export function Projects({ s, I, sub, onChanged, actions, list, error, onReload:
   const selectedRun = conv ? I.runBy[conv]?.at(-1) : undefined;
   const activeRunId = selectedRun && selectedRun.state === "active" ? selectedRun.id : null;
   const activeRunStall = activeRunId != null ? (selectedRun?.stall ?? null) : null;
+  const activeRunBlockReason = activeRunId != null ? (selectedRun?.block_reason ?? null) : null;
   const full = section === "chat" || section === "blocked";
   const tab = (k: ProjectSection, Icon: typeof MessageSquare, label: string = SECTIONS[k]) => (
     <a href={projectHref(cur.id, k)} aria-current={section === k ? "page" : undefined}
@@ -184,6 +185,7 @@ export function Projects({ s, I, sub, onChanged, actions, list, error, onReload:
           onChanged={onChanged}
           activeRunId={activeRunId}
           activeRunStall={activeRunStall}
+          activeRunBlockReason={activeRunBlockReason}
         />
       ) : (
         <ProjectChat key={cur.id} project={cur} conv={conv} onChanged={load} />
