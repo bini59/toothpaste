@@ -98,9 +98,9 @@ export interface GardenGlobalConf {
 }
 interface StallConf {
   enabled: boolean;
-  idle_min: number;
-  tool_min: number;
-  repeat_count: number;
+  idle_min: number | string | null;
+  tool_min: number | string | null;
+  repeat_count: number | string | null;
 }
 export interface RepoGardenConf {
   enabled: boolean;
