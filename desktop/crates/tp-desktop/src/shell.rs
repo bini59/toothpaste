@@ -5495,6 +5495,7 @@ impl DesktopShell {
         if blocked_scope_of_route(&self.route) != blocked_scope_of_route(&route) {
             self.blocked_state.clear_selection();
         }
+        let was_on_global_chat = matches!(self.route, NavRoute::GlobalChat { .. });
         let was_on_chat = matches!(
             self.route,
             NavRoute::Project {
@@ -5508,7 +5509,7 @@ impl DesktopShell {
         );
         let entry_load = plan_route_entry(&route);
         match &entry_load {
-            RouteEntryLoad::GlobalChat { .. } => {
+            RouteEntryLoad::GlobalChat { conversation_id } => {
                 self.cleanup_btw_thread_on_server();
                 self.chat_state.btw.reset();
                 self.chat_state.abort_stream();
@@ -5517,6 +5518,18 @@ impl DesktopShell {
                 self.chat_state.clear_transient_ui();
                 self.webview_preview.cancel_pending_open();
                 self.route = route;
+                if !was_on_global_chat {
+                    let has_loaded_thread = self.global_chat_state.thread.is_some()
+                        && (conversation_id.is_none()
+                            || self.global_chat_state.selected_id.as_deref()
+                                == conversation_id.as_deref());
+                    let scroll_action = self
+                        .global_chat_state
+                        .scroll_tracker
+                        .on_chat_entered(has_loaded_thread);
+                    self.global_chat_state
+                        .apply_timeline_scroll_action(scroll_action);
+                }
             }
             RouteEntryLoad::ProjectChat {
                 project_id,
@@ -12349,6 +12362,14 @@ impl Render for DesktopShell {
             .take_pending_scroll_to_bottom()
         {
             self.chat_state.timeline_scroll_handle.scroll_to_bottom();
+        }
+        if matches!(self.route, NavRoute::GlobalChat { .. })
+            && self
+                .global_chat_state
+                .scroll_tracker
+                .take_pending_scroll_to_bottom()
+        {
+            self.global_chat_state.timeline_scroll.scroll_to_bottom();
         }
 
         let theme = TpTheme::global(cx).clone();
