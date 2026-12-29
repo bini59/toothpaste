@@ -783,6 +783,7 @@ pub(crate) enum ShellAsyncEvent {
         profile_id: String,
         state: Box<DashboardState>,
     },
+    OfficeAnimTick,
     ReleaseActionDone {
         profile_id: String,
         notice: Option<String>,
@@ -1168,7 +1169,7 @@ pub struct DesktopShell {
     last_menu_state: Option<AppMenuState>,
     notification_tracker: NativeNotificationTracker,
     tray_controller: TrayController,
-    webview_preview: WebViewPreviewController,
+    pub(crate) webview_preview: WebViewPreviewController,
     pub(crate) focus_handle: FocusHandle,
     needs_root_focus: bool,
     sidebar_collapsed: bool,
@@ -1245,6 +1246,7 @@ fn try_guard_unsaved_image_viewer_modal(
 impl Drop for DesktopShell {
     fn drop(&mut self) {
         self.model_eval_state.abort_poll();
+        self.office_state.abort_anim();
         if let Some(handle) = self.dev_poll_abort.take() {
             handle.abort();
         }
@@ -3481,6 +3483,14 @@ impl DesktopShell {
                 self.sync_tray_menu();
                 cx.notify();
             }
+            ShellAsyncEvent::OfficeAnimTick => {
+                if !matches!(self.route, NavRoute::Office) {
+                    self.office_state.abort_anim();
+                    return;
+                }
+                self.office_state.advance_anim_frame();
+                cx.notify();
+            }
             ShellAsyncEvent::ReleaseActionDone {
                 profile_id,
                 notice,
@@ -5273,7 +5283,7 @@ impl DesktopShell {
         self.gardener_state.reset_for_profile_switch();
         self.monitoring_state.reset_for_profile_switch();
         self.model_eval_state.reset_for_profile_switch();
-        self.office_state.reset_for_profile_switch();
+        self.office_state.reset_for_profile_switch(cx);
         self.help_state.reset_for_profile_switch();
         self.copied_code_block.reset();
         self.global_settings_state.reset_for_profile_switch();
@@ -5569,6 +5579,7 @@ impl DesktopShell {
         self.reapply_active_theme(Some(window), cx);
         self.route = sanitize_route_for_profile_switch(&self.route, reset_scoped_route_params);
         self.sync_dev_server_poll();
+        self.sync_office_animation();
         self.sync_tray_menu();
         if profile_id.is_some() {
             self.load_projects(None, None, false, cx);
@@ -5786,6 +5797,7 @@ impl DesktopShell {
             self.route,
             NavRoute::Monitoring(MonitoringSection::ModelEval)
         );
+        let was_on_office = matches!(self.route, NavRoute::Office);
         let entry_load = plan_route_entry(&route);
         match &entry_load {
             RouteEntryLoad::GlobalChat { conversation_id } => {
@@ -5847,7 +5859,11 @@ impl DesktopShell {
         {
             self.model_eval_state.leave_view();
         }
+        if was_on_office && !matches!(self.route, NavRoute::Office) {
+            self.office_state.leave_view();
+        }
         self.sync_dev_server_poll();
+        self.sync_office_animation();
         self.sync_run_activity_poll();
         self.sync_blocked_run_stream(cx);
         self.run_route_entry_load(entry_load, cx);
@@ -5948,6 +5964,27 @@ impl DesktopShell {
             }
         });
         self.dev_poll_abort = Some(handle.abort_handle());
+    }
+
+    fn sync_office_animation(&mut self) {
+        let needs_anim = matches!(self.route, NavRoute::Office);
+        if !needs_anim {
+            self.office_state.abort_anim();
+            return;
+        }
+        if self.office_state.anim_abort.is_some() {
+            return;
+        }
+        let tx = self.event_tx.clone();
+        let handle = self.runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                if tx.send(ShellAsyncEvent::OfficeAnimTick).is_err() {
+                    break;
+                }
+            }
+        });
+        self.office_state.anim_abort = Some(handle.abort_handle());
     }
 
     fn sync_run_activity_poll(&mut self) {
@@ -11531,17 +11568,27 @@ impl DesktopShell {
                 name,
                 kind,
                 size,
-            } => {
-                self.open_chat_artifact_full_view(url, name, kind, size, cx);
-            }
+            } => match self.active_chat_attachment_target() {
+                ImageViewerTarget::ProjectChat => {
+                    self.open_chat_artifact_full_view(url, name, kind, size, cx);
+                }
+                ImageViewerTarget::GlobalChat => {
+                    self.open_global_chat_artifact_full_view(url, name, kind, size, cx);
+                }
+            },
             ContextMenuAction::OpenArtifactInBrowser {
                 url,
                 name,
                 kind,
                 size,
-            } => {
-                self.preview_chat_artifact_in_browser(url, name, kind, size, cx);
-            }
+            } => match self.active_chat_attachment_target() {
+                ImageViewerTarget::ProjectChat => {
+                    self.preview_chat_artifact_in_browser(url, name, kind, size, cx);
+                }
+                ImageViewerTarget::GlobalChat => {
+                    self.preview_global_chat_artifact_in_browser(url, name, kind, size, cx);
+                }
+            },
             ContextMenuAction::RenameChatArchive {
                 conversation_id,
                 current_title,
@@ -13552,6 +13599,7 @@ impl Render for DesktopShell {
                     self,
                     &self.global_chat_composer_input,
                     &self.global_chat_rename_input,
+                    window,
                     cx,
                 ),
                 NavRoute::Board {
@@ -13679,6 +13727,7 @@ impl Render for DesktopShell {
         let onboard_modal_overlay = self
             .onboard_modal
             .as_ref()
+            .filter(|modal| !modal.origin_global_chat)
             .map(|modal| render_onboard_modal(self, modal, window, cx));
 
         let modal_overlay = self.modal.as_ref().map(|modal| {
@@ -13852,7 +13901,10 @@ impl Render for DesktopShell {
                 }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if this.onboard_modal.is_none()
+                if this
+                    .onboard_modal
+                    .as_ref()
+                    .is_none_or(|m| m.origin_global_chat)
                     && this.modal.is_none()
                     && !this.palette_state.open
                     && !this.more_menu_open
@@ -13888,8 +13940,22 @@ impl Render for DesktopShell {
                     return;
                 }
                 if ev.keystroke.key.as_str() == "escape" {
-                    if this.onboard_modal.is_some() {
+                    if this
+                        .onboard_modal
+                        .as_ref()
+                        .is_some_and(|m| !m.origin_global_chat)
+                    {
                         this.close_onboard_modal(window, cx);
+                        cx.stop_propagation();
+                    } else if this.global_chat_state.draft_panel_open
+                        && !this.more_menu_open
+                        && !this.switcher_open
+                        && this.chat_state.image_viewer.is_none()
+                        && this.global_chat_state.image_viewer.is_none()
+                    {
+                        this.global_chat_state.draft_panel_open = false;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
                         cx.stop_propagation();
                     } else if this.more_menu_open {
                         this.close_more_menu(cx);
@@ -16263,13 +16329,16 @@ fn cached_attachment_image_for_target(
         },
         ImageViewerTarget::GlobalChat => match global_chat_state.cached_images.get(url) {
             Some(CachedAttachmentImage::Ready { image, .. }) => Some(image.clone()),
-            _ => global_chat_state.image_viewer.as_ref().and_then(|viewer| {
-                viewer
-                    .items
-                    .iter()
-                    .find(|entry| entry.url == url)
-                    .map(|entry| entry.image.clone())
-            }),
+            _ => match global_chat_state.cached_svg_previews.get(url) {
+                Some(CachedSvgPreview::Ready { image, .. }) => Some(image.clone()),
+                _ => global_chat_state.image_viewer.as_ref().and_then(|viewer| {
+                    viewer
+                        .items
+                        .iter()
+                        .find(|entry| entry.url == url)
+                        .map(|entry| entry.image.clone())
+                }),
+            },
         },
     }
 }
@@ -17918,6 +17987,34 @@ mod tests {
         )
         .expect("global image");
         assert_eq!(got_global_img.bytes, global_bytes);
+
+        let global_svg_bytes = b"global-svg-raster".to_vec();
+        let global_svg_img = Arc::new(Image::from_bytes(ImageFormat::Png, global_svg_bytes.clone()));
+        global_chat_state.cached_svg_previews.insert(
+            "/diagram.svg".to_string(),
+            CachedSvgPreview::Ready {
+                image: global_svg_img,
+                width: 64,
+                height: 64,
+            },
+        );
+        let got_global_svg = cached_attachment_image_for_target(
+            ImageViewerTarget::GlobalChat,
+            "/diagram.svg",
+            &chat_state,
+            &global_chat_state,
+        )
+        .expect("global svg preview image");
+        assert_eq!(got_global_svg.bytes, global_svg_bytes);
+        assert!(
+            cached_attachment_image_for_target(
+                ImageViewerTarget::ProjectChat,
+                "/diagram.svg",
+                &chat_state,
+                &global_chat_state,
+            )
+            .is_none()
+        );
 
         let got_viewer_img = cached_attachment_image_for_target(
             ImageViewerTarget::GlobalChat,

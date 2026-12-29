@@ -776,6 +776,16 @@ impl DesktopShell {
     }
 
     pub(crate) fn close_onboard_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .onboard_modal
+            .as_ref()
+            .is_some_and(|m| m.origin_global_chat)
+        {
+            self.global_chat_state.draft_panel_open = false;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
         if let Some(mut modal) = self.onboard_modal.take() {
             modal.abort_clone_polling();
             window.focus(&self.focus_handle, cx);
@@ -1564,6 +1574,8 @@ impl DesktopShell {
                                 this.load_projects(Some(pid.clone()), None, false, cx);
                                 if valid_instance {
                                     if origin_global_chat {
+                                        this.global_chat_state.draft_panel_open = false;
+                                        this.global_chat_state.pending_auto_open_draft = None;
                                         let label = if display_name.is_empty() {
                                             pid.clone()
                                         } else {
@@ -1614,6 +1626,81 @@ pub fn render_onboard_modal(
     shell: &DesktopShell,
     state: &OnboardModalState,
     window: &mut Window,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let theme = TpTheme::global(cx).clone();
+    let palette = theme.palette;
+    let viewport_h = window.viewport_size().height;
+    let rem_size = window.rem_size();
+    let preferred_h = rems(44.).to_pixels(rem_size);
+    let max_h = (viewport_h - rems(3.).to_pixels(rem_size)).max(px(380.));
+    let card_h = preferred_h.min(max_h);
+
+    div()
+        .id("onboard-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(hsla(0., 0., 0., 0.55))
+        .p_6()
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.close_onboard_modal(window, cx);
+        }))
+        .child(
+            v_flex()
+                .id("onboard-modal-card")
+                .w(rems(46.))
+                .max_w_full()
+                .h(card_h)
+                .max_h(max_h)
+                .rounded_xl()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .text_color(palette.text_main)
+                .shadow_lg()
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(render_onboard_inner(shell, state, false, cx)),
+        )
+        .into_any_element()
+}
+
+pub fn render_onboard_panel(
+    shell: &DesktopShell,
+    state: &OnboardModalState,
+    _window: &mut Window,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let theme = TpTheme::global(cx).clone();
+    let palette = theme.palette;
+
+    v_flex()
+        .id("global-chat-draft-side-panel")
+        .w(px(440.))
+        .flex_shrink_0()
+        .h_full()
+        .min_h_0()
+        .border_l_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .text_color(palette.text_main)
+        .overflow_hidden()
+        .child(render_onboard_inner(shell, state, true, cx))
+        .into_any_element()
+}
+
+fn render_onboard_inner(
+    shell: &DesktopShell,
+    state: &OnboardModalState,
+    is_panel: bool,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let theme = TpTheme::global(cx).clone();
@@ -1714,6 +1801,19 @@ pub fn render_onboard_modal(
         }
     };
 
+    let header_px = if is_panel { px(16.) } else { px(24.) };
+    let header_title = if is_panel {
+        "프로젝트 초안"
+    } else {
+        "새 프로젝트"
+    };
+    let close_label = if is_panel { "닫기" } else { "취소" };
+    let header_sub = if is_panel {
+        "닫아도 작성 중인 내용은 유지돼요. 저장하면 목록이 갱신돼요."
+    } else {
+        "한 단계씩 정해요. 이전으로 돌아가도 입력은 그대로예요. 검사, 배포 규칙, 에이전트는 등록한 뒤 설정 탭에서 바꿔요."
+    };
+
     let footer = h_flex()
         .flex_shrink_0()
         .justify_between()
@@ -1722,7 +1822,7 @@ pub fn render_onboard_modal(
         .border_t_1()
         .border_color(palette.border)
         .bg(palette.grey.s50)
-        .px_6()
+        .px(header_px)
         .py_3p5()
         .child(
             h_flex()
@@ -1770,7 +1870,7 @@ pub fn render_onboard_modal(
                 .child(
                     Button::new("onboard-cancel")
                         .secondary()
-                        .label("취소")
+                        .label(close_label)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.close_onboard_modal(window, cx);
                         })),
@@ -1796,135 +1896,104 @@ pub fn render_onboard_modal(
                 }),
         );
 
-    let viewport_h = window.viewport_size().height;
-    let rem_size = window.rem_size();
-    let preferred_h = rems(44.).to_pixels(rem_size);
-    let max_h = (viewport_h - rems(3.).to_pixels(rem_size)).max(px(380.));
-    let card_h = preferred_h.min(max_h);
-
-    div()
-        .id("onboard-modal-backdrop")
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(hsla(0., 0., 0., 0.55))
-        .p_6()
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.close_onboard_modal(window, cx);
-        }))
+    v_flex()
+        .flex_1()
+        .w_full()
+        .h_full()
+        .min_h_0()
+        .overflow_hidden()
         .child(
             v_flex()
-                .id("onboard-modal-card")
-                .w(rems(46.))
-                .max_w_full()
-                .h(card_h)
-                .max_h(max_h)
-                .rounded_xl()
-                .border_1()
+                .flex_shrink_0()
+                .gap_3()
+                .border_b_1()
                 .border_color(palette.border)
-                .bg(palette.surface)
-                .text_color(palette.text_main)
-                .shadow_lg()
-                .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(|_, _, cx| {
-                    cx.stop_propagation();
-                })
+                .px(header_px)
+                .py_4()
                 .child(
-                    v_flex()
-                        .flex_shrink_0()
+                    h_flex()
+                        .justify_between()
+                        .items_start()
                         .gap_3()
-                        .border_b_1()
-                        .border_color(palette.border)
-                        .px_6()
-                        .py_4()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_start()
-                                .gap_3()
-                                .child(
-                                    v_flex()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_lg()
-                                                .font_bold()
-                                                .text_color(palette.text_main)
-                                                .child("새 프로젝트"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(text_secondary_size())
-                                                .text_color(palette.text_muted)
-                                                .child("한 단계씩 정해요. 이전으로 돌아가도 입력은 그대로예요. 검사, 배포 규칙, 에이전트는 등록한 뒤 설정 탭에서 바꿔요."),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("onboard-modal-close")
-                                        .ghost()
-                                        .icon(IconName::Close)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.close_onboard_modal(window, cx);
-                                        })),
-                                ),
-                        )
-                        .child(step_pills),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
                         .child(
                             v_flex()
-                                .id("onboard-modal-scroll")
-                                .size_full()
-                                .overflow_y_scrollbar()
-                                .gap_4()
-                                .px_6()
-                                .py_5()
-                                .when(state.from_draft, |col| {
-                                    let banner_text = match state
-                                        .draft_description
-                                        .as_deref()
-                                        .filter(|s| !s.trim().is_empty())
-                                    {
-                                        Some(desc) => format!(
-                                            "전체 대화의 project-draft 초안에서 항목을 채웠어요. 확인 후 필요하면 수정하세요. ({desc})"
-                                        ),
-                                        None => "전체 대화의 project-draft 초안에서 항목을 채웠어요. 확인 후 필요하면 수정하세요.".to_string(),
-                                    };
-                                    col.child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .rounded_lg()
-                                            .border_1()
-                                            .border_color(palette.info.s200)
-                                            .bg(palette.info.s50)
-                                            .px_3()
-                                            .py_2()
-                                            .text_size(text_secondary_size())
-                                            .text_color(palette.info.s800)
-                                            .child(pill_badge(
-                                                "AI 초안",
-                                                PillTone::Info,
-                                                &palette,
-                                                None,
-                                            ))
-                                            .child(div().flex_1().min_w_0().child(banner_text)),
-                                    )
-                                })
-                                .child(step_content),
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_bold()
+                                        .text_color(palette.text_main)
+                                        .child(header_title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(text_secondary_size())
+                                        .text_color(palette.text_muted)
+                                        .child(header_sub),
+                                ),
+                        )
+                        .child(
+                            Button::new("onboard-modal-close")
+                                .ghost()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_onboard_modal(window, cx);
+                                })),
                         ),
                 )
-                .child(footer),
+                .child(step_pills),
         )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
+                    v_flex()
+                        .id("onboard-modal-scroll")
+                        .size_full()
+                        .overflow_y_scrollbar()
+                        .gap_4()
+                        .px(header_px)
+                        .py_5()
+                        .when(state.from_draft, |col| {
+                            let banner_text = match state
+                                .draft_description
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                Some(desc) => format!(
+                                    "전체 대화의 project-draft 초안에서 항목을 채웠어요. 확인 후 필요하면 수정하세요. ({desc})"
+                                ),
+                                None => "전체 대화의 project-draft 초안에서 항목을 채웠어요. 확인 후 필요하면 수정하세요.".to_string(),
+                            };
+                            col.child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(palette.info.s200)
+                                    .bg(palette.info.s50)
+                                    .px_3()
+                                    .py_2()
+                                    .text_size(text_secondary_size())
+                                    .text_color(palette.info.s800)
+                                    .child(pill_badge(
+                                        "AI 초안",
+                                        PillTone::Info,
+                                        &palette,
+                                        None,
+                                    ))
+                                    .child(div().flex_1().min_w_0().child(banner_text)),
+                            )
+                        })
+                        .child(step_content),
+                ),
+        )
+        .child(footer)
         .into_any_element()
 }
 
