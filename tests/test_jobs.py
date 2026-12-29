@@ -262,7 +262,12 @@ class JobsEngineTest(unittest.TestCase):
             "while True: time.sleep(0.05)\n"
         )
         stubborn = self._start([sys.executable, "-c", stubborn_script], name="stubborn")
-        self.assertTrue(_wait_until(child_pid_file.exists, timeout=5.0))
+        self.assertTrue(
+            _wait_until(
+                lambda: child_pid_file.is_file() and child_pid_file.read_text(encoding="utf-8").strip().isdigit(),
+                timeout=5.0,
+            )
+        )
         gc_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
 
         stopped = jobs.stop_job(stubborn["job_id"], base=self.jobs_dir, grace=0.2)
@@ -376,12 +381,21 @@ class JobsEngineTest(unittest.TestCase):
             finally:
                 done_evt.set()
 
-        t = threading.Thread(target=waiter, daemon=True)
-        t.start()
-        meta_file = self.jobs_dir / "meta" / f"{job['job_id']}.json"
-        meta_file.unlink()
-        gate.write_text("done")
-        self.assertTrue(done_evt.wait(timeout=5.0))
+        entered_loop = threading.Event()
+        orig_refresh = jobs._refresh_job_or_reconcile
+
+        def spy_refresh(root, current):
+            entered_loop.set()
+            return orig_refresh(root, current)
+
+        with mock.patch.object(jobs, "_refresh_job_or_reconcile", side_effect=spy_refresh):
+            t = threading.Thread(target=waiter, daemon=True)
+            t.start()
+            self.assertTrue(entered_loop.wait(timeout=5.0))
+            meta_file = self.jobs_dir / "meta" / f"{job['job_id']}.json"
+            meta_file.unlink()
+            gate.write_text("done")
+            self.assertTrue(done_evt.wait(timeout=5.0))
         self.assertEqual(len(result_holder), 1)
         finished, timed_out = result_holder[0]
         self.assertFalse(timed_out)
@@ -460,6 +474,55 @@ class JobsEngineTest(unittest.TestCase):
 
             jobs.stop_job(job["job_id"], base=self.jobs_dir, grace=0.2)
             self.assertIsNone(cleanup._busy(con, str(self.work_dir), {}))
+
+    def test_ps_fallback_detects_zombies_and_exiting_processes_without_procfs(self):
+        # Simulate macOS/BSD environments where /proc is absent.
+        with (
+            mock.patch("os.kill", return_value=None),
+            mock.patch.object(Path, "is_file", return_value=False),
+            mock.patch.object(Path, "is_dir", return_value=False),
+        ):
+            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["ps"], 0, "Zs\n", "")):
+                self.assertFalse(_pid_alive(4242))
+            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["ps"], 0, "Ss\n", "")):
+                self.assertTrue(_pid_alive(4242))
+            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["ps"], 1, "", "")):
+                self.assertFalse(_pid_alive(4242))
+
+            with mock.patch.object(jobs, "_reap_if_child", return_value=None):
+                with mock.patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(["ps"], 0, "Z   (python3)\n", ""),
+                ):
+                    self.assertEqual(jobs._wrapper_pid_state(4242, "job-123"), (False, False, None))
+                with mock.patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(["ps"], 0, "SE  (python3)\n", ""),
+                ):
+                    self.assertEqual(jobs._wrapper_pid_state(4242, "job-123"), (False, False, None))
+                with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["ps"], 0, "S\n", "")):
+                    self.assertEqual(jobs._wrapper_pid_state(4242, "job-123"), (False, False, None))
+                with mock.patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(
+                        ["ps"], 0, "Ss  python3 -m ticket_pilot.jobs --job-id job-123\n", ""
+                    ),
+                ):
+                    self.assertEqual(jobs._wrapper_pid_state(4242, "job-123"), (True, False, None))
+                with mock.patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(["ps"], 0, "S   /bin/sleep 60\n", ""),
+                ):
+                    self.assertEqual(jobs._wrapper_pid_state(4242, "job-123"), (False, True, None))
+
+            ps_table = "0 0 R\n100 100 Zs\n200 200 S\n201 200 S+\n"
+            with (
+                mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["ps"], 0, ps_table, "")),
+                mock.patch.object(
+                    jobs, "_in_session", side_effect=lambda pid, sess: pid in (0, 100, 200, 201) and sess == 100
+                ),
+            ):
+                self.assertEqual(jobs._session_members(100), {200: 200, 201: 200})
 
 
 class JobsCliTest(unittest.TestCase):
@@ -569,10 +632,29 @@ def _pid_alive(pid: int) -> bool:
         return True
     proc_stat = Path("/proc") / str(pid) / "stat"
     if proc_stat.is_file():
-        text = proc_stat.read_text(encoding="utf-8", errors="replace")
+        try:
+            text = proc_stat.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
         rparen = text.rfind(")")
         if rparen != -1 and text[rparen + 1 :].split()[:1] == ["Z"]:
             return False
+        return True
+    if Path("/proc").is_dir():
+        return False
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "stat="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    stat = proc.stdout.strip()
+    if proc.returncode != 0 or not stat or stat.startswith("Z"):
+        return False
     return True
 
 

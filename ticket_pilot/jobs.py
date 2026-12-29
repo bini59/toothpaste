@@ -177,6 +177,8 @@ def _prune_spawned_procs() -> None:
 
 
 def _in_session(pid: int, session: int) -> bool:
+    if pid <= 0 or session <= 0:
+        return False
     try:
         return os.getsid(pid) == session
     except (PermissionError, ProcessLookupError, OSError):
@@ -209,7 +211,9 @@ def _session_members(session: int) -> dict[int, int]:
             except ValueError:
                 continue
             if sid == session:
-                members[int(entry.name)] = pgid
+                member_pid = int(entry.name)
+                if member_pid > 0 and pgid > 0:
+                    members[member_pid] = pgid
         return members
 
     try:
@@ -231,6 +235,8 @@ def _session_members(session: int) -> dict[int, int]:
             continue
         pid = int(parts[0])
         pgid = int(parts[1])
+        if pid <= 0 or pgid <= 0:
+            continue
         if _in_session(pid, session):
             members[pid] = pgid
     return members
@@ -257,8 +263,10 @@ def _wrapper_pid_state(pid: int, job_id: str) -> tuple[bool, bool, int | None]:
                 state_fields = stat_text[rparen + 1 :].split()
                 if state_fields and state_fields[0] == "Z":
                     return False, False, None
-            cmdline = (proc_dir / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
+            cmdline = (proc_dir / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
         except (FileNotFoundError, PermissionError, ProcessLookupError, OSError):
+            return False, False, None
+        if not cmdline:
             return False, False, None
         if job_id in cmdline:
             return True, False, None
@@ -279,11 +287,13 @@ def _wrapper_pid_state(pid: int, job_id: str) -> tuple[bool, bool, int | None]:
         return False, False, None
     parts = line.split(None, 1)
     stat = parts[0]
-    args = parts[1] if len(parts) > 1 else ""
+    args = parts[1].strip() if len(parts) > 1 else ""
     if stat.startswith("Z"):
         return False, False, None
     if job_id in args:
         return True, False, None
+    if not args or "E" in stat:
+        return False, False, None
     return False, True, None
 
 
@@ -801,6 +811,8 @@ def wait_job(
 
 def _signal_groups(session: int, groups: set[int], sig: int) -> None:
     for group in sorted(groups):
+        if group <= 0:
+            continue
         try:
             os.killpg(group, sig)
         except ProcessLookupError:
