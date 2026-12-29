@@ -125,7 +125,7 @@ test("runActivity helpers, SSE reducer, TicketCard activity block, and TicketDet
     assert.match(html, /Bash/);
     assert.match(html, /npm run check/);
     assert.match(html, /14 tool calls/);
-    assert.match(html, /실행 상세 열기/);
+    assert.match(html, /상세\/개입 열기/);
     assert(html.includes(`href="${blockedTicketHref(demo.id, ticket.gid)}"`));
 
     // Non-active card does not render run activity block.
@@ -143,7 +143,7 @@ test("runActivity helpers, SSE reducer, TicketCard activity block, and TicketDet
       onDrop: noop,
     }));
     assert.doesNotMatch(queuedHtml, /data-testid="run-activity-block"/);
-    assert.doesNotMatch(queuedHtml, /실행 상세 열기/);
+    assert.doesNotMatch(queuedHtml, /상세\/개입 열기/);
 
     // TicketDetail renders LiveRunPanel when activeRunId is set, without spurious "막힘이 해소됐어요".
     const detailHtml = renderToStaticMarkup(createElement(TicketDetail, {
@@ -158,6 +158,10 @@ test("runActivity helpers, SSE reducer, TicketCard activity block, and TicketDet
       activeRunId: 12,
     }));
     assert.match(detailHtml, /aria-label="실시간 에이전트 활동"/);
+    assert.match(detailHtml, /data-testid="ticket-intervention-bar"/);
+    assert.match(detailHtml, /추가 지시 보내기/);
+    assert.match(detailHtml, /일시정지/);
+    assert.match(detailHtml, /에이전트 교체/);
     assert.match(detailHtml, /지시 본문/);
     assert.doesNotMatch(detailHtml, /현재 막힘이 해소됐어요/);
   } finally {

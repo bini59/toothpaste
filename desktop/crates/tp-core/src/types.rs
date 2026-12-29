@@ -119,6 +119,7 @@ define_domain_enum! {
     /// Blocked run reasons (`ticket_pilot/domain.py::BlockReason`).
     pub enum BlockReason {
         Blocked => "blocked",
+        Paused => "paused",
         Violation => "violation",
         AgentExit => "agent_exit",
         AgentTimeout => "agent_timeout",

@@ -15,6 +15,8 @@ export interface BoardActions {
   onOverride: (gid: string, reason: string) => void;
   onReply: (gid: string, text: string) => void;
   onDrop: (gid: string) => void;
+  onPause?: (gid: string) => void;
+  onResume?: (gid: string) => void;
 }
 interface Props extends BoardActions {
   s: State;

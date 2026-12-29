@@ -197,6 +197,7 @@ TicketSourceLiteral = Literal["asana", "github", "notion", "none"]
 
 class BlockReason(StrEnum):
     BLOCKED = "blocked"
+    PAUSED = "paused"
     VIOLATION = "violation"
     AGENT_EXIT = "agent_exit"
     AGENT_TIMEOUT = "agent_timeout"
@@ -207,6 +208,7 @@ class BlockReason(StrEnum):
 
 BlockReasonLiteral = Literal[
     "blocked",
+    "paused",
     "violation",
     "agent_exit",
     "agent_timeout",

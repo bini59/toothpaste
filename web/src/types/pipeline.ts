@@ -58,7 +58,7 @@ export interface RunStall {
   terminal?: string | null;
 }
 type WorkspaceStatus = "todo" | "in-progress" | "in-review" | "completed";
-type BlockReason = "blocked" | "violation" | "agent_exit" | "agent_timeout" | "agent_limit" | "rework_cap" | "check_fail";
+type BlockReason = "blocked" | "paused" | "violation" | "agent_exit" | "agent_timeout" | "agent_limit" | "rework_cap" | "check_fail";
 type PRState = "OPEN" | "MERGED" | "CLOSED";
 type PRMergeable = "MERGEABLE" | "CONFLICTING";
 export type CheckStatus = "running" | "pass" | "fail" | "flaky" | "timeout" | "error" | "ci_pending";
