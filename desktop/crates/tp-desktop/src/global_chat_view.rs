@@ -330,6 +330,11 @@ impl GlobalChatViewState {
         false
     }
 
+    pub fn close_draft_panel_for_navigation(&mut self) {
+        self.draft_panel_open = false;
+        self.pending_auto_open_draft = None;
+    }
+
     pub fn reset_draft_panel_tracking(&mut self) {
         self.draft_panel_open = false;
         self.pending_auto_open_draft = None;
@@ -500,7 +505,7 @@ impl DesktopShell {
                 self.global_chat_state.expanded_artifact_code.clear();
                 self.global_chat_state.invalidate_artifact_preview_requests();
                 self.global_chat_state.clarify_ui.reset();
-                self.global_chat_state.reset_draft_panel_tracking();
+                self.global_chat_state.close_draft_panel_for_navigation();
                 self.global_chat_state.saved_project_banner = None;
                 let scroll_action = self
                     .global_chat_state
@@ -676,7 +681,7 @@ impl DesktopShell {
         self.global_chat_state.expanded_artifact_code.clear();
         self.global_chat_state.invalidate_artifact_preview_requests();
         self.global_chat_state.clarify_ui.reset();
-        self.global_chat_state.reset_draft_panel_tracking();
+        self.global_chat_state.close_draft_panel_for_navigation();
         let scroll_action = self
             .global_chat_state
             .scroll_tracker
@@ -910,6 +915,15 @@ impl DesktopShell {
                             );
                             this.global_chat_state.expanded_draft_json.clear();
                             this.global_chat_state.clarify_ui.reset();
+                            this.global_chat_state.reset_draft_panel_tracking();
+                            if this
+                                .onboard_modal
+                                .as_ref()
+                                .is_some_and(|m| m.origin_global_chat)
+                                && let Some(mut modal) = this.onboard_modal.take()
+                            {
+                                modal.abort_clone_polling();
+                            }
                             this.global_chat_state.saved_project_banner = None;
                             this.global_chat_state.reset_notice = Some(
                                 "새 주제로 전환했어요. 이전 대화는 위쪽 타임라인에 그대로 남아 있어요."
@@ -2516,6 +2530,7 @@ pub fn render_global_chat_view(
     }
 
     let show_draft_panel = !is_archive
+        && active_draft.is_some()
         && state.draft_panel_open
         && shell
             .onboard_modal
@@ -5065,10 +5080,23 @@ mod tests {
         assert!(!state.record_auto_open_draft_if_new());
 
         state.draft_panel_open = true;
+        state.pending_auto_open_draft = Some(draft.clone());
+        let saved_key = state.last_auto_opened_draft_key.clone();
+        state.close_draft_panel_for_navigation();
+        assert!(!state.draft_panel_open);
+        assert!(state.pending_auto_open_draft.is_none());
+        assert_eq!(state.last_auto_opened_draft_key, saved_key);
+        // Returning to main with the same draft must not auto-reopen or overwrite edits.
+        assert!(!state.record_auto_open_draft_if_new());
+
+        state.draft_panel_open = true;
+        state.pending_auto_open_draft = Some(draft);
         state.reset_draft_panel_tracking();
         assert!(!state.draft_panel_open);
         assert!(state.pending_auto_open_draft.is_none());
         assert!(state.last_auto_opened_draft_key.is_empty());
+        // After a full reset (e.g. new topic), the same draft key may auto-open again.
+        assert!(state.record_auto_open_draft_if_new());
     }
 
     #[test]

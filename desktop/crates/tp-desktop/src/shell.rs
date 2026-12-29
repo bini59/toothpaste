@@ -10414,17 +10414,27 @@ impl DesktopShell {
                 name,
                 kind,
                 size,
-            } => {
-                self.open_chat_artifact_full_view(url, name, kind, size, cx);
-            }
+            } => match self.active_chat_attachment_target() {
+                ImageViewerTarget::ProjectChat => {
+                    self.open_chat_artifact_full_view(url, name, kind, size, cx);
+                }
+                ImageViewerTarget::GlobalChat => {
+                    self.open_global_chat_artifact_full_view(url, name, kind, size, cx);
+                }
+            },
             ContextMenuAction::OpenArtifactInBrowser {
                 url,
                 name,
                 kind,
                 size,
-            } => {
-                self.preview_chat_artifact_in_browser(url, name, kind, size, cx);
-            }
+            } => match self.active_chat_attachment_target() {
+                ImageViewerTarget::ProjectChat => {
+                    self.preview_chat_artifact_in_browser(url, name, kind, size, cx);
+                }
+                ImageViewerTarget::GlobalChat => {
+                    self.preview_global_chat_artifact_in_browser(url, name, kind, size, cx);
+                }
+            },
             ContextMenuAction::RenameChatArchive {
                 conversation_id,
                 current_title,
@@ -15090,13 +15100,16 @@ fn cached_attachment_image_for_target(
         },
         ImageViewerTarget::GlobalChat => match global_chat_state.cached_images.get(url) {
             Some(CachedAttachmentImage::Ready { image, .. }) => Some(image.clone()),
-            _ => global_chat_state.image_viewer.as_ref().and_then(|viewer| {
-                viewer
-                    .items
-                    .iter()
-                    .find(|entry| entry.url == url)
-                    .map(|entry| entry.image.clone())
-            }),
+            _ => match global_chat_state.cached_svg_previews.get(url) {
+                Some(CachedSvgPreview::Ready { image, .. }) => Some(image.clone()),
+                _ => global_chat_state.image_viewer.as_ref().and_then(|viewer| {
+                    viewer
+                        .items
+                        .iter()
+                        .find(|entry| entry.url == url)
+                        .map(|entry| entry.image.clone())
+                }),
+            },
         },
     }
 }
@@ -16703,6 +16716,34 @@ mod tests {
         )
         .expect("global image");
         assert_eq!(got_global_img.bytes, global_bytes);
+
+        let global_svg_bytes = b"global-svg-raster".to_vec();
+        let global_svg_img = Arc::new(Image::from_bytes(ImageFormat::Png, global_svg_bytes.clone()));
+        global_chat_state.cached_svg_previews.insert(
+            "/diagram.svg".to_string(),
+            CachedSvgPreview::Ready {
+                image: global_svg_img,
+                width: 64,
+                height: 64,
+            },
+        );
+        let got_global_svg = cached_attachment_image_for_target(
+            ImageViewerTarget::GlobalChat,
+            "/diagram.svg",
+            &chat_state,
+            &global_chat_state,
+        )
+        .expect("global svg preview image");
+        assert_eq!(got_global_svg.bytes, global_svg_bytes);
+        assert!(
+            cached_attachment_image_for_target(
+                ImageViewerTarget::ProjectChat,
+                "/diagram.svg",
+                &chat_state,
+                &global_chat_state,
+            )
+            .is_none()
+        );
 
         let got_viewer_img = cached_attachment_image_for_target(
             ImageViewerTarget::GlobalChat,
