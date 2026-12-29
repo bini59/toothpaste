@@ -41,7 +41,7 @@ import { ago, deployable, indexState, milestones } from "./lib";
 import { applyAppUpdate } from "./pwa";
 import type { DeployRequest, LanMe } from "./types";
 import { Automations } from "./views/Automations";
-import { Board } from "./views/Board";
+import { Board, type BoardActions } from "./views/Board";
 import { Gardener } from "./views/Gardener";
 import { GlobalChat } from "./views/GlobalChat";
 import { Help } from "./views/Help";
@@ -228,7 +228,7 @@ export default function App({
   const onDrop = (gid: string) => act("/api/drop", { ticket: gid });
   const onPause = (gid: string) => act("/api/tickets/pause", { ticket: gid });
   const onResume = (gid: string) => act("/api/tickets/resume", { ticket: gid });
-  const actions = { onAssign, onSkip, onApprove, onOverride, onReply, onDrop, onPause, onResume };
+  const actions: BoardActions = { onAssign, onSkip, onApprove, onOverride, onReply, onDrop, onPause, onResume };
   const onMilestoneDone = async (parent: string, cancel: boolean, force = false): Promise<OtherSubtasksConflict | null> => {
     try {
       await milestoneDone(parent, cancel, force);
@@ -471,9 +471,9 @@ export default function App({
           ) : tab === "inbox" ? (
             <Inbox onChanged={loadProjects} onSelectProfile={handleSelectProfile} />
           ) : tab === "board" ? (
-            <Board s={s} I={I} projects={projects} {...actions} />
+            <Board s={s} I={I} projects={projects} actions={actions} />
           ) : tab === "milestones" ? (
-            <Milestones s={s} I={I} projects={projects} sub={sub} canGoBack={canGoBack} {...actions} onMilestoneDone={onMilestoneDone} onReload={load} />
+            <Milestones s={s} I={I} projects={projects} sub={sub} canGoBack={canGoBack} actions={actions} onMilestoneDone={onMilestoneDone} onReload={load} />
           ) : tab === "office" ? (
             <Office s={s} />
           ) : tab === "release" ? (

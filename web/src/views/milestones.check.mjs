@@ -8,6 +8,7 @@ test("Milestones List filters empty teammate milestones and collapses completed/
   const vite = await createServer({ appType: "custom", server: { middlewareMode: true, ws: false, watch: null } });
   try {
     const { List, Milestones, isMilestoneFinished, isMilestoneVisible } = await vite.ssrLoadModule("/src/views/Milestones.tsx");
+    const { createNoopBoardActions } = await vite.ssrLoadModule("/src/components/TicketCard.tsx");
     const { indexState, milestones } = await vite.ssrLoadModule("/src/lib.ts");
 
     const baseTicket = {
@@ -127,18 +128,23 @@ test("Milestones List filters empty teammate milestones and collapses completed/
 
     // Closed milestone detail hides 마일스톤 작업 완료 and dev 서버, and adapts back link to history
     const noop = () => {};
-    const actions = { onAssign: noop, onSkip: noop, onApprove: noop, onOverride: noop, onReply: noop, onDrop: noop, onMilestoneDone: noop, onReload: noop };
-    const closedDetailHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:ms-closed", ...actions }));
+    const detailProps = { actions: createNoopBoardActions(), onMilestoneDone: noop, onReload: noop };
+    const closedDetailHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:ms-closed", ...detailProps }));
     assert.match(closedDetailHtml, /닫힌 항목 B/);
     assert.match(closedDetailHtml, /← 마일스톤 목록/);
     assert.doesNotMatch(closedDetailHtml, /<button[^>]*>마일스톤 작업 완료<\/button>|dev 서버/);
 
-    const withBackDetailHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:ms-closed", canGoBack: true, ...actions }));
+    // Active milestone detail renders TicketCard with pause action from shared BoardActions
+    const activeDetailHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:ms-active", ...detailProps }));
+    assert.match(activeDetailHtml, /진행 하위 작업/);
+    assert.match(activeDetailHtml, /일시정지/);
+
+    const withBackDetailHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:ms-closed", canGoBack: true, ...detailProps }));
     assert.match(withBackDetailHtml, /← 돌아가기/);
 
-    const missingDirectHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:missing", canGoBack: false, ...actions }));
+    const missingDirectHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:missing", canGoBack: false, ...detailProps }));
     assert.match(missingDirectHtml, />목록으로<\/a>/);
-    const missingWithBackHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:missing", canGoBack: true, ...actions }));
+    const missingWithBackHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:missing", canGoBack: true, ...detailProps }));
     assert.match(missingWithBackHtml, />돌아가기<\/button>/);
 
     const { milestoneBackLabel, navigateMilestoneBack } = await vite.ssrLoadModule("/src/views/Milestones.tsx");

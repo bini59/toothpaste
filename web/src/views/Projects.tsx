@@ -171,7 +171,7 @@ export function Projects({ s, I, sub, onChanged, actions, list, error, onReload:
         <ProjectSettings project={cur} s={s} repoParam={conv} part={part} onRegister={() => setAdding("repo")}
           onChanged={() => { load(); onChanged(); }} onDeleted={() => { location.hash = "#projects"; }} />
       ) : section === "board" ? (
-        <Board s={s} I={I} project={cur} projects={list} {...actions} />
+        <Board s={s} I={I} project={cur} projects={list} actions={actions} />
       ) : section === "milestones" ? (
         <MilestoneList s={s} I={I} project={cur} />
       ) : section === "tickets" ? (

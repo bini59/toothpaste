@@ -16,19 +16,39 @@ import { ConfirmButton } from "./ConfirmButton";
 import { Select } from "./Select";
 import { StageBadge } from "./StageBadge";
 
-interface Props {
-  t: Ticket;
-  s: State;
-  I: Index;
-  projects: Project[] | null;
+export interface BoardActions {
   onAssign: (gid: string, repo: string) => void;
   onSkip: (gid: string, skip: boolean) => void;
   onApprove: (gid: string, cancel: boolean, override?: string, overrideReview?: string) => void;
   onOverride: (gid: string, reason: string) => void;
   onReply: (gid: string, text: string) => void;
   onDrop: (gid: string) => void;
-  onPause?: (gid: string) => void;
-  onResume?: (gid: string) => void;
+  onPause: (gid: string) => void;
+  onResume: (gid: string) => void;
+}
+
+/** @testonly */
+export function createNoopBoardActions(overrides?: Partial<BoardActions>): BoardActions {
+  const noop = () => {};
+  return {
+    onAssign: noop,
+    onSkip: noop,
+    onApprove: noop,
+    onOverride: noop,
+    onReply: noop,
+    onDrop: noop,
+    onPause: noop,
+    onResume: noop,
+    ...overrides,
+  };
+}
+
+interface Props {
+  t: Ticket;
+  s: State;
+  I: Index;
+  projects: Project[] | null;
+  actions: BoardActions;
   /** shown inside its milestone's detail page: no link back to it */
   inMilestoneView?: boolean;
   /** 프로젝트 board (TP-91): badges with the ticket's repos */
@@ -96,7 +116,7 @@ function ActiveRunActivity({
   );
 }
 
-function BlockedCardFallback({ t, reason, onReply }: { t: Ticket; reason?: string | null; onReply: Props["onReply"] }) {
+function BlockedCardFallback({ t, reason, onReply }: { t: Ticket; reason?: string | null; onReply: BoardActions["onReply"] }) {
   const [reply, setReply] = useState("");
   return (
     <details className="w-full text-xs text-text-muted">
@@ -122,7 +142,8 @@ function BlockedCardFallback({ t, reason, onReply }: { t: Ticket; reason?: strin
   );
 }
 
-export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onOverride, onReply, onDrop, onPause, onResume, inMilestoneView, repoBadge, activity }: Props) {
+export function TicketCard({ t, s, I, projects, actions, inMilestoneView, repoBadge, activity }: Props) {
+  const { onAssign, onSkip, onApprove, onOverride, onReply, onDrop, onPause, onResume } = actions;
   const blocked = BLOCKED_COLUMN.stages.includes(t.stage);
   const isActiveRun = ACTIVE_RUN_STAGES.includes(t.stage);
   // Match the inbox's first eligible project (settings order, with 미분류 last).
@@ -143,8 +164,8 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
   );
   const run = (I.runBy[t.gid] || []).at(-1);
   const isPaused = t.stage === "blocked" && run?.block_reason === "paused";
-  const showPauseBtn = isActiveRun && !!onPause;
-  const showResumeBtn = isPaused && !!onResume && !t.reply;
+  const showPauseBtn = isActiveRun;
+  const showResumeBtn = isPaused && !t.reply;
   const pr = [...(I.prBy[t.gid] || [])].sort((a, b) => b.number - a.number)[0];
   // the AI review of the current head, same as the host check (release.approval_target); tp check failures
   // (source 'check') show as the check badges
@@ -327,7 +348,7 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
           )}
           {showFallback && <BlockedCardFallback t={t} reason={blockError || run?.ws_comment} onReply={onReply} />}
           {showResumeBtn && (
-            <Button size="sm" className="w-full" onClick={() => onResume?.(t.gid)}>
+            <Button size="sm" className="w-full" onClick={() => onResume(t.gid)}>
               <Play className="h-3.5 w-3.5" aria-hidden /> 이어서 실행
             </Button>
           )}
@@ -336,7 +357,7 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
               size="sm"
               variant={run?.stall ? "primary" : "secondary"}
               className="w-full"
-              onClick={() => onPause?.(t.gid)}
+              onClick={() => onPause(t.gid)}
             >
               <Pause className="h-3.5 w-3.5" aria-hidden /> 일시정지
             </Button>
