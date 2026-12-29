@@ -1,5 +1,6 @@
 use crate::settings_view::{
-    render_save_bar, render_skills_panel, section_card, setting_row,
+    AgentPreviewState, render_agent_preview_card, render_save_bar, render_skills_panel,
+    section_card, setting_row,
 };
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
@@ -517,6 +518,7 @@ pub struct ProjectSettingsState {
 
     pub check_run_busy: bool,
     pub check_run_error: Option<String>,
+    pub agent_preview: AgentPreviewState,
 
     pub inputs: ProjectSettingsInputs,
 }
@@ -546,6 +548,7 @@ impl ProjectSettingsState {
             notion_error: None,
             check_run_busy: false,
             check_run_error: None,
+            agent_preview: AgentPreviewState::default(),
             inputs: ProjectSettingsInputs::new(window, cx),
         }
     }
@@ -566,6 +569,7 @@ impl ProjectSettingsState {
         self.notion_rows.clear();
         self.notion_preview = None;
         self.notion_error = None;
+        self.agent_preview.reset();
     }
 
     /// Replace `project_draft.notion` and atomically sync the `notion_contains_text`
@@ -2213,6 +2217,19 @@ fn render_repo_agent_section(
             .h(px(100.0))
             .into_any_element(),
         palette,
+    ))
+    .child(render_agent_preview_card(
+        "repo-agent-preview",
+        &ps.agent_preview,
+        true,
+        cfg.config
+            .global
+            .work_agent_conf()
+            .filter(|c| c.is_pool_mode())
+            .map_or(0, |c| c.pool.len()),
+        !repo_inherits_global,
+        palette,
+        cx,
     ))
     .into_any_element()
 }

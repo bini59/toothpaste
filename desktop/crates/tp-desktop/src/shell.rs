@@ -211,7 +211,10 @@ pub enum MonitoringSection {
     Hub,
     Metrics,
     ModelEval,
+    Dispatch,
     Reviews,
+    Deploy,
+    Cleanup,
     Log,
     SystemJobs,
     SettingsHistory,
@@ -348,7 +351,10 @@ impl NavRoute {
                 MonitoringSection::Hub => "#monitoring".to_string(),
                 MonitoringSection::Metrics => "#metrics".to_string(),
                 MonitoringSection::ModelEval => "#model-eval".to_string(),
+                MonitoringSection::Dispatch => "#dispatch".to_string(),
                 MonitoringSection::Reviews => "#reviews".to_string(),
+                MonitoringSection::Deploy => "#deploy".to_string(),
+                MonitoringSection::Cleanup => "#cleanup".to_string(),
                 MonitoringSection::Log => "#log".to_string(),
                 MonitoringSection::SystemJobs => "#jobs".to_string(),
                 MonitoringSection::SettingsHistory => "#history".to_string(),
@@ -406,7 +412,10 @@ impl NavRoute {
                 MonitoringSection::Hub => "모니터링".to_string(),
                 MonitoringSection::Metrics => "모니터링 · 지표".to_string(),
                 MonitoringSection::ModelEval => "모니터링 · 모델 평가".to_string(),
+                MonitoringSection::Dispatch => "모니터링 · 배차 담당".to_string(),
                 MonitoringSection::Reviews => "모니터링 · 리뷰어".to_string(),
+                MonitoringSection::Deploy => "모니터링 · 배포 담당".to_string(),
+                MonitoringSection::Cleanup => "모니터링 · 청소부".to_string(),
                 MonitoringSection::Log => "모니터링 · 전체 로그".to_string(),
                 MonitoringSection::SystemJobs => "모니터링 · 시스템 자동화".to_string(),
                 MonitoringSection::SettingsHistory => "모니터링 · 설정 이력".to_string(),
@@ -444,8 +453,10 @@ impl NavRoute {
 
     pub fn more_menu_active_label(&self) -> Option<&'static str> {
         match self {
+            Self::Milestones { .. } => Some("마일스톤"),
             Self::Gardener => Some("정원사"),
             Self::Office => Some("작업실"),
+            Self::Monitoring(MonitoringSection::ModelEval) => None,
             Self::Monitoring(_) => Some("모니터링"),
             Self::Help => Some("도움말"),
             Self::Start => Some("시작하기"),
@@ -455,7 +466,6 @@ impl NavRoute {
             | Self::Board { .. }
             | Self::Tickets
             | Self::Blocked { .. }
-            | Self::Milestones { .. }
             | Self::Release
             | Self::Automations
             | Self::Project { .. }
@@ -789,6 +799,20 @@ pub(crate) enum ShellAsyncEvent {
         req_seq: RequestToken,
         result: Result<TicketHistoryDetail, String>,
     },
+    RunStreamEventReceived {
+        profile_id: String,
+        req_seq: RequestToken,
+        event: tp_core::RunStreamEvent,
+    },
+    RunStreamConnectionChanged {
+        profile_id: String,
+        req_seq: RequestToken,
+        connection: tp_core::RunStreamConnection,
+    },
+    RunsActivityLoaded {
+        profile_id: String,
+        activities: tp_core::RunsActivityMap,
+    },
     BlockedActionDone {
         profile_id: String,
         error: Option<String>,
@@ -1094,7 +1118,7 @@ struct ProbeOutcome {
 pub struct DesktopShell {
     pub(crate) runtime: Arc<tokio::runtime::Runtime>,
     http: reqwest::Client,
-    store: Arc<ProfileStore>,
+    pub(crate) store: Arc<ProfileStore>,
     inbox_hub: Arc<MultiInboxHub>,
     active_session: Arc<ActiveProfileSession>,
     switch_tx: mpsc::UnboundedSender<Option<MultiInboxProfileInput>>,
@@ -1124,6 +1148,8 @@ pub struct DesktopShell {
     pub(crate) global_settings_state: GlobalSettingsState,
     pub(crate) project_settings_state: ProjectSettingsState,
     dev_poll_abort: Option<tokio::task::AbortHandle>,
+    run_stream_abort: Option<tokio::task::AbortHandle>,
+    run_activity_poll_abort: Option<tokio::task::AbortHandle>,
 
     pub(crate) dashboard_state: Option<DashboardState>,
     active_stream_connected: bool,
@@ -1132,6 +1158,7 @@ pub struct DesktopShell {
     pub(crate) route: NavRoute,
     route_history: RouteHistory,
     pub(crate) theme_preference: ThemePreference,
+    pub(crate) selected_theme_id: Option<String>,
     pub(crate) ui_scale_percent: u16,
     pub(crate) minimize_to_tray: bool,
     pub(crate) always_show_tray_icon: bool,
@@ -1221,6 +1248,12 @@ impl Drop for DesktopShell {
         if let Some(handle) = self.dev_poll_abort.take() {
             handle.abort();
         }
+        if let Some(handle) = self.run_stream_abort.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.run_activity_poll_abort.take() {
+            handle.abort();
+        }
         let hub = self.inbox_hub.clone();
         let session = self.active_session.clone();
         self.runtime.spawn(async move {
@@ -1228,6 +1261,42 @@ impl Drop for DesktopShell {
             session.shutdown().await;
         });
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveRunMissingTargetAction {
+    Clear,
+    WaitForStreamFinish,
+    FinalizeAndAbort,
+}
+
+pub(crate) fn route_polls_run_activity(route: &NavRoute) -> bool {
+    matches!(
+        route,
+        NavRoute::Board { .. }
+            | NavRoute::Project {
+                tab: ProjectTab::Board | ProjectTab::Milestones,
+                ..
+            }
+            | NavRoute::Milestones { .. }
+    )
+}
+
+pub(crate) fn plan_live_run_missing_target(
+    in_blocked_scope: bool,
+    stream_active: bool,
+    live_run: Option<&tp_core::RunStreamState>,
+    latest_run_id: Option<i64>,
+) -> LiveRunMissingTargetAction {
+    if !in_blocked_scope {
+        return LiveRunMissingTargetAction::Clear;
+    }
+    if stream_active
+        && live_run.is_some_and(|s| s.running && latest_run_id == Some(s.run_id))
+    {
+        return LiveRunMissingTargetAction::WaitForStreamFinish;
+    }
+    LiveRunMissingTargetAction::FinalizeAndAbort
 }
 
 impl DesktopShell {
@@ -1246,10 +1315,12 @@ impl DesktopShell {
         let store =
             Arc::new(ProfileStore::open_native().unwrap_or_else(|_| ProfileStore::in_memory()));
         let ui_scale_percent = store.ui_scale_percent();
+        let selected_theme_id = store.theme_id();
+        let theme_preference = ThemePreference::from_theme_id(selected_theme_id.as_deref());
         let minimize_to_tray = store.minimize_to_tray();
         let always_show_tray_icon = store.always_show_tray_icon();
         let native_notifications_enabled = store.native_notifications_enabled();
-        apply_tp_theme(ThemePreference::System, ui_scale_percent, Some(window), cx);
+        apply_tp_theme(theme_preference, ui_scale_percent, Some(window), cx);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let active_profile = store.active_profile();
@@ -1809,7 +1880,9 @@ impl DesktopShell {
             }));
         }
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
-            if this.theme_preference == ThemePreference::System {
+            if this.active_custom_theme().is_none()
+                && this.theme_preference == ThemePreference::System
+            {
                 apply_tp_theme(
                     ThemePreference::System,
                     this.ui_scale_percent,
@@ -1861,12 +1934,15 @@ impl DesktopShell {
             global_settings_state,
             project_settings_state,
             dev_poll_abort: None,
+            run_stream_abort: None,
+            run_activity_poll_abort: None,
             dashboard_state: None,
             active_stream_connected: false,
             active_status_error: None,
             route: NavRoute::Inbox,
             route_history: RouteHistory::default(),
-            theme_preference: ThemePreference::System,
+            theme_preference,
+            selected_theme_id,
             ui_scale_percent,
             minimize_to_tray,
             always_show_tray_icon,
@@ -1930,6 +2006,7 @@ impl DesktopShell {
             shell.load_projects(None, None, false, cx);
             shell.load_agent_usage(cx);
             shell.fetch_gardener_overview_data(cx);
+            shell.load_server_themes(cx);
         }
         shell.check_for_app_update(cx);
         shell.sync_app_menus(cx);
@@ -2163,6 +2240,8 @@ impl DesktopShell {
                         self.dashboard_state = Some(*state);
                         self.active_status_error = None;
                         self.sync_dev_server_poll();
+                        self.sync_run_activity_poll();
+                        self.sync_blocked_run_stream(cx);
                         self.sync_tray_menu();
                         if self
                             .usage_state
@@ -2208,7 +2287,10 @@ impl DesktopShell {
                                     MonitoringSection::Reviews => {
                                         self.fetch_monitoring_reviews(cx);
                                     }
-                                    MonitoringSection::Log => {
+                                    MonitoringSection::Dispatch
+                                    | MonitoringSection::Deploy
+                                    | MonitoringSection::Cleanup
+                                    | MonitoringSection::Log => {
                                         self.fetch_monitoring_log_data(cx);
                                     }
                                     MonitoringSection::SettingsHistory => {
@@ -3461,6 +3543,63 @@ impl DesktopShell {
                         self.blocked_state.error = Some(err);
                     }
                 }
+                self.sync_blocked_run_stream(cx);
+                cx.notify();
+            }
+            ShellAsyncEvent::RunStreamEventReceived {
+                profile_id,
+                req_seq,
+                event,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || !self.blocked_state.live_run_req.is_current(req_seq)
+                {
+                    return;
+                }
+                let is_done = matches!(event, tp_core::RunStreamEvent::Done(_));
+                if let Some(live) = self.blocked_state.live_run.as_mut() {
+                    live.apply_event(event);
+                }
+                if is_done {
+                    if let Some(handle) = self.run_stream_abort.take() {
+                        handle.abort();
+                    }
+                    self.reload_selected_blocked_history(cx);
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RunStreamConnectionChanged {
+                profile_id,
+                req_seq,
+                connection,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || !self.blocked_state.live_run_req.is_current(req_seq)
+                {
+                    return;
+                }
+                if connection == tp_core::RunStreamConnection::Closed {
+                    let was_active = self.run_stream_abort.take().is_some();
+                    if let Some(live) = self.blocked_state.live_run.as_mut() {
+                        live.connection = connection;
+                        live.running = false;
+                    }
+                    if was_active {
+                        self.reload_selected_blocked_history(cx);
+                    }
+                } else if let Some(live) = self.blocked_state.live_run.as_mut() {
+                    live.connection = connection;
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RunsActivityLoaded {
+                profile_id,
+                activities,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.board_state.run_activities = activities;
                 cx.notify();
             }
             ShellAsyncEvent::BlockedActionDone {
@@ -5172,6 +5311,12 @@ impl DesktopShell {
         if let Some(handle) = self.dev_poll_abort.take() {
             handle.abort();
         }
+        if let Some(handle) = self.run_stream_abort.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.run_activity_poll_abort.take() {
+            handle.abort();
+        }
         self.active_session.invalidate();
         let input = profile_id.and_then(|id| {
             self.cached_profile_inputs
@@ -5421,11 +5566,13 @@ impl DesktopShell {
             self.route_history.clear();
         }
         self.switch_active_session_to(profile_id, deleted_profile_id, window, cx);
+        self.reapply_active_theme(Some(window), cx);
         self.route = sanitize_route_for_profile_switch(&self.route, reset_scoped_route_params);
         self.sync_dev_server_poll();
         self.sync_tray_menu();
         if profile_id.is_some() {
             self.load_projects(None, None, false, cx);
+            self.load_server_themes(cx);
             if self.usage_state.should_refresh(profile_id) {
                 self.load_agent_usage(cx);
             }
@@ -5624,6 +5771,7 @@ impl DesktopShell {
             self.route_history.push(&self.route, &route);
         }
         if blocked_scope_of_route(&self.route) != blocked_scope_of_route(&route) {
+            self.abort_blocked_run_stream();
             self.blocked_state.clear_selection();
         }
         let was_on_global_chat = matches!(self.route, NavRoute::GlobalChat { .. });
@@ -5700,6 +5848,8 @@ impl DesktopShell {
             self.model_eval_state.leave_view();
         }
         self.sync_dev_server_poll();
+        self.sync_run_activity_poll();
+        self.sync_blocked_run_stream(cx);
         self.run_route_entry_load(entry_load, cx);
         self.sync_app_menus(cx);
         cx.notify();
@@ -5800,6 +5950,236 @@ impl DesktopShell {
         self.dev_poll_abort = Some(handle.abort_handle());
     }
 
+    fn sync_run_activity_poll(&mut self) {
+        let on_activity_route = route_polls_run_activity(&self.route);
+        let has_active_run = self.dashboard_state.as_ref().is_some_and(|d| {
+            d.tickets
+                .iter()
+                .any(|t| tp_core::ACTIVE_RUN_STAGES.contains(&t.stage.as_str()))
+        });
+        if !on_activity_route || !has_active_run {
+            if let Some(handle) = self.run_activity_poll_abort.take() {
+                handle.abort();
+            }
+            if !has_active_run && !self.board_state.run_activities.is_empty() {
+                self.board_state.run_activities.clear();
+            }
+            return;
+        }
+        if self.run_activity_poll_abort.is_some() {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let handle = self.runtime.spawn(async move {
+            loop {
+                if let Ok(activities) = client.fetch_runs_activity(None).await
+                    && tx
+                        .send(ShellAsyncEvent::RunsActivityLoaded {
+                            profile_id: profile_id.clone(),
+                            activities,
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+        });
+        self.run_activity_poll_abort = Some(handle.abort_handle());
+    }
+
+    pub(crate) fn abort_blocked_run_stream(&mut self) {
+        if let Some(handle) = self.run_stream_abort.take() {
+            handle.abort();
+        }
+        self.blocked_state.live_run_req.invalidate();
+    }
+
+    fn selected_blocked_latest_run_id(&self) -> Option<i64> {
+        let gid = self.blocked_state.selected_gid.as_deref()?;
+        let dashboard = self.dashboard_state.as_ref()?;
+        dashboard
+            .runs
+            .iter()
+            .filter(|r| r.ticket_gid == gid)
+            .max_by_key(|r| r.id)
+            .map(|r| r.id)
+    }
+
+    fn desired_live_run_target(&self) -> Option<(i64, String)> {
+        blocked_scope_of_route(&self.route)?;
+        let gid = self.blocked_state.selected_gid.as_deref()?;
+        let dashboard = self.dashboard_state.as_ref()?;
+        let ticket = dashboard.tickets.iter().find(|t| t.gid == gid);
+        let run = dashboard
+            .runs
+            .iter()
+            .filter(|r| r.ticket_gid == gid)
+            .max_by_key(|r| r.id)?;
+        let is_active_stage = ticket
+            .is_some_and(|t| tp_core::ACTIVE_RUN_STAGES.contains(&t.stage.as_str()));
+        let is_active_run = run.state.as_deref() == Some("active");
+        if !is_active_stage && !is_active_run {
+            return None;
+        }
+        let terminal = run.terminal.as_deref().unwrap_or("");
+        let paused = if run.block_reason.as_deref() == Some("paused") {
+            "paused"
+        } else {
+            "live"
+        };
+        let key = format!("{}:{terminal}:{paused}", run.id);
+        Some((run.id, key))
+    }
+
+    pub(crate) fn sync_blocked_run_stream(&mut self, cx: &mut Context<Self>) {
+        let Some((run_id, key)) = self.desired_live_run_target() else {
+            let action = plan_live_run_missing_target(
+                blocked_scope_of_route(&self.route).is_some(),
+                self.run_stream_abort.is_some(),
+                self.blocked_state.live_run.as_ref(),
+                self.selected_blocked_latest_run_id(),
+            );
+            match action {
+                LiveRunMissingTargetAction::Clear => {
+                    self.abort_blocked_run_stream();
+                    self.blocked_state.live_run_key = None;
+                    self.blocked_state.live_run = None;
+                }
+                LiveRunMissingTargetAction::WaitForStreamFinish => {}
+                LiveRunMissingTargetAction::FinalizeAndAbort => {
+                    let was_running = self
+                        .blocked_state
+                        .live_run
+                        .as_ref()
+                        .is_some_and(|s| s.running);
+                    self.abort_blocked_run_stream();
+                    if let Some(live) = self.blocked_state.live_run.as_mut()
+                        && live.running
+                    {
+                        live.running = false;
+                        live.connection = tp_core::RunStreamConnection::Closed;
+                    }
+                    if was_running {
+                        self.reload_selected_blocked_history(cx);
+                    }
+                }
+            }
+            return;
+        };
+        if self.blocked_state.live_run_key.as_deref() == Some(key.as_str())
+            && (self.run_stream_abort.is_some()
+                || self
+                    .blocked_state
+                    .live_run
+                    .as_ref()
+                    .is_some_and(|s| !s.running))
+        {
+            return;
+        }
+        self.spawn_blocked_run_stream(run_id, key, cx);
+    }
+
+    pub(crate) fn reconnect_blocked_run_stream(&mut self, cx: &mut Context<Self>) {
+        let Some((run_id, key)) = self.desired_live_run_target() else {
+            return;
+        };
+        self.spawn_blocked_run_stream(run_id, key, cx);
+    }
+
+    fn spawn_blocked_run_stream(
+        &mut self,
+        run_id: i64,
+        key: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.abort_blocked_run_stream();
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let req_seq = self.blocked_state.live_run_req.begin();
+        self.blocked_state.live_run_key = Some(key);
+        self.blocked_state.live_run = Some(tp_core::RunStreamState::new(run_id));
+        let tx = self.event_tx.clone();
+        let handle = self.runtime.spawn(async move {
+            let mut attempt: u32 = 0;
+            let mut last_running = true;
+            loop {
+                match client.connect_run_stream(run_id).await {
+                    Ok(mut stream) => {
+                        let mut finished = false;
+                        while let Some(item) = stream.next_event().await {
+                            match item {
+                                Ok(event) => {
+                                    if let tp_core::RunStreamEvent::Snapshot(ref snap) = event {
+                                        attempt = 0;
+                                        if let Some(running) = snap.running {
+                                            last_running = running;
+                                        }
+                                    }
+                                    let is_done =
+                                        matches!(event, tp_core::RunStreamEvent::Done(_));
+                                    if tx
+                                        .send(ShellAsyncEvent::RunStreamEventReceived {
+                                            profile_id: profile_id.clone(),
+                                            req_seq,
+                                            event,
+                                        })
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                    if is_done {
+                                        finished = true;
+                                        last_running = false;
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if finished || !last_running {
+                            let _ = tx.send(ShellAsyncEvent::RunStreamConnectionChanged {
+                                profile_id: profile_id.clone(),
+                                req_seq,
+                                connection: tp_core::RunStreamConnection::Closed,
+                            });
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        if !last_running {
+                            let _ = tx.send(ShellAsyncEvent::RunStreamConnectionChanged {
+                                profile_id: profile_id.clone(),
+                                req_seq,
+                                connection: tp_core::RunStreamConnection::Closed,
+                            });
+                            break;
+                        }
+                    }
+                }
+                if tx
+                    .send(ShellAsyncEvent::RunStreamConnectionChanged {
+                        profile_id: profile_id.clone(),
+                        req_seq,
+                        connection: tp_core::RunStreamConnection::Reconnecting,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                let backoff_ms = (1_000u64.saturating_mul(1u64 << attempt.min(4))).min(15_000);
+                attempt = attempt.saturating_add(1);
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            }
+        });
+        self.run_stream_abort = Some(handle.abort_handle());
+        cx.notify();
+    }
+
     pub(crate) fn set_ui_scale(
         &mut self,
         percent: u16,
@@ -5812,12 +6192,7 @@ impl DesktopShell {
         }
         self.ui_scale_percent = next;
         let _ = self.store.set_ui_scale_percent(next);
-        apply_tp_theme(
-            self.theme_preference,
-            self.ui_scale_percent,
-            Some(window),
-            cx,
-        );
+        self.reapply_active_theme(Some(window), cx);
         cx.notify();
     }
 
@@ -8917,7 +9292,10 @@ impl DesktopShell {
                 "monitoring" => self.open_monitoring(MonitoringSection::Hub, cx),
                 "metrics" => self.open_monitoring(MonitoringSection::Metrics, cx),
                 "model-eval" => self.open_monitoring(MonitoringSection::ModelEval, cx),
+                "dispatch" => self.open_monitoring(MonitoringSection::Dispatch, cx),
                 "reviews" => self.open_monitoring(MonitoringSection::Reviews, cx),
+                "deploy" => self.open_monitoring(MonitoringSection::Deploy, cx),
+                "cleanup" => self.open_monitoring(MonitoringSection::Cleanup, cx),
                 "log" => self.open_monitoring(MonitoringSection::Log, cx),
                 "system-jobs" => self.open_monitoring(MonitoringSection::SystemJobs, cx),
                 "history" => self.open_monitoring(MonitoringSection::SettingsHistory, cx),
@@ -9004,6 +9382,10 @@ impl DesktopShell {
         self.blocked_state.action_error = None;
         self.blocked_state.confirm_drop_gid = None;
         self.blocked_state.expanded_review_entries.clear();
+        self.abort_blocked_run_stream();
+        self.blocked_state.live_run = None;
+        self.blocked_state.live_run_key = None;
+        self.sync_blocked_run_stream(cx);
         self.reload_selected_blocked_history(cx);
     }
 
@@ -12415,7 +12797,10 @@ impl DesktopShell {
             MonitoringSection::Reviews => {
                 self.fetch_monitoring_reviews(cx);
             }
-            MonitoringSection::Log => {
+            MonitoringSection::Dispatch
+            | MonitoringSection::Deploy
+            | MonitoringSection::Cleanup
+            | MonitoringSection::Log => {
                 self.fetch_monitoring_log_data(cx);
             }
             MonitoringSection::SystemJobs => {
@@ -14196,22 +14581,6 @@ impl DesktopShell {
                         }),
                     ))
                     .child(sidebar_nav_item(
-                        "nav-milestones",
-                        IconName::Network,
-                        "마일스톤",
-                        matches!(self.route, NavRoute::Milestones { .. }),
-                        None,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_route(
-                                DirectNavRoute::Milestones {
-                                    milestone_gid: None,
-                                },
-                                cx,
-                            );
-                        }),
-                    ))
-                    .child(sidebar_nav_item(
                         "nav-release",
                         IconName::ArrowUp,
                         "배포",
@@ -14238,6 +14607,17 @@ impl DesktopShell {
                         theme,
                         cx.listener(|this, _, _, cx| {
                             this.open_automations_list(cx);
+                        }),
+                    ))
+                    .child(sidebar_nav_item(
+                        "nav-model-eval",
+                        IconName::ChartPie,
+                        "모델 평가",
+                        matches!(self.route, NavRoute::Monitoring(MonitoringSection::ModelEval)),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_monitoring(MonitoringSection::ModelEval, cx);
                         }),
                     ))
                     .child(render_sidebar_more_trigger(&more_indicator, theme, cx))
@@ -14312,6 +14692,22 @@ impl DesktopShell {
                             .child("더보기"),
                     )
                     .child(sidebar_nav_item(
+                        "nav-milestones",
+                        IconName::Network,
+                        "마일스톤",
+                        matches!(self.route, NavRoute::Milestones { .. }),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_route(
+                                DirectNavRoute::Milestones {
+                                    milestone_gid: None,
+                                },
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(sidebar_nav_item(
                         "nav-gardener",
                         IconName::CircleCheck,
                         "정원사",
@@ -14344,7 +14740,10 @@ impl DesktopShell {
                         "nav-monitoring",
                         IconName::Info,
                         "모니터링",
-                        matches!(self.route, NavRoute::Monitoring(_)),
+                        matches!(
+                            self.route,
+                            NavRoute::Monitoring(section) if section != MonitoringSection::ModelEval
+                        ),
                         None,
                         theme,
                         cx.listener(|this, _, _, cx| {
@@ -15286,10 +15685,25 @@ fn plan_inbox_route_transition(destination: InboxDestination) -> InboxNavigation
                         NavRoute::Monitoring(MonitoringSection::ModelEval),
                         InboxRouteEffect::Monitoring(MonitoringSection::ModelEval),
                     )
+                } else if tab == "dispatch" || hash == "#dispatch" {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Dispatch),
+                        InboxRouteEffect::Monitoring(MonitoringSection::Dispatch),
+                    )
                 } else if tab == "reviews" || hash == "#reviews" {
                     (
                         NavRoute::Monitoring(MonitoringSection::Reviews),
                         InboxRouteEffect::Monitoring(MonitoringSection::Reviews),
+                    )
+                } else if tab == "deploy" || hash == "#deploy" {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Deploy),
+                        InboxRouteEffect::Monitoring(MonitoringSection::Deploy),
+                    )
+                } else if tab == "cleanup" || hash == "#cleanup" {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Cleanup),
+                        InboxRouteEffect::Monitoring(MonitoringSection::Cleanup),
                     )
                 } else if tab == "log" || hash == "#log" {
                     (
@@ -16942,10 +17356,24 @@ mod tests {
             ticket_gid: None,
         }
         .is_more_menu_route());
-        assert!(!NavRoute::Milestones {
+        assert_eq!(
+            NavRoute::Milestones {
+                milestone_gid: None,
+            }
+            .more_menu_active_label(),
+            Some("마일스톤")
+        );
+        assert!(NavRoute::Milestones {
             milestone_gid: None,
         }
         .is_more_menu_route());
+        assert_eq!(
+            NavRoute::Milestones {
+                milestone_gid: Some("ms-1".to_string()),
+            }
+            .more_menu_active_label(),
+            Some("마일스톤")
+        );
         assert!(!NavRoute::Release.is_more_menu_route());
         assert!(!NavRoute::Automations.is_more_menu_route());
         assert!(!NavRoute::Project {
@@ -16969,8 +17397,9 @@ mod tests {
         );
         assert_eq!(
             NavRoute::Monitoring(MonitoringSection::ModelEval).more_menu_active_label(),
-            Some("모니터링")
+            None
         );
+        assert!(!NavRoute::Monitoring(MonitoringSection::ModelEval).is_more_menu_route());
         assert_eq!(
             NavRoute::Monitoring(MonitoringSection::ModelEval).hash(),
             "#model-eval"
@@ -16979,6 +17408,16 @@ mod tests {
             NavRoute::Monitoring(MonitoringSection::ModelEval).titlebar_label(&[]),
             "모니터링 · 모델 평가"
         );
+        for (sec, hash, title) in [
+            (MonitoringSection::Dispatch, "#dispatch", "모니터링 · 배차 담당"),
+            (MonitoringSection::Deploy, "#deploy", "모니터링 · 배포 담당"),
+            (MonitoringSection::Cleanup, "#cleanup", "모니터링 · 청소부"),
+        ] {
+            let route = NavRoute::Monitoring(sec);
+            assert_eq!(route.more_menu_active_label(), Some("모니터링"));
+            assert_eq!(route.hash(), hash);
+            assert_eq!(route.titlebar_label(&[]), title);
+        }
         assert_eq!(NavRoute::Help.more_menu_active_label(), Some("도움말"));
         assert_eq!(NavRoute::Start.more_menu_active_label(), Some("시작하기"));
         assert_eq!(NavRoute::Update.more_menu_active_label(), Some("업데이트"));
@@ -17068,6 +17507,23 @@ mod tests {
                 effect: InboxRouteEffect::Monitoring(MonitoringSection::ModelEval),
             })
         );
+        for (sec, tab, hash) in [
+            (MonitoringSection::Dispatch, "dispatch", "#dispatch"),
+            (MonitoringSection::Deploy, "deploy", "#deploy"),
+            (MonitoringSection::Cleanup, "cleanup", "#cleanup"),
+        ] {
+            assert_eq!(
+                plan_inbox_route_transition(InboxDestination::WebRoute {
+                    tab: tab.to_string(),
+                    sub: String::new(),
+                    hash: hash.to_string(),
+                }),
+                InboxNavigationTransition::Route(InboxRoutePlan {
+                    route: NavRoute::Monitoring(sec),
+                    effect: InboxRouteEffect::Monitoring(sec),
+                })
+            );
+        }
         assert_eq!(
             active_route_reload_plan(&NavRoute::Office),
             ActiveRouteReload::Office
@@ -17549,7 +18005,10 @@ mod tests {
             MonitoringSection::Hub,
             MonitoringSection::Metrics,
             MonitoringSection::ModelEval,
+            MonitoringSection::Dispatch,
             MonitoringSection::Reviews,
+            MonitoringSection::Deploy,
+            MonitoringSection::Cleanup,
             MonitoringSection::Log,
             MonitoringSection::SystemJobs,
             MonitoringSection::SettingsHistory,
@@ -17785,6 +18244,67 @@ mod tests {
                 blocked: false,
                 dropped_text_draft: false,
             }
+        );
+    }
+
+    #[test]
+    fn route_polls_run_activity_covers_board_and_milestones() {
+        assert!(route_polls_run_activity(&NavRoute::Board {
+            ticket_key: None,
+            ticket_gid: None,
+            project_id: None,
+        }));
+        assert!(route_polls_run_activity(&NavRoute::Project {
+            project_id: "p1".to_string(),
+            tab: ProjectTab::Board,
+            conversation_id: None,
+        }));
+        assert!(route_polls_run_activity(&NavRoute::Project {
+            project_id: "p1".to_string(),
+            tab: ProjectTab::Milestones,
+            conversation_id: None,
+        }));
+        assert!(route_polls_run_activity(&NavRoute::Milestones {
+            milestone_gid: None,
+        }));
+        assert!(route_polls_run_activity(&NavRoute::Milestones {
+            milestone_gid: Some("m1".to_string()),
+        }));
+        assert!(!route_polls_run_activity(&NavRoute::Blocked {
+            project_id: None,
+            ticket_gid: None,
+        }));
+        assert!(!route_polls_run_activity(&NavRoute::Settings));
+    }
+
+    #[test]
+    fn plan_live_run_missing_target_waits_for_in_flight_done_and_finalizes_otherwise() {
+        let mut live = tp_core::RunStreamState::new(42);
+        live.running = true;
+        live.connection = tp_core::RunStreamConnection::Live;
+
+        assert_eq!(
+            plan_live_run_missing_target(false, true, Some(&live), Some(42)),
+            LiveRunMissingTargetAction::Clear
+        );
+        assert_eq!(
+            plan_live_run_missing_target(true, true, Some(&live), Some(42)),
+            LiveRunMissingTargetAction::WaitForStreamFinish
+        );
+        // Different run or no active stream should finalize instead of staying stuck.
+        assert_eq!(
+            plan_live_run_missing_target(true, true, Some(&live), Some(99)),
+            LiveRunMissingTargetAction::FinalizeAndAbort
+        );
+        assert_eq!(
+            plan_live_run_missing_target(true, false, Some(&live), Some(42)),
+            LiveRunMissingTargetAction::FinalizeAndAbort
+        );
+
+        live.running = false;
+        assert_eq!(
+            plan_live_run_missing_target(true, true, Some(&live), Some(42)),
+            LiveRunMissingTargetAction::FinalizeAndAbort
         );
     }
 }

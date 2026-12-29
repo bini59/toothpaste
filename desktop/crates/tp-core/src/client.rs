@@ -37,7 +37,7 @@ use crate::onboard::{
 use crate::profile::{ApiClientConfig, is_loopback_url, normalize_profile_url};
 use crate::settings::{
     AgentAccounts, AgentFallbackClearResponse, AgentInstructionFileResponse, AgentLoginState,
-    AgentModelsState, AsanaStatus,
+    AgentModelsState, AgentPreviewRequest, AgentPreviewResponse, AsanaStatus,
     ConfigRepoInfo, ConfigSaveResponse, ConfigState, GitHubDevice, GitHubDevicePollResult,
     GitHubStatus, LanShareResponse, LanStatus, McpMutationRequest, McpServerList, ModeInfo,
     ModePreviewResponse, ModeStartResponse, NotionAccounts, NotionChoice, NotionConnectResponse,
@@ -45,7 +45,7 @@ use crate::settings::{
     SkillActionRequest, SkillDetail, SkillsInventory, TunnelStatus,
     extract_config_validation_errors,
 };
-use crate::sse::{ChatBtwStream, ChatStream, DashboardStream, GlobalChatStream, SseStream};
+use crate::sse::{ChatBtwStream, ChatStream, DashboardStream, GlobalChatStream, RunStream, SseStream};
 use crate::types::{
     ApproveRequest, AssignRequest, ChatBtwDeleteResponse, ChatBtwPromoteRequest,
     ChatBtwPromoteResponse, ChatBtwSendResponse, ChatBtwStopResponse, ChatMainResponse,
@@ -56,7 +56,7 @@ use crate::types::{
     ExternalMilestoneSubtask, FileTokenResponse, InboxResponse, LanMe, LanMeOutcome,
     MilestoneDoneRequest, NotificationPriority, OkResponse, ProjectMemory,
     ProjectMemorySaveResponse, ProjectsResponse, ReplyRequest, ReviewsResponse, ServerMeta,
-    ServerMetaProbe, SkipRequest, TicketHistoryDetail,
+    ServerMetaProbe, SkipRequest, ThemeList, TicketHistoryDetail,
 };
 use crate::usage::AgentUsage;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, HeaderMap, HeaderValue, ORIGIN};
@@ -886,6 +886,14 @@ impl TpClient {
             None => json!({}),
         };
         self.post_json("/api/agent-fallback/clear", &body).await
+    }
+
+    pub async fn preview_agents(
+        &self,
+        req: &AgentPreviewRequest,
+    ) -> Result<AgentPreviewResponse, CoreError> {
+        self.post_config_json("/api/config/agent-preview", req)
+            .await
     }
 
     // ------------------------------------------------------------ Onboarding (/api/onboard/*)
@@ -1866,6 +1874,10 @@ impl TpClient {
 
     // ------------------------------------------------------------ Model Eval (/api/model-eval/*)
 
+    pub async fn get_themes(&self) -> Result<ThemeList, CoreError> {
+        self.get_json("/api/themes").await
+    }
+
     pub async fn get_model_eval_live(
         &self,
         role: ModelEvalRole,
@@ -1978,6 +1990,29 @@ impl TpClient {
         let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let path = format_query_path("/api/chat/btw/stream", &pairs)?;
         Ok(ChatBtwStream::new(self.open_sse(&path).await?))
+    }
+
+    pub async fn fetch_runs_activity(
+        &self,
+        ticket_gid: Option<&str>,
+    ) -> Result<crate::types::RunsActivityMap, CoreError> {
+        let path = match ticket_gid.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(gid) => format_query_path("/api/runs/activity", &[("ticket", gid)])?,
+            None => "/api/runs/activity".to_string(),
+        };
+        self.get_json(&path).await
+    }
+
+    pub async fn connect_run_stream(&self, run_id: i64) -> Result<RunStream, CoreError> {
+        if run_id <= 0 {
+            return Err(CoreError::Api {
+                status: 400,
+                message: "잘못된 run_id예요".to_string(),
+            });
+        }
+        let id_str = run_id.to_string();
+        let path = format_query_path("/api/runs/stream", &[("run_id", id_str.as_str())])?;
+        Ok(RunStream::new(self.open_sse(&path).await?))
     }
 }
 
