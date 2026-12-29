@@ -39,7 +39,15 @@ from .staging import (  # noqa: F401
 )
 from .storage.db import db, dispatch_lock, repos_for_project
 from .storage.queries import find_ticket
-from .storage.records import event, meta_get, meta_set, now, preserve_pending_reply
+from .storage.records import (
+    clear_run_transitioning,
+    event,
+    mark_run_transitioning,
+    meta_get,
+    meta_set,
+    now,
+    preserve_pending_reply,
+)
 from .ticket_sync import ISSUE_LABEL, field, issue_ref, issue_repos, sync  # noqa: F401
 from .worktrees import insert_run, prepare_worktree  # noqa: F401
 
@@ -255,6 +263,7 @@ def _mark_paused_after_failed_relaunch(con, t, r, reason_note: str) -> None:
         (WorkspaceStatus.TODO, BlockReason.PAUSED, reason_note[:120], now(), r["id"]),
     )
     stall.clear_state(con, r["id"])
+    clear_run_transitioning(con, r["id"])
     restage(con, ticket_gid=t["gid"])
     con.commit()
 
@@ -282,10 +291,7 @@ def steer(ticket_ref: str, text: str) -> dict:
             wake.notify(("dispatch",), reason="pipeline:steer", con=con)
             return {"ok": True, "run_id": r["id"], "mode": "queued"}
 
-        stopped_live = False
-        if R.is_handle(r["terminal"]) and R.running(r["terminal"]):
-            stopped_live = R.stop(r["terminal"])
-
+        was_live = bool(R.is_handle(r["terminal"]) and R.running(r["terminal"]))
         resume_sid = None
         if r["terminal"]:
             sess_tool, sess_id = R.session(r["terminal"])
@@ -294,57 +300,70 @@ def steer(ticket_ref: str, text: str) -> dict:
 
         mode = "handoff"
         handle = None
-        if resume_sid:
-            try:
-                handle = review.relaunch(
-                    con, r, instruction, f"{slug(t['key'])}-steer", ticket=t, resume=resume_sid,
-                )
-                if handle is not None:
-                    mode = "session_resume"
-            except Exception as e:  # noqa: BLE001
-                event(
-                    con,
-                    "error",
-                    f"{t['key']}: steer session resume failed, falling back to handoff: {e}",
-                    t["gid"],
-                    run_id=r["id"],
-                )
-                handle = None
-
-        if handle is None:
-            brief = review.build_steer_brief(t, r, instruction, con=con)
-            try:
-                handle = review.relaunch(con, r, brief, f"{slug(t['key'])}-steer", ticket=t)
-            except Exception as e:  # noqa: BLE001
-                event(con, "error", f"{t['key']}: steer launch failed: {e}", t["gid"], run_id=r["id"])
-                if stopped_live:
-                    _mark_paused_after_failed_relaunch(con, t, r, "일시정지됨 (추가 지시 재실행 실패)")
-                else:
-                    con.commit()
-                raise InterventionError(f"추가 지시 재실행에 실패했어요: {e}", status=500) from e
-            if handle is None:
-                if stopped_live:
-                    _mark_paused_after_failed_relaunch(con, t, r, "일시정지됨 (에이전트 한도 도달)")
-                raise InterventionError("사용 가능한 에이전트가 없어요 (한도 도달)", status=503)
-
-        comment = f"steer: {instruction}"[:120]
-        con.execute(
-            "UPDATE runs SET state=?, ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
-            (RunState.ACTIVE, WorkspaceStatus.IN_PROGRESS, comment, handle, now(), r["id"]),
-        )
-        stall.clear_state(con, r["id"])
-        event(
-            con,
-            "steer",
-            f"{t['key']}: 추가 지시로 재실행 ({r['worktree_name']})",
-            t["gid"],
-            detail=instruction,
-            run_id=r["id"],
-            data={"repo": r["repo"], "mode": mode, "resumed_session": mode == "session_resume"},
-        )
-        restage(con, ticket_gid=t["gid"])
+        mark_run_transitioning(con, r["id"])
         con.commit()
-        return {"ok": True, "run_id": r["id"], "mode": mode, "terminal": handle}
+        try:
+            if resume_sid:
+                try:
+                    handle = review.relaunch(
+                        con, r, instruction, f"{slug(t['key'])}-steer", ticket=t, resume=resume_sid,
+                    )
+                    if handle is not None:
+                        mode = "session_resume"
+                except Exception as e:  # noqa: BLE001
+                    event(
+                        con,
+                        "error",
+                        f"{t['key']}: steer session resume failed, falling back to handoff: {e}",
+                        t["gid"],
+                        run_id=r["id"],
+                    )
+                    handle = None
+
+            if handle is None:
+                brief = review.build_steer_brief(t, r, instruction, con=con)
+                try:
+                    handle = review.relaunch(con, r, brief, f"{slug(t['key'])}-steer", ticket=t)
+                except Exception as e:  # noqa: BLE001
+                    stopped_live = was_live and not R.running(r["terminal"])
+                    event(con, "error", f"{t['key']}: steer launch failed: {e}", t["gid"], run_id=r["id"])
+                    if stopped_live:
+                        _mark_paused_after_failed_relaunch(con, t, r, "일시정지됨 (추가 지시 재실행 실패)")
+                    else:
+                        clear_run_transitioning(con, r["id"])
+                        con.commit()
+                    raise InterventionError(f"추가 지시 재실행에 실패했어요: {e}", status=500) from e
+                if handle is None:
+                    stopped_live = was_live and not R.running(r["terminal"])
+                    if stopped_live:
+                        _mark_paused_after_failed_relaunch(con, t, r, "일시정지됨 (에이전트 한도 도달)")
+                    else:
+                        clear_run_transitioning(con, r["id"])
+                        con.commit()
+                    raise InterventionError("사용 가능한 에이전트가 없어요 (한도 도달)", status=503)
+
+            comment = f"steer: {instruction}"[:120]
+            con.execute(
+                "UPDATE runs SET state=?, ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
+                (RunState.ACTIVE, WorkspaceStatus.IN_PROGRESS, comment, handle, now(), r["id"]),
+            )
+            stall.clear_state(con, r["id"])
+            clear_run_transitioning(con, r["id"])
+            event(
+                con,
+                "steer",
+                f"{t['key']}: 추가 지시로 재실행 ({r['worktree_name']})",
+                t["gid"],
+                detail=instruction,
+                run_id=r["id"],
+                data={"repo": r["repo"], "mode": mode, "resumed_session": mode == "session_resume"},
+            )
+            restage(con, ticket_gid=t["gid"])
+            con.commit()
+            return {"ok": True, "run_id": r["id"], "mode": mode, "terminal": handle}
+        finally:
+            clear_run_transitioning(con, r["id"])
+            con.commit()
     finally:
         con.close()
 
@@ -388,55 +407,65 @@ def switch_agent(ticket_ref: str, agent: dict, note: str = "") -> dict:
         manual_json = json.dumps(manual_agent, ensure_ascii=False)
         candidate_run = dict(r) | {"agent_json": manual_json}
 
-        stopped_live = False
-        if R.is_handle(r["terminal"]) and R.running(r["terminal"]):
-            stopped_live = R.stop(r["terminal"])
-
+        was_live = bool(R.is_handle(r["terminal"]) and R.running(r["terminal"]))
         brief = review.build_handoff_brief(
             t, candidate_run, clean_note, con=con, from_agent=prev_tool, to_agent=manual_agent["tool"],
         )
-        try:
-            handle = review.relaunch(con, candidate_run, brief, f"{slug(t['key'])}-handoff", ticket=t)
-        except Exception as e:  # noqa: BLE001
-            event(con, "error", f"{t['key']}: agent switch launch failed: {e}", t["gid"], run_id=r["id"])
-            if stopped_live:
-                _mark_paused_after_failed_relaunch(con, t, r, "일시정지됨 (에이전트 교체 실패)")
-            else:
-                con.commit()
-            raise InterventionError(f"에이전트 교체 실행에 실패했어요: {e}", status=500) from e
-        if handle is None:
-            if stopped_live:
-                _mark_paused_after_failed_relaunch(con, t, r, "일시정지됨 (선택한 에이전트 한도 도달)")
-            raise InterventionError("선택한 에이전트를 실행할 수 없어요 (한도 도달)", status=503)
-
-        comment = f"switched agent: {manual_agent['tool']}"[:120]
-        block_id = N.preserve_block(con, r) if t["stage"] == Stage.BLOCKED else None
-        if t["stage"] == Stage.BLOCKED:
-            preserve_pending_reply(con, t, block_id)
-            N.read_blocked(con, t["gid"])
-            con.execute("UPDATE tickets SET reply=NULL WHERE gid=?", (t["gid"],))
-        con.execute(
-            "UPDATE runs SET state=?, ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, agent_json=?, updated_at=? WHERE id=?",
-            (RunState.ACTIVE, WorkspaceStatus.IN_PROGRESS, comment, handle, manual_json, now(), r["id"]),
-        )
-        stall.clear_state(con, r["id"])
-        event(
-            con,
-            "agent_switch",
-            f"{t['key']}: 에이전트 교체 ({prev_tool or '?'} -> {manual_agent['tool']})",
-            t["gid"],
-            detail=clean_note or None,
-            block_id=block_id,
-            run_id=r["id"],
-            data={
-                "repo": r["repo"],
-                "from": prev_tool,
-                "to": manual_agent["tool"],
-                "agent": manual_agent,
-            },
-        )
-        restage(con, ticket_gid=t["gid"])
+        mark_run_transitioning(con, r["id"])
         con.commit()
-        return {"ok": True, "run_id": r["id"], "agent": manual_agent, "terminal": handle}
+        try:
+            try:
+                handle = review.relaunch(con, candidate_run, brief, f"{slug(t['key'])}-handoff", ticket=t)
+            except Exception as e:  # noqa: BLE001
+                stopped_live = was_live and not R.running(r["terminal"])
+                event(con, "error", f"{t['key']}: agent switch launch failed: {e}", t["gid"], run_id=r["id"])
+                if stopped_live:
+                    _mark_paused_after_failed_relaunch(con, t, r, "일시정지됨 (에이전트 교체 실패)")
+                else:
+                    clear_run_transitioning(con, r["id"])
+                    con.commit()
+                raise InterventionError(f"에이전트 교체 실행에 실패했어요: {e}", status=500) from e
+            if handle is None:
+                stopped_live = was_live and not R.running(r["terminal"])
+                if stopped_live:
+                    _mark_paused_after_failed_relaunch(con, t, r, "일시정지됨 (선택한 에이전트 한도 도달)")
+                else:
+                    clear_run_transitioning(con, r["id"])
+                    con.commit()
+                raise InterventionError("선택한 에이전트를 실행할 수 없어요 (한도 도달)", status=503)
+
+            comment = f"switched agent: {manual_agent['tool']}"[:120]
+            block_id = N.preserve_block(con, r) if t["stage"] == Stage.BLOCKED else None
+            if t["stage"] == Stage.BLOCKED:
+                preserve_pending_reply(con, t, block_id)
+                N.read_blocked(con, t["gid"])
+                con.execute("UPDATE tickets SET reply=NULL WHERE gid=?", (t["gid"],))
+            con.execute(
+                "UPDATE runs SET state=?, ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, agent_json=?, updated_at=? WHERE id=?",
+                (RunState.ACTIVE, WorkspaceStatus.IN_PROGRESS, comment, handle, manual_json, now(), r["id"]),
+            )
+            stall.clear_state(con, r["id"])
+            clear_run_transitioning(con, r["id"])
+            event(
+                con,
+                "agent_switch",
+                f"{t['key']}: 에이전트 교체 ({prev_tool or '?'} -> {manual_agent['tool']})",
+                t["gid"],
+                detail=clean_note or None,
+                block_id=block_id,
+                run_id=r["id"],
+                data={
+                    "repo": r["repo"],
+                    "from": prev_tool,
+                    "to": manual_agent["tool"],
+                    "agent": manual_agent,
+                },
+            )
+            restage(con, ticket_gid=t["gid"])
+            con.commit()
+            return {"ok": True, "run_id": r["id"], "agent": manual_agent, "terminal": handle}
+        finally:
+            clear_run_transitioning(con, r["id"])
+            con.commit()
     finally:
         con.close()

@@ -22,6 +22,8 @@ interface Props {
   onOverride: (gid: string, reason: string) => void;
   onReply: (gid: string, text: string) => void;
   onDrop: (gid: string) => void;
+  onPause?: (gid: string) => void;
+  onResume?: (gid: string) => void;
   onMilestoneDone: (parent: string, cancel: boolean, force?: boolean) => Promise<OtherSubtasksConflict | null> | undefined;
   onReload: () => void;
 }
@@ -312,6 +314,8 @@ function Detail({ m, ...p }: Props & { m: Milestone }) {
         onOverride={p.onOverride}
         onReply={p.onReply}
         onDrop={p.onDrop}
+        onPause={p.onPause}
+        onResume={p.onResume}
         inMilestoneView
         activity={r ? (runActivities?.[String(r.id)] ?? null) : null}
       />

@@ -23,7 +23,7 @@ from .. import wake
 from ..config_runtime import project_map, repo_rules, settings
 from ..runtime import ROOT
 from ..storage.db import db
-from ..storage.records import meta_get, meta_set
+from ..storage.records import is_run_transitioning, meta_get, meta_set
 from . import stream
 
 RUN_STREAM_POLL_INTERVAL = 0.08
@@ -163,6 +163,11 @@ def _load_run_row(run_id: int) -> dict | None:
     return dict(row) if row else None
 
 
+def _run_is_transitioning(run_id: int) -> bool:
+    with closing(db()) as con:
+        return is_run_transitioning(con, run_id)
+
+
 def _run_meta(handle: str | None) -> dict:
     log = runner.log_path(handle)
     if log is None:
@@ -281,9 +286,10 @@ def get_run_stream(req):
 
         handle = row["terminal"]
         is_running = bool(row["state"] == "active" and handle and runner.running(handle))
+        transitioning = bool(not is_running and row["state"] == "active" and _run_is_transitioning(run_id))
         reader = emit_snapshot(row, handle, is_running, first=True)
 
-        if not is_running:
+        if not is_running and not transitioning:
             _, exit_code = runner.agent_state(handle) if handle else (False, None)
             emit(
                 "done",
@@ -351,20 +357,23 @@ def get_run_stream(req):
                         break
                     continue
                 if row["state"] != "active" or not handle or not runner.running(handle):
-                    if reader is not None:
-                        emit_reader_events(reader, eof=True)
-                    _, exit_code = runner.agent_state(handle) if handle else (False, None)
-                    emit(
-                        "done",
-                        {
-                            "run_id": run_id,
-                            "ticket_gid": row["ticket_gid"],
-                            "running": False,
-                            "state": row["state"],
-                            "exit_code": exit_code,
-                        },
-                    )
-                    break
+                    if row["state"] == "active" and _run_is_transitioning(run_id):
+                        pass
+                    else:
+                        if reader is not None:
+                            emit_reader_events(reader, eof=True)
+                        _, exit_code = runner.agent_state(handle) if handle else (False, None)
+                        emit(
+                            "done",
+                            {
+                                "run_id": run_id,
+                                "ticket_gid": row["ticket_gid"],
+                                "running": False,
+                                "state": row["state"],
+                                "exit_code": exit_code,
+                            },
+                        )
+                        break
 
             if stream._peer_closed(req.connection):
                 break

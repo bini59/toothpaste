@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import json
 import threading
+import time
 import uuid
 
 from ..effects import active_clock, active_effects
@@ -163,3 +164,26 @@ def meta_set(con, k: str, v):
 def meta_get(con, k: str, default=None):
     r = con.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
     return json.loads(r["v"]) if r else default
+
+
+RUN_TRANSITION_TTL_SEC = 300.0
+
+
+def run_transition_key(run_id: int) -> str:
+    return f"run_transition:{int(run_id)}"
+
+
+def mark_run_transitioning(con, run_id: int, *, now_ts: float | None = None) -> None:
+    meta_set(con, run_transition_key(run_id), time.time() if now_ts is None else now_ts)
+
+
+def clear_run_transitioning(con, run_id: int) -> None:
+    con.execute("DELETE FROM meta WHERE k=?", (run_transition_key(run_id),))
+
+
+def is_run_transitioning(con, run_id: int, *, now_ts: float | None = None) -> bool:
+    raw = meta_get(con, run_transition_key(run_id))
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        return False
+    cur = time.time() if now_ts is None else now_ts
+    return (cur - float(raw)) < RUN_TRANSITION_TTL_SEC

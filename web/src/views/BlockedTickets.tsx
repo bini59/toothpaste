@@ -4,6 +4,7 @@ import { AlertTriangle, ArrowLeft, Pause, Play, RefreshCw, Send } from "lucide-r
 import { getJson, post } from "../api";
 import { blockedTicketHref, projectHref } from "../app/navigation";
 import { invalidateDashboardQueries, queryErrorMessage, queryKeys, withTimeout } from "../app/query";
+import { liveRunStreamKey } from "../app/runActivity";
 import { streamPollingInterval, useStreamConnected } from "../app/stream";
 import { StageBadge } from "../components/StageBadge";
 import type { Project, RunStall, Ticket } from "../types";
@@ -216,8 +217,8 @@ function TicketReply({ project, gid, recordId, pending, onError, onChanged }: {
 }
 
 /** @testonly */
-export function TicketDetail({ history, settingsHref, onChanged, activeRunId, stall, activeRunBlockReason }: {
-  history: TicketHistory; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null; stall?: RunStall | null; activeRunBlockReason?: string | null;
+export function TicketDetail({ history, settingsHref, onChanged, activeRunId, activeRunTerminal, stall, activeRunBlockReason }: {
+  history: TicketHistory; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null; activeRunTerminal?: string | null; stall?: RunStall | null; activeRunBlockReason?: string | null;
 }) {
   const { project, ticket, current_block: block } = history;
   const [replyError, setReplyError] = useState("");
@@ -250,7 +251,13 @@ export function TicketDetail({ history, settingsHref, onChanged, activeRunId, st
           {stall.detail && <span className="min-w-0 flex-1 break-words leading-5">{stall.detail}</span>}
         </div>
       )}
-      {activeRunId != null && <LiveRunPanel key={activeRunId} runId={activeRunId} onDone={onChanged} />}
+      {activeRunId != null && (
+        <LiveRunPanel
+          key={liveRunStreamKey(activeRunId, activeRunTerminal, activeRunBlockReason)}
+          runId={activeRunId}
+          onDone={onChanged}
+        />
+      )}
       <TicketTimeline history={history} settingsHref={settingsHref} />
       {replyError && <p role="alert" className="px-3 py-2 text-sm text-danger-700">{replyError}</p>}
       {actionRecord && (
@@ -272,8 +279,8 @@ export function TicketDetail({ history, settingsHref, onChanged, activeRunId, st
   );
 }
 
-function TicketHistoryView({ projectId, gid, settingsHref, onChanged, activeRunId, stall, activeRunBlockReason }: {
-  projectId: string; gid: string; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null; stall?: RunStall | null; activeRunBlockReason?: string | null;
+function TicketHistoryView({ projectId, gid, settingsHref, onChanged, activeRunId, activeRunTerminal, stall, activeRunBlockReason }: {
+  projectId: string; gid: string; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null; activeRunTerminal?: string | null; stall?: RunStall | null; activeRunBlockReason?: string | null;
 }) {
   const queryClient = useQueryClient();
   const streamConnected = useStreamConnected();
@@ -311,6 +318,7 @@ function TicketHistoryView({ projectId, gid, settingsHref, onChanged, activeRunI
           settingsHref={settingsHref}
           onChanged={afterReply}
           activeRunId={activeRunId}
+          activeRunTerminal={activeRunTerminal}
           stall={stall}
           activeRunBlockReason={activeRunBlockReason}
         />
@@ -319,8 +327,8 @@ function TicketHistoryView({ projectId, gid, settingsHref, onChanged, activeRunI
   );
 }
 
-export function BlockedTickets({ project, tickets, gid, settingsHref, onChanged, activeRunId, activeRunStall, activeRunBlockReason }: {
-  project: Project; tickets: Ticket[]; gid: string; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null; activeRunStall?: RunStall | null; activeRunBlockReason?: string | null;
+export function BlockedTickets({ project, tickets, gid, settingsHref, onChanged, activeRunId, activeRunTerminal, activeRunStall, activeRunBlockReason }: {
+  project: Project; tickets: Ticket[]; gid: string; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null; activeRunTerminal?: string | null; activeRunStall?: RunStall | null; activeRunBlockReason?: string | null;
 }) {
   const backHref = tickets.length > 0 ? projectHref(project.id, "blocked") : projectHref(project.id, "board");
   const backLabel = tickets.length > 0 ? "막힘 목록" : "보드";
@@ -351,6 +359,7 @@ export function BlockedTickets({ project, tickets, gid, settingsHref, onChanged,
             settingsHref={settingsHref}
             onChanged={onChanged}
             activeRunId={activeRunId}
+            activeRunTerminal={activeRunTerminal}
             stall={activeRunStall}
             activeRunBlockReason={activeRunBlockReason}
           />

@@ -510,6 +510,7 @@ pub fn timeline_kind_label(kind: &str) -> &'static str {
         "pause" => "일시정지",
         "steer" => "추가 지시",
         "agent_switch" => "에이전트 교체",
+        "agent_stalled" => "에이전트 정체 의심",
         "unblock" => "에이전트 재실행",
         "agent_exit" => "에이전트 종료",
         "agent_timeout" => "실행 시간 초과",

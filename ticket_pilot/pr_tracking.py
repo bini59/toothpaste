@@ -21,7 +21,7 @@ from .integrations.github import gh_json
 from .proc import run
 from .storage.db import db
 from .storage.queries import latest_run, repo_paths, run_pr  # noqa: F401
-from .storage.records import event, meta_get, meta_set, now
+from .storage.records import event, is_run_transitioning, meta_get, meta_set, now
 from .domain import (
     VIOLATION_PREFIX,
     BlockReason,
@@ -336,6 +336,8 @@ def agent_exits(con, *, run_ids=None) -> None:
                          f"AND terminal IS NOT NULL{where_ids}", params).fetchall():
         if not R.is_handle(r["terminal"]):
             continue  # ignore non-runner terminal handles
+        if is_run_transitioning(con, r["id"], now_ts=_now_time()):
+            continue
         alive, code = R.agent_state(r["terminal"])
         stopped_at = None
         timed_out = False

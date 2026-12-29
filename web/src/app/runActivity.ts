@@ -99,6 +99,14 @@ export function runStreamUrl(runId: number): string {
   return `/api/runs/stream?run_id=${encodeURIComponent(String(runId))}`;
 }
 
+export function liveRunStreamKey(
+  runId: number,
+  terminal?: string | null,
+  blockReason?: string | null,
+): string {
+  return `${runId}:${terminal ?? ""}:${blockReason === "paused" ? "paused" : "live"}`;
+}
+
 export function formatAgentLabel(agent?: string | null, model?: string | null): string {
   const parts = [agent?.trim(), model?.trim()].filter((x): x is string => Boolean(x));
   return parts.length ? parts.join(" · ") : "에이전트";

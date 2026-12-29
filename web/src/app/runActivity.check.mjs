@@ -13,6 +13,7 @@ test("runActivity helpers, SSE reducer, TicketCard activity block, and TicketDet
       formatAgentLabel,
       formatElapsed,
       formatRelativeSeconds,
+      liveRunStreamKey,
       runStreamUrl,
     } = await vite.ssrLoadModule("/src/app/runActivity.ts");
     const { TicketCard } = await vite.ssrLoadModule("/src/components/TicketCard.tsx");
@@ -21,6 +22,18 @@ test("runActivity helpers, SSE reducer, TicketCard activity block, and TicketDet
     const { blockedTicketHref } = await vite.ssrLoadModule("/src/app/navigation.ts");
 
     assert.equal(runStreamUrl(42), "/api/runs/stream?run_id=42");
+    assert.notEqual(
+      liveRunStreamKey(42, "100 /a.log", "paused"),
+      liveRunStreamKey(42, "200 /b.log", null),
+    );
+    assert.notEqual(
+      liveRunStreamKey(42, "100 /a.log", "paused"),
+      liveRunStreamKey(42, "100 /a.log", null),
+    );
+    assert.equal(
+      liveRunStreamKey(42, "100 /a.log", null),
+      liveRunStreamKey(42, "100 /a.log", null),
+    );
     assert.equal(formatAgentLabel("claude", "sonnet"), "claude · sonnet");
     assert.equal(formatAgentLabel("codex", null), "codex");
     assert.equal(formatAgentLabel("", null), "에이전트");

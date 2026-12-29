@@ -8,11 +8,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import agent_fallback, pipeline, review, stall, ticket_history
+from ticket_pilot import agent_fallback, pipeline, pr_tracking, review, stall, ticket_history
 from ticket_pilot.domain import BlockReason, RunState, Stage, WorkspaceStatus, sql_check_in
 from ticket_pilot.http_api import routes
 from ticket_pilot.storage import migrations, schema
-from ticket_pilot.storage.records import meta_set
+from ticket_pilot.storage.records import is_run_transitioning, mark_run_transitioning, meta_set, run_transition_key
 
 
 def _make_db(tmp: Path) -> Path:
@@ -245,6 +245,92 @@ class InterventionTests(unittest.TestCase):
             con.execute("INSERT INTO runs(block_reason) VALUES('paused')")
             con.commit()
             con.close()
+
+    def test_steer_and_switch_mark_transitioning_without_early_stop(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = _make_db(Path(td))
+            with self._open_con(db_path) as con:
+                run_id = _seed_ticket(con)
+
+            seen_transition = []
+
+            def fake_relaunch(con, r, brief, tag, **kwargs):
+                seen_transition.append((tag, is_run_transitioning(con, run_id)))
+                return "99999 /tmp/new.log"
+
+            with (
+                mock.patch.object(pipeline, "db", side_effect=lambda: self._open_con(db_path)),
+                mock.patch.object(pipeline.R, "is_handle", return_value=True),
+                mock.patch.object(pipeline.R, "running", return_value=True),
+                mock.patch.object(pipeline.R, "stop") as m_stop,
+                mock.patch.object(pipeline.R, "session", return_value=("claude", "sess-123")),
+                mock.patch.object(review, "resolve_run_agent_tool", return_value="claude"),
+                mock.patch.object(review, "build_handoff_brief", return_value="HANDOFF BRIEF"),
+                mock.patch.object(review, "relaunch", side_effect=fake_relaunch),
+            ):
+                pipeline.steer("g1", "계속 진행")
+                pipeline.switch_agent("g1", {"tool": "codex", "model": "gpt-5"}, "전환")
+
+            m_stop.assert_not_called()
+            self.assertEqual(seen_transition, [("tp-681-steer", True), ("tp-681-handoff", True)])
+            with self._open_con(db_path) as con:
+                self.assertFalse(is_run_transitioning(con, run_id))
+                row = con.execute("SELECT v FROM meta WHERE k=?", (run_transition_key(run_id),)).fetchone()
+                self.assertIsNone(row)
+
+    def test_agent_exits_skips_transitioning_run_and_respects_ttl(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = _make_db(Path(td))
+            with self._open_con(db_path) as con:
+                run_id = _seed_ticket(con)
+                mark_run_transitioning(con, run_id, now_ts=1_000.0)
+                con.commit()
+
+            with (
+                self._open_con(db_path) as con,
+                mock.patch.object(pr_tracking, "settings", return_value={}),
+                mock.patch.object(pr_tracking, "_now_time", return_value=1_050.0),
+                mock.patch.object(pr_tracking.R, "is_handle", return_value=True),
+                mock.patch.object(pr_tracking.R, "agent_state", return_value=(False, 137)) as m_state,
+            ):
+                pr_tracking.agent_exits(con, run_ids=[run_id])
+                m_state.assert_not_called()
+                row = con.execute("SELECT ws_status FROM runs WHERE id=?", (run_id,)).fetchone()
+                self.assertEqual(row["ws_status"], WorkspaceStatus.IN_PROGRESS)
+
+            with (
+                self._open_con(db_path) as con,
+                mock.patch.object(pr_tracking, "settings", return_value={}),
+                mock.patch.object(pr_tracking, "_now_time", return_value=2_000.0),
+                mock.patch.object(pr_tracking.R, "is_handle", return_value=True),
+                mock.patch.object(pr_tracking.R, "agent_state", return_value=(False, 137)) as m_state,
+            ):
+                pr_tracking.agent_exits(con, run_ids=[run_id])
+                m_state.assert_called_once()
+
+    def test_steer_keeps_running_agent_if_relaunch_returns_none_before_stop(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = _make_db(Path(td))
+            with self._open_con(db_path) as con:
+                run_id = _seed_ticket(con)
+
+            with (
+                mock.patch.object(pipeline, "db", side_effect=lambda: self._open_con(db_path)),
+                mock.patch.object(pipeline.R, "is_handle", return_value=True),
+                mock.patch.object(pipeline.R, "running", return_value=True),
+                mock.patch.object(pipeline.R, "session", return_value=("claude", None)),
+                mock.patch.object(review, "build_steer_brief", return_value="BRIEF"),
+                mock.patch.object(review, "relaunch", return_value=None),
+            ):
+                with self.assertRaises(pipeline.InterventionError) as ctx:
+                    pipeline.steer("g1", "새 지시")
+                self.assertEqual(ctx.exception.status, 503)
+
+            with self._open_con(db_path) as con:
+                run = con.execute("SELECT ws_status, block_reason FROM runs WHERE id=?", (run_id,)).fetchone()
+                self.assertEqual(run["ws_status"], WorkspaceStatus.IN_PROGRESS)
+                self.assertIsNone(run["block_reason"])
+                self.assertFalse(is_run_transitioning(con, run_id))
 
 
 if __name__ == "__main__":
