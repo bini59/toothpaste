@@ -49,6 +49,14 @@ export interface RunActivitySummary {
   recent_tools: RunTool[];
 }
 export type RunsActivityMap = Record<string, RunActivitySummary>;
+type RunStallKind = "idle" | "long_tool" | "repeat_cmd" | "repeat_error";
+export interface RunStall {
+  kind: RunStallKind;
+  reason: string;
+  detail: string;
+  detected_at: string;
+  terminal?: string | null;
+}
 type WorkspaceStatus = "todo" | "in-progress" | "in-review" | "completed";
 type BlockReason = "blocked" | "violation" | "agent_exit" | "agent_timeout" | "agent_limit" | "rework_cap" | "check_fail";
 type PRState = "OPEN" | "MERGED" | "CLOSED";
@@ -111,6 +119,7 @@ interface Run {
   block_reason: BlockReason | null;
   state: RunState | null;
   origin: RunOrigin | null;
+  stall?: RunStall | null;
   created_at: string;
   updated_at: string;
 }

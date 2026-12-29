@@ -8,7 +8,7 @@ import shlex
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from . import milestone_state as milestone, notion, notion_membership
+from . import milestone_state as milestone, notion, notion_membership, stall
 from .domain import (
     ACTIVE_RELEASE_STATUSES,
     normalize_notion_key_prefix,
@@ -1089,6 +1089,7 @@ def _close_deleted_milestones(con, project_gid, closed_milestones, ts):
                     "UPDATE runs SET state='abandoned', updated_at=? WHERE id=?",
                     (ts, r["id"]),
                 )
+                stall.clear_state(con, r["id"])
                 event(
                     con,
                     "abandoned",

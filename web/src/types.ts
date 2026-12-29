@@ -111,6 +111,7 @@ export type {
   Review,
   ReviewVerdict,
   RunActivitySummary,
+  RunStall,
   RunTool,
   RunToolStatus,
   RunsActivityMap,

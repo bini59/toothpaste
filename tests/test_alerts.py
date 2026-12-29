@@ -94,6 +94,7 @@ class AlertTest(unittest.TestCase):
             "ms_ready": "action",
             "review_approved": "action",
             "gardener_proposal": "action",
+            "agent_stalled": "action",
             "deploy_done": "info",
             "ms_status_skipped": "info",
             "review_changes": "info",

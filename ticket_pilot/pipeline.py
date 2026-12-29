@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from . import contracts
 from . import metrics_usage as MU  # noqa: F401
 from . import notifications as N
-from . import pr_tracking, review, wake
+from . import pr_tracking, review, stall, wake
 from . import runner as R
 from .dispatch import chosen_repo, dispatch, resume_staging_error  # noqa: F401
 from .domain import (
@@ -173,6 +173,7 @@ def drop(ticket_ref: str):
     block_id = N.preserve_block(con, r)
     preserve_pending_reply(con, t, block_id)
     con.execute("UPDATE runs SET state=?, updated_at=? WHERE id=?", (RunState.ABANDONED, now(), r["id"]))
+    stall.clear_state(con, r["id"])
     updated_run = con.execute("SELECT state FROM runs WHERE id=?", (r["id"],)).fetchone()
     contracts.ensure(
         bool(updated_run and updated_run["state"] == RunState.ABANDONED),

@@ -16,6 +16,7 @@ from .. import notion_tickets
 from .. import pipeline as P
 from .. import release as R
 from .. import runner
+from .. import stall
 from .. import ticket_history
 from .. import update as UP
 from .. import wake
@@ -100,6 +101,14 @@ def _state(con) -> dict:
         elif p["url"] in staged_urls and MS.awaiting_next_round(con, p["ticket_gid"]):
             p["awaiting_milestone_round"] = True
     repo_rows = rows("SELECT * FROM repos")
+    stall_states = stall.load_all_states(con)
+    run_rows = rows("SELECT id,ticket_gid,repo,worktree_name,worktree_path,branch,terminal,ws_status,ws_comment,block_reason,state,origin,created_at,updated_at FROM runs")
+    for r in run_rows:
+        r["stall"] = (
+            stall_states.get(r["id"])
+            if r["state"] == "active" and r["ws_status"] in ("in-progress", None)
+            else None
+        )
     releases = rows("SELECT * FROM releases ORDER BY id DESC LIMIT 100")
     for rel in releases:
         rel["bump"] = D.release_bump(rel)
@@ -114,7 +123,7 @@ def _state(con) -> dict:
                  "version": version(con)},
         "staging_diffs": rows("SELECT * FROM staging_diffs ORDER BY repo"),
         "tickets": tickets,
-        "runs": rows("SELECT id,ticket_gid,repo,worktree_name,worktree_path,branch,terminal,ws_status,ws_comment,block_reason,state,origin,created_at,updated_at FROM runs"),
+        "runs": run_rows,
         "prs": prs,
         "staged_pr_urls": staged_pr_urls,
         "repos": [{**r, **factory_repo(r["name"])} for r in repo_rows],

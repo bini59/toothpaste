@@ -39,6 +39,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "agent_max_min": 240,  # a ticket agent still running after this is stopped and the ticket blocked (0 = no limit)
     "agent_max_tool_calls": 300,  # stop and block a ticket agent exceeding this many tool calls (0 = no limit)
     "agent_max_tokens": 40_000_000,  # stop and block a ticket agent exceeding this many total tokens (0 = no limit)
+    # stall detection alerts (TOOTHPASTE-680): warn without force-stopping (0 disables each rule)
+    "stall": {"enabled": True, "idle_min": 10, "tool_min": 8, "repeat_count": 4},
     "agent_asana_write": True,  # chat / ticket agents may write to Asana through `tp asana` (asana_write.py, TP-97)
     "git_user": "",
     "owner_name": "the user",  # who the agent prompts address ({{OWNER}}, runner.launch)

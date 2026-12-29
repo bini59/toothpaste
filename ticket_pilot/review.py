@@ -21,6 +21,7 @@ from . import notion, notion_tickets
 from . import review_context as RC
 from . import review_findings as RF
 from . import runner as R
+from . import stall
 from . import wake
 from .briefs import (
     HANDOFF_MAX_CHARS,
@@ -391,6 +392,7 @@ def escalate_rework(con, t, cap, dry_run=False, log=print) -> bool:
         "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=?, updated_at=? WHERE id=?",
         (WorkspaceStatus.TODO, q, BlockReason.REWORK_CAP, ts, r["id"]),
     )
+    stall.clear_state(con, r["id"])
     block_id = N.blocked(con, t["gid"], q, pr["repo"])
     event(con, "rework_cap", f"{t['key']}: PR #{pr['number']} still needs changes after {cap} rounds -> asked the owner",
           t["gid"], block_id=block_id, run_id=r["id"], data={"pr_number": pr["number"], "cap": cap})
@@ -593,6 +595,7 @@ def rework(con, t, dry_run=False, log=print) -> bool:
         "UPDATE runs SET state=?, ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
         (RunState.ACTIVE, WorkspaceStatus.IN_PROGRESS, comment, handle, ts, r["id"]),
     )
+    stall.clear_state(con, r["id"])
     event(con, "rework", f"{t['key']}: PR #{pr['number']} {rv['summary'] if rv['source'] == 'check' else 'changes requested'}"
                          f" -> agent relaunched in {r['worktree_name']}", t["gid"],
           run_id=r["id"], data={"pr_number": pr["number"], "source": rv["source"] or "review", "repo": r["repo"]})
@@ -646,6 +649,7 @@ def resolve_conflict(con, t, dry_run=False, log=print) -> bool:
         "UPDATE runs SET state=?, ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
         (RunState.ACTIVE, WorkspaceStatus.IN_PROGRESS, comment, handle, ts, r["id"]),
     )
+    stall.clear_state(con, r["id"])
     # a pending dashboard approval cannot merge a conflicting head; the new head needs a fresh review + approval
     con.execute("UPDATE tickets SET approve_requested_at=NULL, approve_error=NULL WHERE gid=?", (t["gid"],))
     event(con, "conflict_rework", f"{t['key']}: PR #{pr['number']} ({(pr['head_sha'] or '')[:7]}) conflicts with "
@@ -713,6 +717,7 @@ def unblock(con, t, dry_run=False, log=print) -> bool:
         "UPDATE runs SET state=?, ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
         (RunState.ACTIVE, WorkspaceStatus.IN_PROGRESS, comment, handle, now(), r["id"]),
     )
+    stall.clear_state(con, r["id"])
     con.execute("UPDATE tickets SET reply=NULL WHERE gid=?", (t["gid"],))
     event(con, "unblock", f"{t['key']}: the owner answered -> agent relaunched in {r['worktree_name']}", t["gid"],
           block_id=block_id, run_id=r["id"], data={"repo": r["repo"]})

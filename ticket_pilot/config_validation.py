@@ -34,6 +34,9 @@ from .config_schema import (
     NOTIFICATION_PRIORITIES,
     PROJECT_ID,
     REVIEW_MAX_PARALLEL_MAX,
+    STALL_KEYS,
+    STALL_MIN_MAX,
+    STALL_REPEAT_MAX,
     VERSIONS,
     ConfigError,
     _models_cache,
@@ -252,6 +255,19 @@ def _validate_global(st: dict, pm: dict, err: list[str], *, models_loader=None) 
          f"0~{AGENT_MAX_TOOL_CALLS_MAX} 사이 정수여야 해요 (0 = 제한 없음)")
     need(_int(st.get("agent_max_tokens"), 0, AGENT_MAX_TOKENS_MAX), "global.agent_max_tokens",
          f"0~{AGENT_MAX_TOKENS_MAX} 사이 정수여야 해요 (0 = 제한 없음)")
+    stl = st.get("stall")
+    if isinstance(stl, dict):
+        need(not set(stl) - STALL_KEYS, "global.stall",
+             "enabled, idle_min, tool_min, repeat_count만 쓸 수 있어요")
+        need(isinstance(stl.get("enabled"), bool), "global.stall.enabled", "true 또는 false여야 해요")
+        need(_int(stl.get("idle_min"), 0, STALL_MIN_MAX), "global.stall.idle_min",
+             f"0~{STALL_MIN_MAX}분 사이 정수여야 해요 (0 = 비활성)")
+        need(_int(stl.get("tool_min"), 0, STALL_MIN_MAX), "global.stall.tool_min",
+             f"0~{STALL_MIN_MAX}분 사이 정수여야 해요 (0 = 비활성)")
+        need(_int(stl.get("repeat_count"), 0, STALL_REPEAT_MAX), "global.stall.repeat_count",
+             f"0~{STALL_REPEAT_MAX} 사이 정수여야 해요 (0 = 비활성)")
+    else:
+        err.append("global.stall: 객체여야 해요")
     need(isinstance(st.get("branch_prefix"), str) and re.fullmatch(r"[A-Za-z0-9._/-]*", st["branch_prefix"]) is not None,
          "global.branch_prefix", "영문, 숫자, . _ / - 만 써요 (비워도 돼요)")
     rv, ck, rel = st.get("review"), st.get("check"), st.get("release")

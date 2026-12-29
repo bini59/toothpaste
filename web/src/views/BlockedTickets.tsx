@@ -1,13 +1,13 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft } from "lucide-react";
+import { AlertTriangle, ArrowLeft } from "lucide-react";
 import { getJson, post } from "../api";
 import { blockedTicketHref, projectHref } from "../app/navigation";
 import { invalidateDashboardQueries, queryErrorMessage, queryKeys, withTimeout } from "../app/query";
 import { streamPollingInterval, useStreamConnected } from "../app/stream";
 import { StageBadge } from "../components/StageBadge";
-import type { Project, Ticket } from "../types";
-import { Button, cn } from "../ui";
+import type { Project, RunStall, Ticket } from "../types";
+import { Badge, Button, cn } from "../ui";
 import { LiveRunPanel } from "./blocked/LiveRunPanel";
 import { ExternalLink, linkClass, pendingReplyRecord, TicketTimeline, type TicketHistory } from "./blocked/Timeline";
 
@@ -50,8 +50,8 @@ function TicketReply({ project, gid, recordId, pending, onError, onChanged }: {
 }
 
 /** @testonly */
-export function TicketDetail({ history, settingsHref, onChanged, activeRunId }: {
-  history: TicketHistory; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null;
+export function TicketDetail({ history, settingsHref, onChanged, activeRunId, stall }: {
+  history: TicketHistory; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null; stall?: RunStall | null;
 }) {
   const { project, ticket, current_block: block } = history;
   const [replyError, setReplyError] = useState("");
@@ -67,6 +67,19 @@ export function TicketDetail({ history, settingsHref, onChanged, activeRunId }: 
         </div>
         <h2 className="wrap-anywhere text-sm font-bold text-text-main">{ticket.name}</h2>
       </div>
+      {stall && (
+        <div
+          role="alert"
+          data-testid="ticket-detail-stall-banner"
+          className="flex flex-wrap items-start gap-2 border-b border-warning-200 bg-warning-50 px-3 py-2 text-xs text-warning-800"
+        >
+          <Badge status="warning" className="shrink-0 gap-1">
+            <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
+            정체 의심 · {stall.reason}
+          </Badge>
+          {stall.detail && <span className="min-w-0 flex-1 break-words leading-5">{stall.detail}</span>}
+        </div>
+      )}
       {activeRunId != null && <LiveRunPanel key={activeRunId} runId={activeRunId} onDone={onChanged} />}
       <TicketTimeline history={history} settingsHref={settingsHref} />
       {replyError && <p role="alert" className="px-3 py-2 text-sm text-danger-700">{replyError}</p>}
@@ -78,8 +91,8 @@ export function TicketDetail({ history, settingsHref, onChanged, activeRunId }: 
   );
 }
 
-function TicketHistoryView({ projectId, gid, settingsHref, onChanged, activeRunId }: {
-  projectId: string; gid: string; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null;
+function TicketHistoryView({ projectId, gid, settingsHref, onChanged, activeRunId, stall }: {
+  projectId: string; gid: string; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null; stall?: RunStall | null;
 }) {
   const queryClient = useQueryClient();
   const streamConnected = useStreamConnected();
@@ -111,14 +124,14 @@ function TicketHistoryView({ projectId, gid, settingsHref, onChanged, activeRunI
         <Button size="sm" variant="secondary" onClick={() => void reload()}>다시 시도</Button>
         {notFound && <a href={projectHref(projectId, "board")} className={linkClass}>프로젝트 보드 열기</a>}
       </div>}
-      {history ? <TicketDetail history={history} settingsHref={settingsHref} onChanged={afterReply} activeRunId={activeRunId} />
+      {history ? <TicketDetail history={history} settingsHref={settingsHref} onChanged={afterReply} activeRunId={activeRunId} stall={stall} />
         : !error && <p role="status" className="p-3 text-sm text-text-muted">작업 기록을 불러오는 중…</p>}
     </>
   );
 }
 
-export function BlockedTickets({ project, tickets, gid, settingsHref, onChanged, activeRunId }: {
-  project: Project; tickets: Ticket[]; gid: string; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null;
+export function BlockedTickets({ project, tickets, gid, settingsHref, onChanged, activeRunId, activeRunStall }: {
+  project: Project; tickets: Ticket[]; gid: string; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null; activeRunStall?: RunStall | null;
 }) {
   const backHref = tickets.length > 0 ? projectHref(project.id, "blocked") : projectHref(project.id, "board");
   const backLabel = tickets.length > 0 ? "막힘 목록" : "보드";
@@ -142,7 +155,7 @@ export function BlockedTickets({ project, tickets, gid, settingsHref, onChanged,
           <a href={backHref} className={cn("flex items-center gap-1 border-b border-border px-3 py-2 text-xs lg:hidden", linkClass)}>
             <ArrowLeft aria-hidden className="h-3.5 w-3.5" /> {backLabel}
           </a>
-          <TicketHistoryView key={gid} projectId={project.id} gid={gid} settingsHref={settingsHref} onChanged={onChanged} activeRunId={activeRunId} />
+          <TicketHistoryView key={gid} projectId={project.id} gid={gid} settingsHref={settingsHref} onChanged={onChanged} activeRunId={activeRunId} stall={activeRunStall} />
         </section>
       ) : tickets.length > 0 && <p className="hidden flex-1 p-4 text-sm text-text-muted lg:block">티켓을 선택해 막힌 내용을 확인하세요.</p>}
     </div>
