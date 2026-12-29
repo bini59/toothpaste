@@ -45,7 +45,7 @@ use crate::settings::{
     SkillActionRequest, SkillDetail, SkillsInventory, TunnelStatus,
     extract_config_validation_errors,
 };
-use crate::sse::{ChatBtwStream, ChatStream, DashboardStream, GlobalChatStream, SseStream};
+use crate::sse::{ChatBtwStream, ChatStream, DashboardStream, GlobalChatStream, RunStream, SseStream};
 use crate::types::{
     ApproveRequest, AssignRequest, ChatBtwDeleteResponse, ChatBtwPromoteRequest,
     ChatBtwPromoteResponse, ChatBtwSendResponse, ChatBtwStopResponse, ChatMainResponse,
@@ -1986,6 +1986,29 @@ impl TpClient {
         let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let path = format_query_path("/api/chat/btw/stream", &pairs)?;
         Ok(ChatBtwStream::new(self.open_sse(&path).await?))
+    }
+
+    pub async fn fetch_runs_activity(
+        &self,
+        ticket_gid: Option<&str>,
+    ) -> Result<crate::types::RunsActivityMap, CoreError> {
+        let path = match ticket_gid.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(gid) => format_query_path("/api/runs/activity", &[("ticket", gid)])?,
+            None => "/api/runs/activity".to_string(),
+        };
+        self.get_json(&path).await
+    }
+
+    pub async fn connect_run_stream(&self, run_id: i64) -> Result<RunStream, CoreError> {
+        if run_id <= 0 {
+            return Err(CoreError::Api {
+                status: 400,
+                message: "잘못된 run_id예요".to_string(),
+            });
+        }
+        let id_str = run_id.to_string();
+        let path = format_query_path("/api/runs/stream", &[("run_id", id_str.as_str())])?;
+        Ok(RunStream::new(self.open_sse(&path).await?))
     }
 }
 

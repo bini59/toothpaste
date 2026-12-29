@@ -230,9 +230,11 @@ pub use settings::{
     AgentPreviewSources, AgentPreviewValues, AsanaStatus, AsanaWorkspace, BackupInfo, CheckCmd, ConfigBundle,
     ConfigChange, ConfigRepoInfo, ConfigSaveFlow, ConfigSavePhase, ConfigSaveResponse, ConfigState,
     DEFAULT_AGENT_FALLBACK_COOLDOWN_MIN, DEFAULT_AGENT_FALLBACK_ORDER,
-    DEFAULT_AGENT_FALLBACK_THRESHOLD, DEFAULT_OWNER_NAME, DockerUpdateState, GitHubDevice,
+    DEFAULT_AGENT_FALLBACK_THRESHOLD, DEFAULT_OWNER_NAME, DEFAULT_STALL_ENABLED,
+    DEFAULT_STALL_IDLE_MIN, DEFAULT_STALL_REPEAT_COUNT, DEFAULT_STALL_TOOL_MIN,
+    DockerUpdateState, GitHubDevice,
     GitHubDevicePollResult, GitHubStatus, GlobalCheckConf, GlobalConf, GlobalDeployConf,
-    GlobalReleaseConf, GlobalReviewConf, GlobalUpdateConf, LanSession, LanShareResponse, LanStatus,
+    GlobalReleaseConf, GlobalReviewConf, GlobalStallConf, GlobalUpdateConf, LanSession, LanShareResponse, LanStatus,
     McpMutationRequest, McpServer, McpServerList, ModeCheck, ModeInfo, ModePreviewResponse,
     ModeStartResponse, ModeState, NotionAccounts, NotionChoice, NotionConnectResponse,
     NotionConnection, NotionFilters, NotionPreview, NotionPreviewTicket, NotionProperty,
@@ -243,12 +245,14 @@ pub use settings::{
     UpdateLogEnd, UpdateReleaseNote, agent_role_label, diff_json_object,
     extract_config_validation_errors,
     hideable_project_candidates, move_fallback_provider, normalize_cors_origin_input,
+    normalize_stall_conf,
     parse_mode_log_end, parse_update_log_end, project_repo_add_candidates,
     repo_dependency_candidates, serialize_repo_draft, validate_notion_filters,
 };
 pub use sse::{
-    ChatBtwStream, ChatStream, DashboardStream, GlobalChatStream, SseParser, SseStream,
+    ChatBtwStream, ChatStream, DashboardStream, GlobalChatStream, RunStream, SseParser, SseStream,
     parse_btw_event, parse_chat_event, parse_dashboard_event, parse_global_chat_event,
+    parse_run_stream_event,
 };
 pub use types::*;
 pub use updater::{

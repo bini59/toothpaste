@@ -336,6 +336,20 @@ pub struct Ticket {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
+pub struct RunStall {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub kind: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub reason: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub detail: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub detected_at: String,
+    pub terminal: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct Run {
     #[serde(deserialize_with = "deserialize_null_default")]
     pub id: i64,
@@ -353,10 +367,418 @@ pub struct Run {
     pub block_reason: Option<String>,
     pub state: Option<String>,
     pub origin: Option<String>,
+    pub stall: Option<RunStall>,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub created_at: String,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub updated_at: String,
+}
+
+pub const ACTIVE_RUN_STAGES: &[&str] = &["dispatched", "in_progress"];
+pub const RUN_STREAM_TEXT_LIMIT: usize = 200_000;
+pub const RUN_STREAM_LOG_LIMIT: usize = 4_000;
+pub const RUN_STREAM_MAX_TOOLS: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RunTool {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub status: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub summary: String,
+    pub started_at: Option<f64>,
+    pub finished_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RunActivitySummary {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub running: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub agent: String,
+    pub model: Option<String>,
+    pub started_at: Option<f64>,
+    pub last_event_at: Option<f64>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub tool_count: u64,
+    pub current_tool: Option<RunTool>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub recent_tools: Vec<RunTool>,
+}
+
+pub type RunsActivityMap = HashMap<String, RunActivitySummary>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunStreamConnection {
+    #[default]
+    Connecting,
+    Live,
+    Reconnecting,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RunStreamSnapshot {
+    pub run_id: Option<i64>,
+    pub ticket_gid: Option<String>,
+    pub running: Option<bool>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub started_at: Option<f64>,
+    pub last_event_at: Option<f64>,
+    pub total_tool_calls: Option<u64>,
+    pub text: Option<String>,
+    pub tools: Vec<RunTool>,
+    pub log: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RunStreamDelta {
+    pub run_id: Option<i64>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub text: String,
+    pub last_event_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RunStreamToolEvent {
+    pub run_id: Option<i64>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub status: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub summary: String,
+    pub started_at: Option<f64>,
+    pub finished_at: Option<f64>,
+    pub total_tool_calls: Option<u64>,
+    pub last_event_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RunStreamLogEvent {
+    pub run_id: Option<i64>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub text: String,
+    pub last_event_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RunStreamStatusEvent {
+    pub run_id: Option<i64>,
+    pub phase: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub detail: String,
+    pub last_event_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RunStreamDoneEvent {
+    pub run_id: Option<i64>,
+    pub state: Option<String>,
+    pub exit_code: Option<i64>,
+    pub last_event_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunStreamEvent {
+    Snapshot(RunStreamSnapshot),
+    Delta(RunStreamDelta),
+    Tool(RunStreamToolEvent),
+    Log(RunStreamLogEvent),
+    Status(RunStreamStatusEvent),
+    Done(RunStreamDoneEvent),
+    Unknown { event: String, data: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RunStreamState {
+    pub run_id: i64,
+    pub running: bool,
+    pub state: Option<String>,
+    pub exit_code: Option<i64>,
+    pub agent: String,
+    pub model: Option<String>,
+    pub started_at: Option<f64>,
+    pub last_event_at: Option<f64>,
+    pub total_tool_calls: u64,
+    pub text: String,
+    pub tools: Vec<RunTool>,
+    pub log: String,
+    pub phase: Option<String>,
+    pub phase_detail: String,
+    pub connection: RunStreamConnection,
+}
+
+fn is_valid_run_tool_status(status: &str) -> bool {
+    matches!(status, "running" | "completed" | "failed")
+}
+
+fn trim_utf8_tail(s: &str, max_chars: usize) -> String {
+    let char_count = s.chars().count();
+    if char_count <= max_chars {
+        return s.to_string();
+    }
+    let skip = char_count - max_chars;
+    s.chars().skip(skip).collect()
+}
+
+fn upsert_run_tool(tools: &mut Vec<RunTool>, incoming: RunTool) -> bool {
+    if let Some(existing) = tools.iter_mut().find(|t| t.id == incoming.id) {
+        if !incoming.name.is_empty() {
+            existing.name = incoming.name;
+        }
+        existing.status = incoming.status;
+        if !incoming.summary.is_empty() {
+            existing.summary = incoming.summary;
+        }
+        if incoming.started_at.is_some() {
+            existing.started_at = incoming.started_at;
+        }
+        if incoming.finished_at.is_some() {
+            existing.finished_at = incoming.finished_at;
+        }
+        false
+    } else {
+        tools.push(incoming);
+        if tools.len() > RUN_STREAM_MAX_TOOLS {
+            let overflow = tools.len() - RUN_STREAM_MAX_TOOLS;
+            tools.drain(0..overflow);
+        }
+        true
+    }
+}
+
+impl RunStreamState {
+    pub fn new(run_id: i64) -> Self {
+        Self {
+            run_id,
+            running: true,
+            connection: RunStreamConnection::Connecting,
+            ..Self::default()
+        }
+    }
+
+    pub fn apply_event(&mut self, event: RunStreamEvent) {
+        match event {
+            RunStreamEvent::Snapshot(snap) => {
+                if let Some(rid) = snap.run_id
+                    && rid != self.run_id
+                {
+                    return;
+                }
+                let mut tools = Vec::new();
+                for t in snap.tools {
+                    if t.id.is_empty() || !is_valid_run_tool_status(&t.status) {
+                        continue;
+                    }
+                    let name = if t.name.is_empty() {
+                        "tool".to_string()
+                    } else {
+                        t.name
+                    };
+                    upsert_run_tool(
+                        &mut tools,
+                        RunTool {
+                            id: t.id,
+                            name,
+                            status: t.status,
+                            summary: t.summary,
+                            started_at: t.started_at,
+                            finished_at: t.finished_at,
+                        },
+                    );
+                }
+                self.total_tool_calls = snap.total_tool_calls.unwrap_or(tools.len() as u64);
+                self.tools = tools;
+                if let Some(running) = snap.running {
+                    self.running = running;
+                }
+                if let Some(agent) = snap.agent {
+                    self.agent = agent;
+                }
+                if snap.model.is_some() {
+                    self.model = snap.model;
+                }
+                if snap.started_at.is_some() {
+                    self.started_at = snap.started_at;
+                }
+                self.last_event_at = snap.last_event_at;
+                self.text = snap
+                    .text
+                    .map(|t| trim_utf8_tail(&t, RUN_STREAM_TEXT_LIMIT))
+                    .unwrap_or_default();
+                self.log = snap
+                    .log
+                    .map(|l| trim_utf8_tail(&l, RUN_STREAM_LOG_LIMIT))
+                    .unwrap_or_default();
+                self.phase = None;
+                self.phase_detail.clear();
+                self.connection = RunStreamConnection::Live;
+            }
+            RunStreamEvent::Delta(delta) => {
+                if let Some(rid) = delta.run_id
+                    && rid != self.run_id
+                {
+                    return;
+                }
+                if delta.text.is_empty() {
+                    return;
+                }
+                let mut combined = self.text.clone();
+                combined.push_str(&delta.text);
+                self.text = trim_utf8_tail(&combined, RUN_STREAM_TEXT_LIMIT);
+                if delta.last_event_at.is_some() {
+                    self.last_event_at = delta.last_event_at;
+                }
+                if matches!(self.phase.as_deref(), Some("thinking") | Some("working")) {
+                    self.phase = None;
+                }
+            }
+            RunStreamEvent::Tool(ev) => {
+                if let Some(rid) = ev.run_id
+                    && rid != self.run_id
+                {
+                    return;
+                }
+                if ev.id.is_empty() || !is_valid_run_tool_status(&ev.status) {
+                    return;
+                }
+                let name = if ev.name.is_empty() {
+                    "tool".to_string()
+                } else {
+                    ev.name
+                };
+                let added = upsert_run_tool(
+                    &mut self.tools,
+                    RunTool {
+                        id: ev.id,
+                        name,
+                        status: ev.status,
+                        summary: ev.summary,
+                        started_at: ev.started_at,
+                        finished_at: ev.finished_at,
+                    },
+                );
+                if let Some(total) = ev.total_tool_calls {
+                    self.total_tool_calls = self.total_tool_calls.max(total);
+                } else if added {
+                    self.total_tool_calls = self.total_tool_calls.saturating_add(1);
+                }
+                if ev.last_event_at.is_some() {
+                    self.last_event_at = ev.last_event_at;
+                }
+            }
+            RunStreamEvent::Log(ev) => {
+                if let Some(rid) = ev.run_id
+                    && rid != self.run_id
+                {
+                    return;
+                }
+                if ev.text.is_empty() {
+                    return;
+                }
+                let mut combined = self.log.clone();
+                combined.push_str(&ev.text);
+                self.log = trim_utf8_tail(&combined, RUN_STREAM_LOG_LIMIT);
+                if ev.last_event_at.is_some() {
+                    self.last_event_at = ev.last_event_at;
+                }
+            }
+            RunStreamEvent::Status(ev) => {
+                if let Some(rid) = ev.run_id
+                    && rid != self.run_id
+                {
+                    return;
+                }
+                self.phase = ev.phase;
+                self.phase_detail = ev.detail;
+                if ev.last_event_at.is_some() {
+                    self.last_event_at = ev.last_event_at;
+                }
+            }
+            RunStreamEvent::Done(ev) => {
+                if let Some(rid) = ev.run_id
+                    && rid != self.run_id
+                {
+                    return;
+                }
+                self.running = false;
+                if ev.state.is_some() {
+                    self.state = ev.state;
+                }
+                self.exit_code = ev.exit_code;
+                self.connection = RunStreamConnection::Closed;
+            }
+            RunStreamEvent::Unknown { .. } => {}
+        }
+    }
+
+    pub fn running_tool(&self) -> Option<&RunTool> {
+        self.tools.iter().rev().find(|t| t.status == "running")
+    }
+}
+
+pub fn format_agent_label(agent: Option<&str>, model: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(a) = agent.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(a);
+    }
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(m);
+    }
+    if parts.is_empty() {
+        "에이전트".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+pub fn format_elapsed_secs(started_at_sec: Option<f64>, now_sec: f64) -> String {
+    let Some(start) = started_at_sec.filter(|v| v.is_finite()) else {
+        return String::new();
+    };
+    let total_sec = (now_sec - start).max(0.0).floor() as u64;
+    let h = total_sec / 3600;
+    let m = (total_sec % 3600) / 60;
+    let s = total_sec % 60;
+    if h > 0 {
+        format!("{h}시간 {m}분")
+    } else if m > 0 {
+        format!("{m}분 {s}초")
+    } else {
+        format!("{s}초")
+    }
+}
+
+pub fn format_relative_seconds(ts_sec: Option<f64>, now_sec: f64) -> String {
+    let Some(ts) = ts_sec.filter(|v| v.is_finite()) else {
+        return "대기 중".to_string();
+    };
+    let diff_sec = (now_sec - ts).max(0.0).floor() as u64;
+    if diff_sec < 60 {
+        format!("{diff_sec}초 전")
+    } else {
+        let diff_min = diff_sec / 60;
+        if diff_min < 60 {
+            format!("{diff_min}분 전")
+        } else {
+            format!("{}시간 전", diff_min / 60)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
