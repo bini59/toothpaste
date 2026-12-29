@@ -71,6 +71,7 @@ strict = [
   "ticket_pilot/integrations/github_oauth.py",
   "ticket_pilot/jobs.py",
   "ticket_pilot/maintenance.py",
+  "ticket_pilot/milestone_attribution.py",
   "ticket_pilot/milestone_state.py",
   "ticket_pilot/mode_agents.py",
   "ticket_pilot/mode_env.py",
