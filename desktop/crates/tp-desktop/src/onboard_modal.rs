@@ -434,6 +434,9 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         if self.active_client().is_err() {
             return;
         }
