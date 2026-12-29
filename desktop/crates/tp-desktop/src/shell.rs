@@ -1218,6 +1218,42 @@ impl Drop for DesktopShell {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveRunMissingTargetAction {
+    Clear,
+    WaitForStreamFinish,
+    FinalizeAndAbort,
+}
+
+pub(crate) fn route_polls_run_activity(route: &NavRoute) -> bool {
+    matches!(
+        route,
+        NavRoute::Board { .. }
+            | NavRoute::Project {
+                tab: ProjectTab::Board | ProjectTab::Milestones,
+                ..
+            }
+            | NavRoute::Milestones { .. }
+    )
+}
+
+pub(crate) fn plan_live_run_missing_target(
+    in_blocked_scope: bool,
+    stream_active: bool,
+    live_run: Option<&tp_core::RunStreamState>,
+    latest_run_id: Option<i64>,
+) -> LiveRunMissingTargetAction {
+    if !in_blocked_scope {
+        return LiveRunMissingTargetAction::Clear;
+    }
+    if stream_active
+        && live_run.is_some_and(|s| s.running && latest_run_id == Some(s.run_id))
+    {
+        return LiveRunMissingTargetAction::WaitForStreamFinish;
+    }
+    LiveRunMissingTargetAction::FinalizeAndAbort
+}
+
 impl DesktopShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let runtime = Arc::new(
@@ -3444,7 +3480,16 @@ impl DesktopShell {
                 {
                     return;
                 }
-                if let Some(live) = self.blocked_state.live_run.as_mut() {
+                if connection == tp_core::RunStreamConnection::Closed {
+                    let was_active = self.run_stream_abort.take().is_some();
+                    if let Some(live) = self.blocked_state.live_run.as_mut() {
+                        live.connection = connection;
+                        live.running = false;
+                    }
+                    if was_active {
+                        self.reload_selected_blocked_history(cx);
+                    }
+                } else if let Some(live) = self.blocked_state.live_run.as_mut() {
                     live.connection = connection;
                 }
                 cx.notify();
@@ -5740,20 +5785,13 @@ impl DesktopShell {
     }
 
     fn sync_run_activity_poll(&mut self) {
-        let on_board_route = matches!(
-            self.route,
-            NavRoute::Board { .. }
-                | NavRoute::Project {
-                    tab: ProjectTab::Board,
-                    ..
-                }
-        );
+        let on_activity_route = route_polls_run_activity(&self.route);
         let has_active_run = self.dashboard_state.as_ref().is_some_and(|d| {
             d.tickets
                 .iter()
                 .any(|t| tp_core::ACTIVE_RUN_STAGES.contains(&t.stage.as_str()))
         });
-        if !on_board_route || !has_active_run {
+        if !on_activity_route || !has_active_run {
             if let Some(handle) = self.run_activity_poll_abort.take() {
                 handle.abort();
             }
@@ -5794,10 +5832,19 @@ impl DesktopShell {
         self.blocked_state.live_run_req.invalidate();
     }
 
+    fn selected_blocked_latest_run_id(&self) -> Option<i64> {
+        let gid = self.blocked_state.selected_gid.as_deref()?;
+        let dashboard = self.dashboard_state.as_ref()?;
+        dashboard
+            .runs
+            .iter()
+            .filter(|r| r.ticket_gid == gid)
+            .max_by_key(|r| r.id)
+            .map(|r| r.id)
+    }
+
     fn desired_live_run_target(&self) -> Option<(i64, String)> {
-        if blocked_scope_of_route(&self.route).is_none() {
-            return None;
-        }
+        blocked_scope_of_route(&self.route)?;
         let gid = self.blocked_state.selected_gid.as_deref()?;
         let dashboard = self.dashboard_state.as_ref()?;
         let ticket = dashboard.tickets.iter().find(|t| t.gid == gid);
@@ -5824,10 +5871,36 @@ impl DesktopShell {
 
     pub(crate) fn sync_blocked_run_stream(&mut self, cx: &mut Context<Self>) {
         let Some((run_id, key)) = self.desired_live_run_target() else {
-            self.abort_blocked_run_stream();
-            if blocked_scope_of_route(&self.route).is_none() {
-                self.blocked_state.live_run_key = None;
-                self.blocked_state.live_run = None;
+            let action = plan_live_run_missing_target(
+                blocked_scope_of_route(&self.route).is_some(),
+                self.run_stream_abort.is_some(),
+                self.blocked_state.live_run.as_ref(),
+                self.selected_blocked_latest_run_id(),
+            );
+            match action {
+                LiveRunMissingTargetAction::Clear => {
+                    self.abort_blocked_run_stream();
+                    self.blocked_state.live_run_key = None;
+                    self.blocked_state.live_run = None;
+                }
+                LiveRunMissingTargetAction::WaitForStreamFinish => {}
+                LiveRunMissingTargetAction::FinalizeAndAbort => {
+                    let was_running = self
+                        .blocked_state
+                        .live_run
+                        .as_ref()
+                        .is_some_and(|s| s.running);
+                    self.abort_blocked_run_stream();
+                    if let Some(live) = self.blocked_state.live_run.as_mut()
+                        && live.running
+                    {
+                        live.running = false;
+                        live.connection = tp_core::RunStreamConnection::Closed;
+                    }
+                    if was_running {
+                        self.reload_selected_blocked_history(cx);
+                    }
+                }
             }
             return;
         };
@@ -17177,6 +17250,67 @@ mod tests {
                 fetch_runs: true,
                 resume_poll: true,
             }
+        );
+    }
+
+    #[test]
+    fn route_polls_run_activity_covers_board_and_milestones() {
+        assert!(route_polls_run_activity(&NavRoute::Board {
+            ticket_key: None,
+            ticket_gid: None,
+            project_id: None,
+        }));
+        assert!(route_polls_run_activity(&NavRoute::Project {
+            project_id: "p1".to_string(),
+            tab: ProjectTab::Board,
+            conversation_id: None,
+        }));
+        assert!(route_polls_run_activity(&NavRoute::Project {
+            project_id: "p1".to_string(),
+            tab: ProjectTab::Milestones,
+            conversation_id: None,
+        }));
+        assert!(route_polls_run_activity(&NavRoute::Milestones {
+            milestone_gid: None,
+        }));
+        assert!(route_polls_run_activity(&NavRoute::Milestones {
+            milestone_gid: Some("m1".to_string()),
+        }));
+        assert!(!route_polls_run_activity(&NavRoute::Blocked {
+            project_id: None,
+            ticket_gid: None,
+        }));
+        assert!(!route_polls_run_activity(&NavRoute::Settings));
+    }
+
+    #[test]
+    fn plan_live_run_missing_target_waits_for_in_flight_done_and_finalizes_otherwise() {
+        let mut live = tp_core::RunStreamState::new(42);
+        live.running = true;
+        live.connection = tp_core::RunStreamConnection::Live;
+
+        assert_eq!(
+            plan_live_run_missing_target(false, true, Some(&live), Some(42)),
+            LiveRunMissingTargetAction::Clear
+        );
+        assert_eq!(
+            plan_live_run_missing_target(true, true, Some(&live), Some(42)),
+            LiveRunMissingTargetAction::WaitForStreamFinish
+        );
+        // Different run or no active stream should finalize instead of staying stuck.
+        assert_eq!(
+            plan_live_run_missing_target(true, true, Some(&live), Some(99)),
+            LiveRunMissingTargetAction::FinalizeAndAbort
+        );
+        assert_eq!(
+            plan_live_run_missing_target(true, false, Some(&live), Some(42)),
+            LiveRunMissingTargetAction::FinalizeAndAbort
+        );
+
+        live.running = false;
+        assert_eq!(
+            plan_live_run_missing_target(true, true, Some(&live), Some(42)),
+            LiveRunMissingTargetAction::FinalizeAndAbort
         );
     }
 }

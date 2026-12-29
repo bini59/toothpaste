@@ -109,10 +109,11 @@ fn render_stall_banner(stall: &RunStall, palette: &TpPalette) -> AnyElement {
         .flex_wrap()
         .items_start()
         .gap_2()
-        .border_b_1()
+        .rounded_lg()
+        .border_1()
         .border_color(palette.warning.s200)
         .bg(palette.warning.s50)
-        .px_5()
+        .px_3p5()
         .py_2()
         .child(pill_badge(label, PillTone::Warning, palette, None))
         .when(!stall.detail.trim().is_empty(), |row| {
@@ -204,10 +205,11 @@ fn render_live_run_panel(
     v_flex()
         .w_full()
         .flex_shrink_0()
-        .border_b_1()
+        .rounded_lg()
+        .border_1()
         .border_color(palette.border)
         .bg(palette.grey.s50)
-        .px_5()
+        .px_4()
         .py_3()
         .gap_2()
         .child(
@@ -872,7 +874,14 @@ fn render_history_pane(
         )
     });
 
-    if history.current_block.is_none() && !is_active_stage && live_run_panel.is_none() {
+    if let Some(banner) = stall_banner {
+        timeline_col = timeline_col.child(banner);
+    }
+    if let Some(panel) = live_run_panel {
+        timeline_col = timeline_col.child(panel);
+    }
+
+    if history.current_block.is_none() && !is_active_stage && state.live_run.is_none() {
         timeline_col = timeline_col.child(
             div()
                 .rounded_lg()
@@ -1029,8 +1038,6 @@ fn render_history_pane(
         .h_full()
         .overflow_hidden()
         .child(detail_header)
-        .when_some(stall_banner, |col, b| col.child(b))
-        .when_some(live_run_panel, |col, p| col.child(p))
         .child(timeline_col)
         .when_some(reply_footer, |col, f| col.child(f))
         .into_any_element()
@@ -1493,6 +1500,20 @@ fn render_fallback_blocked_pane(
         .overflow_y_scrollbar()
         .p_5()
         .gap_3();
+
+    let latest_run = latest_run_for_ticket(Some(dashboard), &ticket.gid);
+    if let Some(stall) = latest_run.and_then(|r| r.stall.as_ref()) {
+        body = body.child(render_stall_banner(stall, palette));
+    }
+    if let Some(live) = state.live_run.as_ref() {
+        body = body.child(render_live_run_panel(
+            live,
+            state.live_run_tools_expanded,
+            state.live_run_log_expanded,
+            palette,
+            cx,
+        ));
+    }
 
     if let Some(err) = state.error.as_ref() {
         body = body.child(
