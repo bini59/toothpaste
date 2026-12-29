@@ -904,7 +904,14 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        let global = self.global_settings_state.effective_draft(cx);
+        let Some(global) = self
+            .global_settings_state
+            .config
+            .as_ref()
+            .map(|c| c.config.global.clone())
+        else {
+            return;
+        };
         let repo_draft = self.project_settings_state.effective_repo_draft(cx);
         let req = tp_core::AgentPreviewRequest::repo(&global, repo_draft.agent.as_ref());
         let repo_name = self.project_settings_state.selected_repo.clone();
