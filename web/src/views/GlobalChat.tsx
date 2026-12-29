@@ -7,8 +7,11 @@ import { AnnotatedImageViewer } from "./chat/AnnotatedImageViewer";
 import { hasDraggedFiles, hasOpenModalDialog, isLeavingDropZone } from "./chat/chatHelpers";
 import { createChatScrollTracker } from "./chat/chatScroll";
 import { Composer, type ComposerHandle } from "./chat/Composer";
+import type { HtmlArtifactViewMode } from "./chat/htmlArtifact";
+import { HtmlArtifactViewer } from "./chat/HtmlArtifactViewer";
 import type { ViewerImage } from "./chat/imageViewerHelpers";
 import { PendingMessage } from "./chat/Messages";
+import type { ChatAttachment } from "./chat/types";
 import { GlobalChatAgentBar } from "./globalChat/GlobalChatAgentBar";
 import { GlobalChatArchiveDrawer } from "./globalChat/GlobalChatArchiveDrawer";
 import { GLOBAL_CHAT_EXAMPLES } from "./globalChat/helpers";
@@ -31,6 +34,11 @@ export function GlobalChat({
   const [onboardEpoch, setOnboardEpoch] = useState(0);
   const [dragOver, setDragOver] = useState(false);
   const [viewer, setViewer] = useState<{ images: ViewerImage[]; index: number } | null>(null);
+  const [artifactViewer, setArtifactViewer] = useState<{
+    attachment: ChatAttachment;
+    initialSource: string | null;
+    initialMode: HtmlArtifactViewMode;
+  } | null>(null);
 
   const composerRef = useRef<ComposerHandle>(null);
   const scroller = useRef<HTMLDivElement>(null);
@@ -399,6 +407,9 @@ export function GlobalChat({
                     onReconnectStream={chat.reconnectStream}
                     onOpenDraft={chat.openDraftPanel}
                     onOpenImage={(images, index) => setViewer({ images, index })}
+                    onOpenArtifact={(attachment, state) =>
+                      setArtifactViewer({ attachment, initialSource: state.source, initialMode: state.mode })
+                    }
                     isLastMessage={idx === arr.length - 1 && chat.sending === null}
                     turnRunning={Boolean(chat.busy || chat.sending !== null)}
                     onSendClarify={
@@ -487,6 +498,14 @@ export function GlobalChat({
         applyDisabled={composerLocked}
         applyDisabledReason={attachDisabledReason}
         onApply={(file) => composerRef.current?.addFiles([file]) ?? { ok: false, error: "입력창을 찾을 수 없어요" }}
+      />
+
+      <HtmlArtifactViewer
+        open={artifactViewer !== null}
+        artifact={artifactViewer?.attachment ?? null}
+        initialSource={artifactViewer?.initialSource ?? null}
+        initialMode={artifactViewer?.initialMode ?? "preview"}
+        onClose={() => setArtifactViewer(null)}
       />
 
       <GlobalChatArchiveDrawer
