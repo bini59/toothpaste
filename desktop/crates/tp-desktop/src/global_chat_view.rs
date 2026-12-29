@@ -28,7 +28,7 @@ use gpui_kit::{
     AnyElement, ClipboardItem, Context, Entity, ExternalPaths, Image, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, PathPromptOptions,
     ScrollHandle, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div,
-    hsla, img,
+    hsla, img, point,
     prelude::FluentBuilder as _, px, relative, rems,
 };
 use std::collections::{HashMap, HashSet};
@@ -38,7 +38,8 @@ use std::time::Duration;
 use tokio::task::AbortHandle;
 use tp_core::{
     CHAT_BUBBLE_MAX_WIDTH_RATIO, CHAT_FALLBACK_POLL_DELAY_MS, CHAT_RECONNECT_DELAY_MS,
-    COMPOSER_MAX_FILE_BYTES, ChatAttachment, ChatLiveTurn, ChatStreamConnection, ChatToolStatus,
+    COMPOSER_MAX_FILE_BYTES, ChatAttachment, ChatLiveTurn, ChatScrollAction, ChatScrollTracker,
+    ChatStreamConnection, ChatToolStatus,
     DraftAttachment, GLOBAL_CHAT_EXAMPLES, GLOBAL_CHAT_MAX_TEXT, GlobalChatConversation,
     GlobalChatMessage, GlobalChatMessagesResponse, GlobalChatStreamDone, GlobalChatStreamEvent,
     MarkdownSegment, ProjectDraft, RequestSlot, RequestToken, apply_done_to_global_thread,
@@ -104,6 +105,7 @@ pub struct GlobalChatViewState {
 
     pub saved_project_banner: Option<(String, String)>,
     pub timeline_scroll: ScrollHandle,
+    pub scroll_tracker: ChatScrollTracker,
     pub clarify_ui: ClarifyUiState,
 }
 
@@ -144,6 +146,7 @@ impl Default for GlobalChatViewState {
             attachment_notice: None,
             saved_project_banner: None,
             timeline_scroll: ScrollHandle::new(),
+            scroll_tracker: ChatScrollTracker::new(),
             clarify_ui: ClarifyUiState::default(),
         }
     }
@@ -196,7 +199,12 @@ impl GlobalChatViewState {
             self.conversations = upsert_global_conversation(&self.conversations, chat_copy);
         }
         self.clarify_ui.clear_custom_inputs();
-        self.scroll_to_bottom();
+        let msg_count = self.thread.as_ref().map_or(0, |t| t.messages.len());
+        let (offset_y, max_offset_y) = self.timeline_scroll_metrics();
+        let scroll_action = self
+            .scroll_tracker
+            .on_stream_done(msg_count, offset_y, max_offset_y);
+        self.apply_timeline_scroll_action(scroll_action);
         true
     }
 
@@ -333,16 +341,36 @@ impl GlobalChatViewState {
         self.attachment_notice = None;
         self.saved_project_banner = None;
         self.clarify_ui.reset();
+        let action = self.scroll_tracker.reset();
+        self.apply_timeline_scroll_action(action);
+    }
+
+    pub fn timeline_scroll_metrics(&self) -> (f32, f32) {
+        let offset_y: f32 = self.timeline_scroll.offset().y.into();
+        let max_offset_y: f32 = self.timeline_scroll.max_offset().y.into();
+        (offset_y, max_offset_y)
+    }
+
+    pub fn apply_timeline_scroll_action(&mut self, action: ChatScrollAction) {
+        match action {
+            ChatScrollAction::KeepPosition => {}
+            ChatScrollAction::ResetToTop => {
+                self.timeline_scroll.set_offset(point(px(0.0), px(0.0)));
+            }
+            ChatScrollAction::ScrollToBottom => {
+                self.timeline_scroll.scroll_to_bottom();
+            }
+            ChatScrollAction::PreserveOffset { offset_y } => {
+                self.timeline_scroll
+                    .set_offset(point(px(0.0), px(offset_y)));
+            }
+        }
     }
 
     pub fn leave_view(&mut self) {
         self.abort_stream();
         self.abort_poll();
         self.clear_transient_ui();
-    }
-
-    pub fn scroll_to_bottom(&self) {
-        self.timeline_scroll.scroll_to_bottom();
     }
 }
 
@@ -375,6 +403,12 @@ impl DesktopShell {
                 self.global_chat_state.expanded_draft_json.clear();
                 self.global_chat_state.clarify_ui.reset();
                 self.global_chat_state.saved_project_banner = None;
+                let scroll_action = self
+                    .global_chat_state
+                    .scroll_tracker
+                    .on_conversation_selected(&cid);
+                self.global_chat_state
+                    .apply_timeline_scroll_action(scroll_action);
             }
             self.load_global_chat_conversations(cx);
             if self.global_chat_state.main_id.is_none() {
@@ -446,6 +480,12 @@ impl DesktopShell {
                                 if changed {
                                     this.global_chat_state.thread = None;
                                     this.global_chat_state.thread_error = None;
+                                    let scroll_action = this
+                                        .global_chat_state
+                                        .scroll_tracker
+                                        .on_conversation_selected(&main_id);
+                                    this.global_chat_state
+                                        .apply_timeline_scroll_action(scroll_action);
                                 }
                                 this.load_global_chat_messages(main_id, cx);
                             }
@@ -535,6 +575,12 @@ impl DesktopShell {
         self.global_chat_state.saved_project_banner = None;
         self.global_chat_state.expanded_draft_json.clear();
         self.global_chat_state.clarify_ui.reset();
+        let scroll_action = self
+            .global_chat_state
+            .scroll_tracker
+            .on_conversation_selected(&conversation_id);
+        self.global_chat_state
+            .apply_timeline_scroll_action(scroll_action);
         self.route = NavRoute::GlobalChat {
             conversation_id: if is_main_target {
                 None
@@ -565,6 +611,9 @@ impl DesktopShell {
             self.global_chat_state.live_turn = None;
             self.global_chat_state.clear_pending_user_turn();
             self.global_chat_state.clarify_ui.reset();
+            let scroll_action = self.global_chat_state.scroll_tracker.reset();
+            self.global_chat_state
+                .apply_timeline_scroll_action(scroll_action);
             self.route = NavRoute::GlobalChat {
                 conversation_id: None,
             };
@@ -634,7 +683,22 @@ impl DesktopShell {
                                     chat_summary,
                                 );
                             }
+                            let msg_count = thread.messages.len();
                             this.global_chat_state.thread = Some(thread);
+                            let (offset_y, max_offset_y) =
+                                this.global_chat_state.timeline_scroll_metrics();
+                            let scroll_action = this
+                                .global_chat_state
+                                .scroll_tracker
+                                .on_thread_loaded(
+                                    &conversation_id,
+                                    msg_count,
+                                    is_busy,
+                                    offset_y,
+                                    max_offset_y,
+                                );
+                            this.global_chat_state
+                                .apply_timeline_scroll_action(scroll_action);
                             this.ensure_global_chat_attachment_images(cx);
 
                             if !is_busy {
@@ -697,7 +761,6 @@ impl DesktopShell {
                                     }
                                 }
                             }
-                            this.global_chat_state.scroll_to_bottom();
                         }
                         Err(e) => {
                             this.global_chat_state.thread_error = Some(e.to_string());
@@ -852,7 +915,9 @@ impl DesktopShell {
         self.global_chat_state.pending_user_images = pending_drafts.1;
         self.global_chat_state.action_error = None;
         self.global_chat_state.reset_notice = None;
-        self.global_chat_state.scroll_to_bottom();
+        let scroll_action = self.global_chat_state.scroll_tracker.on_message_sent();
+        self.global_chat_state
+            .apply_timeline_scroll_action(scroll_action);
 
         let existing_id = self
             .global_chat_state
@@ -1292,6 +1357,14 @@ impl DesktopShell {
                             this.global_chat_state
                                 .cached_images
                                 .insert(url, CachedAttachmentImage::Ready { image, bytes });
+                            let (offset_y, max_offset_y) =
+                                this.global_chat_state.timeline_scroll_metrics();
+                            let scroll_action = this
+                                .global_chat_state
+                                .scroll_tracker
+                                .on_content_resized(offset_y, max_offset_y);
+                            this.global_chat_state
+                                .apply_timeline_scroll_action(scroll_action);
                         }
                         Err(err) => {
                             this.global_chat_state
@@ -1515,7 +1588,14 @@ impl DesktopShell {
                                             .live_turn
                                             .get_or_insert_with(ChatLiveTurn::default);
                                         if apply_global_stream_event_to_live_turn(live, &other) {
-                                            this.global_chat_state.scroll_to_bottom();
+                                            let (offset_y, max_offset_y) =
+                                                this.global_chat_state.timeline_scroll_metrics();
+                                            let scroll_action = this
+                                                .global_chat_state
+                                                .scroll_tracker
+                                                .on_stream_update(offset_y, max_offset_y);
+                                            this.global_chat_state
+                                                .apply_timeline_scroll_action(scroll_action);
                                         }
                                     }
                                 }
@@ -1607,6 +1687,34 @@ impl DesktopShell {
             live.connection = ChatStreamConnection::Connecting;
         }
         self.start_global_chat_stream(conv_id, turn, 0, cx);
+    }
+
+    pub(crate) fn handle_global_chat_timeline_layout_metrics(
+        &mut self,
+        expected_conversation_id: Option<&str>,
+        offset_y: f32,
+        max_offset_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.route, NavRoute::GlobalChat { .. }) {
+            return;
+        }
+        if self.global_chat_state.selected_id.as_deref() != expected_conversation_id {
+            return;
+        }
+        let action = self
+            .global_chat_state
+            .scroll_tracker
+            .on_layout_metrics(offset_y, max_offset_y);
+        if matches!(
+            action,
+            ChatScrollAction::ScrollToBottom | ChatScrollAction::PreserveOffset { .. }
+        ) {
+            self.global_chat_state.apply_timeline_scroll_action(action);
+            window.refresh();
+            cx.notify();
+        }
     }
 }
 
@@ -2190,6 +2298,9 @@ pub fn render_global_chat_view(
         .lock_scroll_axis()
         .child(timeline_inner);
 
+    let scroll_handle_for_prepaint = state.timeline_scroll.clone();
+    let expected_cid = state.selected_id.clone();
+    let shell_weak = cx.entity().downgrade();
     let timeline = div()
         .relative()
         .w_full()
@@ -2199,6 +2310,23 @@ pub fn render_global_chat_view(
         .flex()
         .flex_col()
         .overflow_hidden()
+        .on_children_prepainted(move |_, window, cx| {
+            let offset_y: f32 = scroll_handle_for_prepaint.offset().y.into();
+            let max_offset_y: f32 = scroll_handle_for_prepaint.max_offset().y.into();
+            let shell_weak = shell_weak.clone();
+            let expected_cid = expected_cid.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = shell_weak.update(cx, |this, cx| {
+                    this.handle_global_chat_timeline_layout_metrics(
+                        expected_cid.as_deref(),
+                        offset_y,
+                        max_offset_y,
+                        window,
+                        cx,
+                    );
+                });
+            });
+        })
         .child(timeline_scroll_area)
         .vertical_scrollbar(&state.timeline_scroll);
 
@@ -3797,5 +3925,98 @@ mod tests {
             ..GlobalChatMessage::default()
         });
         assert!(!state.is_active_clarify_card_key("global:gc-1:2:0"));
+    }
+
+    #[test]
+    fn scroll_tracker_keeps_position_when_scrolled_up_and_scrolls_only_when_expected() {
+        let mut state = sample_state_with_busy_thread("gc-1");
+
+        // Initial conversation select & thread load scrolls to bottom.
+        assert_eq!(
+            state.scroll_tracker.on_conversation_selected("gc-1"),
+            ChatScrollAction::ResetToTop
+        );
+        assert_eq!(
+            state
+                .scroll_tracker
+                .on_thread_loaded("gc-1", 1, true, 0.0, 0.0),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(state.scroll_tracker.take_pending_scroll_to_bottom());
+        assert_eq!(
+            state.scroll_tracker.on_layout_metrics(-1200.0, 1200.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert!(state.scroll_tracker.is_pinned_to_bottom());
+
+        // User scrolls up to read earlier messages.
+        assert_eq!(
+            state.scroll_tracker.on_layout_metrics(-300.0, 1200.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert!(!state.scroll_tracker.is_pinned_to_bottom());
+
+        // Streaming update while scrolled up must keep position.
+        assert_eq!(
+            state.scroll_tracker.on_stream_update(-300.0, 1400.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert!(!state.scroll_tracker.has_pending_scroll_to_bottom());
+
+        // Image/content resize while scrolled up must keep position.
+        assert_eq!(
+            state.scroll_tracker.on_content_resized(-300.0, 1600.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert!(!state.scroll_tracker.has_pending_scroll_to_bottom());
+
+        // Stream done while scrolled up must keep position (note: headless ScrollHandle reports 0,0).
+        // Simulate real unpinned state by checking tracker directly for stream_done + idle poll.
+        assert_eq!(
+            state.scroll_tracker.on_stream_done(2, -300.0, 1600.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert!(!state.scroll_tracker.has_pending_scroll_to_bottom());
+
+        // Idle 10s poll reload while scrolled up must keep position (both same and new message count).
+        assert_eq!(
+            state
+                .scroll_tracker
+                .on_thread_loaded("gc-1", 2, false, -300.0, 1600.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert_eq!(
+            state
+                .scroll_tracker
+                .on_thread_loaded("gc-1", 3, false, -300.0, 1800.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert!(!state.scroll_tracker.has_pending_scroll_to_bottom());
+
+        // User sending a message forces scroll to bottom even when scrolled up.
+        assert_eq!(
+            state.scroll_tracker.on_message_sent(),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(state.scroll_tracker.is_pinned_to_bottom());
+        assert!(state.scroll_tracker.take_pending_scroll_to_bottom());
+
+        // Switching conversations resets to top and arms scroll-to-bottom on load.
+        assert_eq!(
+            state.scroll_tracker.on_conversation_selected("gc-2"),
+            ChatScrollAction::ResetToTop
+        );
+        assert_eq!(
+            state
+                .scroll_tracker
+                .on_thread_loaded("gc-2", 5, false, 0.0, 0.0),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(state.scroll_tracker.take_pending_scroll_to_bottom());
+
+        // Profile switch resets scroll tracker cleanly.
+        state.reset_for_profile_switch();
+        assert!(state.scroll_tracker.is_pinned_to_bottom());
+        assert!(!state.scroll_tracker.has_pending_scroll_to_bottom());
     }
 }
