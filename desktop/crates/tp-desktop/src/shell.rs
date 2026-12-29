@@ -1139,7 +1139,7 @@ pub struct DesktopShell {
     last_menu_state: Option<AppMenuState>,
     notification_tracker: NativeNotificationTracker,
     tray_controller: TrayController,
-    webview_preview: WebViewPreviewController,
+    pub(crate) webview_preview: WebViewPreviewController,
     pub(crate) focus_handle: FocusHandle,
     needs_root_focus: bool,
     sidebar_collapsed: bool,
@@ -12426,6 +12426,7 @@ impl Render for DesktopShell {
                     self,
                     &self.global_chat_composer_input,
                     &self.global_chat_rename_input,
+                    window,
                     cx,
                 ),
                 NavRoute::Board {
@@ -12553,6 +12554,7 @@ impl Render for DesktopShell {
         let onboard_modal_overlay = self
             .onboard_modal
             .as_ref()
+            .filter(|modal| !modal.origin_global_chat)
             .map(|modal| render_onboard_modal(self, modal, window, cx));
 
         let modal_overlay = self.modal.as_ref().map(|modal| {
@@ -12722,7 +12724,10 @@ impl Render for DesktopShell {
                 }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if this.onboard_modal.is_none()
+                if this
+                    .onboard_modal
+                    .as_ref()
+                    .is_none_or(|m| m.origin_global_chat)
                     && this.modal.is_none()
                     && !this.palette_state.open
                     && !this.more_menu_open
@@ -12757,8 +12762,22 @@ impl Render for DesktopShell {
                     return;
                 }
                 if ev.keystroke.key.as_str() == "escape" {
-                    if this.onboard_modal.is_some() {
+                    if this
+                        .onboard_modal
+                        .as_ref()
+                        .is_some_and(|m| !m.origin_global_chat)
+                    {
                         this.close_onboard_modal(window, cx);
+                        cx.stop_propagation();
+                    } else if this.global_chat_state.draft_panel_open
+                        && !this.more_menu_open
+                        && !this.switcher_open
+                        && this.chat_state.image_viewer.is_none()
+                        && this.global_chat_state.image_viewer.is_none()
+                    {
+                        this.global_chat_state.draft_panel_open = false;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
                         cx.stop_propagation();
                     } else if this.more_menu_open {
                         this.close_more_menu(cx);
