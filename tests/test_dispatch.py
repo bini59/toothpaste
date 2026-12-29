@@ -97,6 +97,79 @@ class DispatchTest(DispatchFixture):
         self.assertEqual(P.find_ticket(self.con, "B")["stage"], "waiting_dep")
         self.assertEqual(P.find_ticket(self.con, "C")["stage"], "queued")
 
+    def test_blocked_releases_slot_and_answered_resumes_before_queued(self):
+        self.ticket("A", due="2026-01-01")
+        self.ticket("B", due="2026-01-02")
+        self.ticket("C", due="2026-01-03")
+        self.assertEqual(self.run_dispatch(), ["A"])
+        run_a = P.latest_run(self.con, "A")
+        self.con.execute("UPDATE runs SET ws_status='todo', ws_comment='BLOCKED: need input' WHERE id=?", (run_a["id"],))
+        P.restage(self.con)
+        self.con.commit()
+        self.assertEqual(P.find_ticket(self.con, "A")["stage"], "blocked")
+
+        # B takes the slot released by blocked ticket A
+        self.assertEqual(self.run_dispatch(), ["B"])
+        self.assertEqual(P.find_ticket(self.con, "B")["stage"], "in_progress")
+
+        # Reply arrives for A while B is running -> A waits with reply preserved
+        self.con.execute("UPDATE tickets SET reply='go ahead' WHERE gid='A'")
+        self.con.commit()
+        with mock.patch.object(review, "relaunch", return_value="fixture-unblock") as relaunch:
+            self.assertEqual(self.run_dispatch(), [])
+            relaunch.assert_not_called()
+            self.assertEqual(P.find_ticket(self.con, "A")["stage"], "blocked")
+            self.assertEqual(P.find_ticket(self.con, "A")["reply"], "go ahead")
+
+            # Once B leaves in_progress, A resumes ahead of queued C
+            run_b = P.latest_run(self.con, "B")
+            self.con.execute("UPDATE runs SET ws_status='in-review' WHERE id=?", (run_b["id"],))
+            P.restage(self.con)
+            self.con.commit()
+
+            self.assertEqual(self.run_dispatch(), ["A"])
+            relaunch.assert_called_once()
+            self.assertEqual(P.find_ticket(self.con, "A")["stage"], "in_progress")
+            self.assertIsNone(P.find_ticket(self.con, "A")["reply"])
+            self.assertEqual(P.find_ticket(self.con, "C")["stage"], "queued")
+
+    def test_answered_tickets_resume_in_fifo_order(self):
+        self.ticket("A", due="2026-01-01")
+        self.ticket("B", due="2026-01-02")
+        self.assertEqual(self.run_dispatch(only="A"), ["A"])
+        run_a = P.latest_run(self.con, "A")
+        self.con.execute("UPDATE runs SET ws_status='todo', ws_comment='BLOCKED: A' WHERE id=?", (run_a["id"],))
+        P.restage(self.con)
+        self.con.commit()
+
+        self.assertEqual(self.run_dispatch(only="B"), ["B"])
+        run_b = P.latest_run(self.con, "B")
+        self.con.execute("UPDATE runs SET ws_status='todo', ws_comment='BLOCKED: B' WHERE id=?", (run_b["id"],))
+        P.restage(self.con)
+        self.con.commit()
+
+        # B was answered earlier than A
+        self.con.execute("UPDATE tickets SET reply='ans-b' WHERE gid='B'")
+        self.con.execute("INSERT INTO events(ts, kind, ticket_gid, message) VALUES ('2026-01-01T00:00:01Z', 'reply', 'B', 'answered')")
+        self.con.execute("UPDATE tickets SET reply='ans-a' WHERE gid='A'")
+        self.con.execute("INSERT INTO events(ts, kind, ticket_gid, message) VALUES ('2026-01-01T00:00:02Z', 'reply', 'A', 'answered')")
+        self.con.commit()
+
+        with mock.patch.object(review, "relaunch", return_value="fixture-unblock") as relaunch:
+            self.assertEqual(self.run_dispatch(), ["B"])
+            self.assertEqual(P.find_ticket(self.con, "B")["stage"], "in_progress")
+            self.assertEqual(P.find_ticket(self.con, "A")["stage"], "blocked")
+            self.assertEqual(P.find_ticket(self.con, "A")["reply"], "ans-a")
+
+            self.con.execute("UPDATE runs SET ws_status='in-review' WHERE id=?", (run_b["id"],))
+            P.restage(self.con)
+            self.con.commit()
+
+            self.assertEqual(self.run_dispatch(), ["A"])
+            self.assertEqual(P.find_ticket(self.con, "A")["stage"], "in_progress")
+            self.assertIsNone(P.find_ticket(self.con, "A")["reply"])
+            self.assertEqual(relaunch.call_count, 2)
+
     def test_create_failure_leaves_a_retryable_ticket(self):
         self.ticket("A")
         self.create.side_effect = RuntimeError("fetch failed")
