@@ -1401,8 +1401,7 @@ impl DesktopShell {
                 target_viewer_idx,
                 draft_indices,
             ));
-            self.image_viewer_text_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.clear_image_viewer_text_input(window, cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -1528,8 +1527,7 @@ impl DesktopShell {
         }
         if !items.is_empty() {
             self.global_chat_state.image_viewer = Some(ImageViewerModal::new(items, target_idx));
-            self.image_viewer_text_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.clear_image_viewer_text_input(window, cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }

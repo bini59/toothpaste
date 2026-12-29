@@ -71,7 +71,7 @@ use crate::tickets_view::{TicketsViewState, render_tickets_view};
 use crate::tray::{
     TrayAction, TrayController, TrayRouteTarget, build_tray_menu_model, effective_tray_visible,
 };
-use crate::ui::{PillTone, pill_badge, server_color_badge, text_secondary_size};
+use crate::ui::{PendingInputSync, PillTone, pill_badge, server_color_badge, text_secondary_size};
 use crate::usage_card::{UsageCardState, render_usage_card_section};
 use crate::webview_preview::{
     PreviewArtifactRequest, PreviewContentKind, WebViewPreviewController, WebViewPreviewError,
@@ -1171,6 +1171,7 @@ pub struct DesktopShell {
     pub(crate) chat_fts_search_input: Entity<InputState>,
     pub(crate) chat_btw_input: Entity<TextareaState>,
     pub(crate) image_viewer_text_input: Entity<TextareaState>,
+    image_viewer_text_input_sync: PendingInputSync,
     palette_input: Entity<InputState>,
     pub(crate) tickets_search_input: Entity<InputState>,
     dev_port_input: Entity<InputState>,
@@ -1182,6 +1183,36 @@ pub struct DesktopShell {
     pub(crate) monitoring_history_date_from_input: Entity<InputState>,
     pub(crate) monitoring_history_date_to_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ImageViewerNavigationGuardOutcome {
+    blocked: bool,
+    dropped_text_draft: bool,
+}
+
+fn try_guard_unsaved_image_viewer_modal(
+    modal: Option<&mut ImageViewerModal>,
+) -> ImageViewerNavigationGuardOutcome {
+    let Some(modal) = modal else {
+        return ImageViewerNavigationGuardOutcome {
+            blocked: false,
+            dropped_text_draft: false,
+        };
+    };
+    if !modal.has_unsaved_edits() {
+        return ImageViewerNavigationGuardOutcome {
+            blocked: false,
+            dropped_text_draft: false,
+        };
+    }
+    let had_text_draft = modal.text_draft.is_some();
+    let _ = modal.request_close();
+    let dropped_text_draft = had_text_draft && modal.text_draft.is_none();
+    ImageViewerNavigationGuardOutcome {
+        blocked: true,
+        dropped_text_draft,
+    }
 }
 
 impl Drop for DesktopShell {
@@ -1602,6 +1633,9 @@ impl DesktopShell {
             window,
             |this, entity, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
+                    if this.image_viewer_text_input_sync.should_ignore_change() {
+                        return;
+                    }
                     let text = entity.read(cx).value().to_string();
                     this.update_active_image_viewer_text_draft(text, cx);
                 }
@@ -1871,6 +1905,7 @@ impl DesktopShell {
             chat_fts_search_input,
             chat_btw_input,
             image_viewer_text_input,
+            image_viewer_text_input_sync: PendingInputSync::default(),
             palette_input,
             tickets_search_input,
             dev_port_input,
@@ -2018,6 +2053,9 @@ impl DesktopShell {
                 }
                 TrayAction::Navigate(target) => {
                     self.activate_main_window(window, cx);
+                    if self.guard_unsaved_image_viewer_navigation(window, cx) {
+                        return;
+                    }
                     match target {
                         TrayRouteTarget::GlobalChat => self.set_route(
                             DirectNavRoute::GlobalChat {
@@ -2048,9 +2086,19 @@ impl DesktopShell {
                 }
                 TrayAction::OpenProject(project_id) => {
                     self.activate_main_window(window, cx);
+                    if self.guard_unsaved_image_viewer_navigation(window, cx) {
+                        return;
+                    }
                     self.open_project(project_id, ProjectTab::Chat, None, cx);
                 }
                 TrayAction::SwitchProfile(profile_id) => {
+                    if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                        && self.guard_unsaved_image_viewer_navigation(window, cx)
+                    {
+                        self.activate_main_window(window, cx);
+                        self.tray_controller.force_refresh_menu();
+                        return;
+                    }
                     self.select_profile(&profile_id, window, cx);
                     if !self.sync_tray_menu() {
                         // Clicking an already-checked CheckMenuItem toggles its native checkmark;
@@ -2067,6 +2115,9 @@ impl DesktopShell {
                 }
                 TrayAction::CheckUpdate => {
                     self.activate_main_window(window, cx);
+                    if self.guard_unsaved_image_viewer_navigation(window, cx) {
+                        return;
+                    }
                     self.open_global_settings_section(GlobalSettingsSection::Advanced, cx);
                     self.check_for_app_update(cx);
                 }
@@ -2077,6 +2128,9 @@ impl DesktopShell {
             },
             ShellAsyncEvent::NativeNotificationClicked(tag) => {
                 self.activate_main_window(window, cx);
+                if self.guard_unsaved_image_viewer_navigation(window, cx) {
+                    return;
+                }
                 if let Some(target) = self.notification_tracker.resolve_click_target(&tag) {
                     self.open_inbox_item(target, window, cx);
                 }
@@ -4942,6 +4996,9 @@ impl DesktopShell {
         sec: GlobalSettingsSection,
         cx: &mut Context<Self>,
     ) {
+        if self.guard_unsaved_image_viewer_navigation_without_window(cx) {
+            return;
+        }
         self.global_settings_state.section = sec;
         self.apply_route(NavRoute::Settings, true, cx);
     }
@@ -5066,8 +5123,11 @@ impl DesktopShell {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.chat_btw_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.image_viewer_text_input_sync.reset();
+        self.image_viewer_text_input_sync.begin_sync();
         self.image_viewer_text_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.image_viewer_text_input_sync.end_sync();
         self.milestones_state.reset_for_profile_switch();
         self.release_state.reset_for_profile_switch();
         self.automations_state.reset_for_profile_switch();
@@ -5213,9 +5273,6 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.guard_unsaved_image_viewer_navigation(window, cx) {
-            return;
-        }
         let Some(target_id) = resolve_profile_id_by_shortcut(
             self.profile_inputs(),
             self.active_profile_id.as_deref(),
@@ -5224,6 +5281,12 @@ impl DesktopShell {
         .map(str::to_string) else {
             return;
         };
+        if self.active_profile_id.as_deref() == Some(target_id.as_str()) {
+            return;
+        }
+        if self.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         if self.palette_state.open {
             self.close_command_palette(window, cx);
         }
@@ -5395,6 +5458,9 @@ impl DesktopShell {
             cx.notify();
             return;
         }
+        if self.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         if let Ok(profile) = self.store.set_active(id) {
             self.active_profile_id = Some(profile.id.clone());
             self.activate_profile_session(
@@ -5450,6 +5516,12 @@ impl DesktopShell {
     }
 
     pub(crate) fn navigate_back(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.route_history.can_go_back() {
+            return false;
+        }
+        if self.guard_unsaved_image_viewer_navigation_without_window(cx) {
+            return false;
+        }
         let Some(prev) = self.route_history.go_back(&self.route) else {
             return false;
         };
@@ -5458,6 +5530,12 @@ impl DesktopShell {
     }
 
     pub(crate) fn navigate_forward(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.route_history.can_go_forward() {
+            return false;
+        }
+        if self.guard_unsaved_image_viewer_navigation_without_window(cx) {
+            return false;
+        }
         let Some(next) = self.route_history.go_forward(&self.route) else {
             return false;
         };
@@ -5466,6 +5544,9 @@ impl DesktopShell {
     }
 
     pub(crate) fn navigate_back_from_milestone_detail(&mut self, cx: &mut Context<Self>) {
+        if self.guard_unsaved_image_viewer_navigation_without_window(cx) {
+            return;
+        }
         let (target, _) = self
             .route_history
             .navigate_back_from_milestone_detail(&self.route);
@@ -5473,6 +5554,12 @@ impl DesktopShell {
     }
 
     pub(crate) fn navigate_back_from_global_action(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.can_navigate_back() {
+            return false;
+        }
+        if self.guard_unsaved_image_viewer_navigation_without_window(cx) {
+            return false;
+        }
         if self.palette_state.open {
             self.palette_state.open = false;
             self.needs_root_focus = true;
@@ -5481,6 +5568,12 @@ impl DesktopShell {
     }
 
     pub(crate) fn navigate_forward_from_global_action(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.can_navigate_forward() {
+            return false;
+        }
+        if self.guard_unsaved_image_viewer_navigation_without_window(cx) {
+            return false;
+        }
         if self.palette_state.open {
             self.palette_state.open = false;
             self.needs_root_focus = true;
@@ -5489,7 +5582,7 @@ impl DesktopShell {
     }
 
     fn on_navigate_back(&mut self, _: &NavigateBack, window: &mut Window, cx: &mut Context<Self>) {
-        if self.guard_unsaved_image_viewer_navigation(window, cx) {
+        if self.can_navigate_back() && self.guard_unsaved_image_viewer_navigation(window, cx) {
             return;
         }
         if self.palette_state.open {
@@ -5504,7 +5597,7 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.guard_unsaved_image_viewer_navigation(window, cx) {
+        if self.can_navigate_forward() && self.guard_unsaved_image_viewer_navigation(window, cx) {
             return;
         }
         if self.palette_state.open {
@@ -5518,6 +5611,9 @@ impl DesktopShell {
     }
 
     fn apply_route(&mut self, route: NavRoute, record_history: bool, cx: &mut Context<Self>) {
+        if self.guard_unsaved_image_viewer_navigation_without_window(cx) {
+            return;
+        }
         self.switcher_open = false;
         self.more_menu_open = false;
         self.context_menu.close();
@@ -8730,6 +8826,9 @@ impl DesktopShell {
     }
 
     pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         self.palette_state.open = true;
         self.palette_state.query.clear();
         self.palette_state.selected_index = 0;
@@ -9570,8 +9669,7 @@ impl DesktopShell {
         }
         if !items.is_empty() {
             self.chat_state.image_viewer = Some(ImageViewerModal::new(items, target_idx));
-            self.image_viewer_text_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.clear_image_viewer_text_input(window, cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -9615,8 +9713,7 @@ impl DesktopShell {
                 target_viewer_idx,
                 draft_indices,
             ));
-            self.image_viewer_text_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.clear_image_viewer_text_input(window, cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -9737,6 +9834,18 @@ impl DesktopShell {
         }
     }
 
+    pub(crate) fn clear_image_viewer_text_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.image_viewer_text_input_sync.clear_pending();
+        self.image_viewer_text_input_sync.begin_sync();
+        self.image_viewer_text_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.image_viewer_text_input_sync.end_sync();
+    }
+
     pub(crate) fn close_image_viewer(
         &mut self,
         target: ImageViewerTarget,
@@ -9744,13 +9853,12 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) {
         *self.image_viewer_slot_mut(target) = None;
-        self.image_viewer_text_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.clear_image_viewer_text_input(window, cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
-    fn guard_unsaved_image_viewer_navigation(
+    pub(crate) fn guard_unsaved_image_viewer_navigation(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -9758,14 +9866,37 @@ impl DesktopShell {
         let Some(target) = self.active_image_viewer_target() else {
             return false;
         };
-        if self
-            .image_viewer_ref(target)
-            .is_some_and(ImageViewerModal::has_unsaved_edits)
-        {
-            self.request_close_image_viewer(target, window, cx);
-            return true;
+        let outcome =
+            try_guard_unsaved_image_viewer_modal(self.image_viewer_slot_mut(target).as_mut());
+        if !outcome.blocked {
+            return false;
         }
-        false
+        if outcome.dropped_text_draft {
+            self.clear_image_viewer_text_input(window, cx);
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn guard_unsaved_image_viewer_navigation_without_window(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = self.active_image_viewer_target() else {
+            return false;
+        };
+        let outcome =
+            try_guard_unsaved_image_viewer_modal(self.image_viewer_slot_mut(target).as_mut());
+        if !outcome.blocked {
+            return false;
+        }
+        if outcome.dropped_text_draft {
+            self.image_viewer_text_input_sync.mark_pending();
+            self.needs_root_focus = true;
+        }
+        cx.notify();
+        true
     }
 
     pub(crate) fn request_close_image_viewer(
@@ -9789,8 +9920,7 @@ impl DesktopShell {
                     .image_viewer_ref(target)
                     .is_some_and(|m| m.text_draft.is_none());
             if dropped_text_draft {
-                self.image_viewer_text_input
-                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.clear_image_viewer_text_input(window, cx);
                 window.focus(&self.focus_handle, cx);
             }
             cx.notify();
@@ -9821,8 +9951,7 @@ impl DesktopShell {
                 .image_viewer_ref(target)
                 .is_some_and(|m| m.text_draft.is_none());
         if switched_cleanly || dropped_text_draft {
-            self.image_viewer_text_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.clear_image_viewer_text_input(window, cx);
             window.focus(&self.focus_handle, cx);
         }
         if changed {
@@ -9843,8 +9972,7 @@ impl DesktopShell {
         match outcome {
             Some(PendingViewerAction::Close) => self.close_image_viewer(target, window, cx),
             Some(PendingViewerAction::SwitchIndex(_)) => {
-                self.image_viewer_text_input
-                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.clear_image_viewer_text_input(window, cx);
                 window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
@@ -9878,8 +10006,7 @@ impl DesktopShell {
             modal.select_tool(tool);
         }
         if had_text_draft {
-            self.image_viewer_text_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.clear_image_viewer_text_input(window, cx);
             window.focus(&self.focus_handle, cx);
         }
         cx.notify();
@@ -9929,8 +10056,7 @@ impl DesktopShell {
     ) {
         if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
             modal.clear_editing_state();
-            self.image_viewer_text_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.clear_image_viewer_text_input(window, cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -9969,8 +10095,7 @@ impl DesktopShell {
     ) {
         if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
             modal.commit_text_draft();
-            self.image_viewer_text_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.clear_image_viewer_text_input(window, cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -9985,8 +10110,7 @@ impl DesktopShell {
         if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
             && modal.cancel_text_draft()
         {
-            self.image_viewer_text_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.clear_image_viewer_text_input(window, cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -10030,10 +10154,13 @@ impl DesktopShell {
                     false
                 };
                 if created {
+                    self.image_viewer_text_input_sync.clear_pending();
+                    self.image_viewer_text_input_sync.begin_sync();
                     self.image_viewer_text_input.update(cx, |input, cx| {
                         input.set_value("", window, cx);
                         input.focus(window, cx);
                     });
+                    self.image_viewer_text_input_sync.end_sync();
                     cx.notify();
                 }
             }
@@ -10151,8 +10278,7 @@ impl DesktopShell {
             )
         };
 
-        self.image_viewer_text_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.clear_image_viewer_text_input(window, cx);
 
         let (format, bytes, name, annotations, apply_mode, viewer_idx) = export_prep;
         let png_bytes = match composite_annotated_png(format, &bytes, &annotations, &palette) {
@@ -12949,6 +13075,12 @@ impl DesktopShell {
             self.chat_search_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
+        if self.image_viewer_text_input_sync.take_pending() {
+            self.image_viewer_text_input_sync.begin_sync();
+            self.image_viewer_text_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.image_viewer_text_input_sync.end_sync();
+        }
         self.sync_pending_settings_inputs(window, cx);
         self.sync_pending_onboard_repo_inputs(window, cx);
         self.sync_pending_chat_composer(window, cx);
@@ -13570,7 +13702,12 @@ impl DesktopShell {
                     .icon(IconName::ArrowLeft)
                     .disabled(!can_back)
                     .tooltip(back_tooltip)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.can_navigate_back()
+                            && this.guard_unsaved_image_viewer_navigation(window, cx)
+                        {
+                            return;
+                        }
                         this.navigate_back(cx);
                     })),
             )
@@ -13582,7 +13719,12 @@ impl DesktopShell {
                     .icon(IconName::ArrowRight)
                     .disabled(!can_forward)
                     .tooltip(forward_tooltip)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.can_navigate_forward()
+                            && this.guard_unsaved_image_viewer_navigation(window, cx)
+                        {
+                            return;
+                        }
                         this.navigate_forward(cx);
                     })),
             );
@@ -17544,6 +17686,104 @@ mod tests {
                 fetch_suites: true,
                 fetch_runs: true,
                 resume_poll: true,
+            }
+        );
+    }
+
+    #[test]
+    fn unsaved_image_viewer_navigation_guard_arms_close_and_drops_blank_text_draft() {
+        use crate::image_viewer::{AnnotationTool, ImageViewerEntry, ViewerPoint, ViewerSize};
+
+        fn sample_modal() -> ImageViewerModal {
+            let bytes = vec![1u8, 2, 3];
+            let image = Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone()));
+            let mut entry = ImageViewerEntry::new(
+                "/attachments/sample.png".to_string(),
+                "sample.png".to_string(),
+                image,
+                bytes,
+            );
+            entry.natural_size = Some(ViewerSize::new(200.0, 120.0));
+            ImageViewerModal::new(vec![entry], 0)
+        }
+
+        // Absent modal or clean modal never blocks navigation.
+        assert_eq!(
+            try_guard_unsaved_image_viewer_modal(None),
+            ImageViewerNavigationGuardOutcome {
+                blocked: false,
+                dropped_text_draft: false,
+            }
+        );
+        let mut clean = sample_modal();
+        assert_eq!(
+            try_guard_unsaved_image_viewer_modal(Some(&mut clean)),
+            ImageViewerNavigationGuardOutcome {
+                blocked: false,
+                dropped_text_draft: false,
+            }
+        );
+        assert_eq!(clean.pending_action, None);
+
+        // Whitespace-only text draft with no annotations is not unsaved and does not block.
+        clean.select_tool(AnnotationTool::Text);
+        assert!(clean.begin_text_draft(ViewerPoint::new(20.0, 20.0)).is_some());
+        clean.update_text_draft("   ".to_string());
+        assert_eq!(
+            try_guard_unsaved_image_viewer_modal(Some(&mut clean)),
+            ImageViewerNavigationGuardOutcome {
+                blocked: false,
+                dropped_text_draft: false,
+            }
+        );
+
+        // Non-empty text draft blocks navigation and preserves the draft while arming Close.
+        clean.update_text_draft("check here".to_string());
+        assert_eq!(
+            try_guard_unsaved_image_viewer_modal(Some(&mut clean)),
+            ImageViewerNavigationGuardOutcome {
+                blocked: true,
+                dropped_text_draft: false,
+            }
+        );
+        assert_eq!(clean.pending_action, Some(PendingViewerAction::Close));
+        assert!(clean.has_text_draft_content());
+
+        // Committed annotation + blank text draft blocks navigation, arms Close, and reports
+        // dropped_text_draft so callers can clear/sync the GPUI TextareaState.
+        let mut annotated = sample_modal();
+        annotated.select_tool(AnnotationTool::Pen);
+        assert!(annotated.begin_stroke(ViewerPoint::new(10.0, 10.0)));
+        assert!(annotated.move_stroke(ViewerPoint::new(40.0, 30.0)));
+        assert!(annotated.finish_stroke(Some(ViewerPoint::new(40.0, 30.0)), true));
+        annotated.select_tool(AnnotationTool::Text);
+        assert!(
+            annotated
+                .begin_text_draft(ViewerPoint::new(50.0, 50.0))
+                .is_some()
+        );
+        annotated.update_text_draft("  ".to_string());
+        assert_eq!(
+            try_guard_unsaved_image_viewer_modal(Some(&mut annotated)),
+            ImageViewerNavigationGuardOutcome {
+                blocked: true,
+                dropped_text_draft: true,
+            }
+        );
+        assert_eq!(annotated.pending_action, Some(PendingViewerAction::Close));
+        assert!(annotated.text_draft.is_none());
+        assert_eq!(annotated.annotations.len(), 1);
+
+        // Confirming discard clears edits so subsequent navigation is no longer blocked.
+        assert_eq!(
+            annotated.confirm_discard_pending(),
+            Some(PendingViewerAction::Close)
+        );
+        assert_eq!(
+            try_guard_unsaved_image_viewer_modal(Some(&mut annotated)),
+            ImageViewerNavigationGuardOutcome {
+                blocked: false,
+                dropped_text_draft: false,
             }
         );
     }
