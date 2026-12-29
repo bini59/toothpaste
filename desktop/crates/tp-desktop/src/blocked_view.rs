@@ -17,12 +17,14 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, rems,
 };
 use tp_core::{
-    DROPPABLE_STAGES, DashboardState, ParsedTicketHistory, Project, RequestSeq, ServerProfile,
-    Ticket, TimelineEntry, blocked_tickets_for_scope, pending_reply_record_id,
-    resolve_ticket_project_id, stage_meta, ticket_in_project, timeline_kind_label, verdict_meta,
+    ACTIVE_RUN_STAGES, DROPPABLE_STAGES, DashboardState, ParsedTicketHistory, Project, RequestSeq,
+    Run, RunStall, RunStreamConnection, RunStreamState, ServerProfile, Ticket, TimelineEntry,
+    blocked_tickets_for_scope, format_agent_label, format_elapsed_secs, format_relative_seconds,
+    pending_reply_record_id, resolve_ticket_project_id, stage_meta, ticket_in_project,
+    timeline_kind_label, verdict_meta,
 };
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct BlockedViewState {
     pub selected_gid: Option<String>,
     pub selected_project_id: Option<String>,
@@ -34,6 +36,33 @@ pub struct BlockedViewState {
     pub action_error: Option<String>,
     pub confirm_drop_gid: Option<String>,
     pub expanded_review_entries: std::collections::HashSet<String>,
+    pub live_run_req: RequestSeq,
+    pub live_run_key: Option<String>,
+    pub live_run: Option<RunStreamState>,
+    pub live_run_tools_expanded: bool,
+    pub live_run_log_expanded: bool,
+}
+
+impl Default for BlockedViewState {
+    fn default() -> Self {
+        Self {
+            selected_gid: None,
+            selected_project_id: None,
+            history_req: RequestSeq::default(),
+            history: None,
+            loading: false,
+            error: None,
+            action_busy: false,
+            action_error: None,
+            confirm_drop_gid: None,
+            expanded_review_entries: std::collections::HashSet::new(),
+            live_run_req: RequestSeq::default(),
+            live_run_key: None,
+            live_run: None,
+            live_run_tools_expanded: true,
+            live_run_log_expanded: false,
+        }
+    }
 }
 
 impl BlockedViewState {
@@ -48,11 +77,313 @@ impl BlockedViewState {
         self.action_error = None;
         self.confirm_drop_gid = None;
         self.expanded_review_entries.clear();
+        self.live_run_req.invalidate();
+        self.live_run_key = None;
+        self.live_run = None;
+        self.live_run_tools_expanded = true;
+        self.live_run_log_expanded = false;
     }
 
     pub fn reset_for_profile_switch(&mut self) {
         self.clear_selection();
     }
+}
+
+fn latest_run_for_ticket<'a>(dashboard: Option<&'a DashboardState>, gid: &str) -> Option<&'a Run> {
+    dashboard?
+        .runs
+        .iter()
+        .filter(|r| r.ticket_gid == gid)
+        .max_by_key(|r| r.id)
+}
+
+fn render_stall_banner(stall: &RunStall, palette: &TpPalette) -> AnyElement {
+    let label = if stall.reason.trim().is_empty() {
+        "정체 의심".to_string()
+    } else {
+        format!("정체 의심 · {}", stall.reason)
+    };
+    h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .flex_wrap()
+        .items_start()
+        .gap_2()
+        .border_b_1()
+        .border_color(palette.warning.s200)
+        .bg(palette.warning.s50)
+        .px_5()
+        .py_2()
+        .child(pill_badge(label, PillTone::Warning, palette, None))
+        .when(!stall.detail.trim().is_empty(), |row| {
+            row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(palette.warning.s800)
+                    .child(stall.detail.clone()),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_live_run_panel(
+    live: &RunStreamState,
+    tools_expanded: bool,
+    log_expanded: bool,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let now_sec = chrono::Utc::now().timestamp() as f64;
+    let agent_label = format_agent_label(
+        Some(live.agent.as_str()).filter(|s| !s.is_empty()),
+        live.model.as_deref(),
+    );
+    let elapsed = format_elapsed_secs(live.started_at, now_sec);
+    let last_activity = format_relative_seconds(live.last_event_at, now_sec);
+    let (status_label, status_tone) = if live.running {
+        ("실행 중".to_string(), PillTone::Info)
+    } else if live.exit_code == Some(0) || live.state.as_deref() == Some("finished") {
+        ("종료됨".to_string(), PillTone::Success)
+    } else {
+        let label = match live.exit_code {
+            Some(code) => format!("종료 (코드 {code})"),
+            None => "종료됨".to_string(),
+        };
+        (label, PillTone::Danger)
+    };
+    let show_reconnect = live.connection == RunStreamConnection::Reconnecting
+        || (live.running && live.connection == RunStreamConnection::Closed);
+
+    let running_tool = live.running_tool();
+    let phase_line = live.running.then(|| {
+        if live.phase.as_deref() == Some("error") {
+            if live.phase_detail.trim().is_empty() {
+                "실행 중 오류가 발생했어요.".to_string()
+            } else {
+                live.phase_detail.clone()
+            }
+        } else if let Some(tool) = running_tool {
+            if tool.summary.trim().is_empty() {
+                format!("도구 실행 중: {}", tool.name)
+            } else {
+                format!("도구 실행 중: {} — {}", tool.name, tool.summary)
+            }
+        } else if live.phase.as_deref() == Some("thinking") {
+            if live.phase_detail.trim().is_empty() {
+                "생각하는 중…".to_string()
+            } else {
+                live.phase_detail.clone()
+            }
+        } else {
+            "에이전트 응답을 기다리는 중…".to_string()
+        }
+    });
+
+    let mut meta_row = h_flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .text_color(palette.text_muted)
+        .child(pill_badge(status_label, status_tone, palette, None))
+        .child(
+            div()
+                .font_semibold()
+                .text_color(palette.text_main)
+                .child(agent_label),
+        );
+    if !elapsed.is_empty() {
+        meta_row = meta_row.child(format!("· {elapsed}"));
+    }
+    meta_row = meta_row
+        .child(format!("· 최근 활동 {last_activity}"))
+        .child(format!("· {} tool calls", live.total_tool_calls));
+
+    v_flex()
+        .w_full()
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(palette.border)
+        .bg(palette.grey.s50)
+        .px_5()
+        .py_3()
+        .gap_2()
+        .child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(meta_row)
+                .when(show_reconnect, |row| {
+                    row.child(
+                        Button::new("live-run-reconnect")
+                            .secondary()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("다시 연결")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reconnect_blocked_run_stream(cx);
+                            })),
+                    )
+                }),
+        )
+        .when(
+            live.connection == RunStreamConnection::Reconnecting,
+            |col| {
+                col.child(
+                    div()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(palette.warning.s200)
+                        .bg(palette.warning.s50)
+                        .px_2p5()
+                        .py_1p5()
+                        .text_xs()
+                        .text_color(palette.warning.s800)
+                        .child("실시간 스트림 연결이 끊겨 재연결 중이에요."),
+                )
+            },
+        )
+        .when_some(phase_line, |col, line| {
+            col.child(div().text_xs().text_color(palette.text_muted).child(line))
+        })
+        .when(!live.tools.is_empty(), |col| {
+            let mut tools_list = v_flex()
+                .id("live-run-tools-scroll")
+                .max_h(gpui_kit::px(200.0))
+                .overflow_y_scrollbar()
+                .gap_1()
+                .mt_1p5();
+            for (idx, tool) in live.tools.iter().enumerate() {
+                let (t_label, t_tone) = match tool.status.as_str() {
+                    "running" => ("실행 중", PillTone::Info),
+                    "completed" => ("완료", PillTone::Success),
+                    _ => ("실패", PillTone::Danger),
+                };
+                tools_list = tools_list.child(
+                    h_flex()
+                        .id(("live-run-tool", idx))
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.grey.s50)
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .child(pill_badge(t_label, t_tone, palette, None))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child(tool.name.clone()),
+                        )
+                        .when(!tool.summary.trim().is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(palette.text_muted)
+                                    .child(tool.summary.clone()),
+                            )
+                        }),
+                );
+            }
+            col.child(
+                v_flex()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .px_2p5()
+                    .py_2()
+                    .child(
+                        div()
+                            .id("live-run-tools-toggle")
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(palette.text_main)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.blocked_state.live_run_tools_expanded =
+                                    !this.blocked_state.live_run_tools_expanded;
+                                cx.notify();
+                            }))
+                            .child(format!(
+                                "{} 도구 호출 타임라인 ({})",
+                                if tools_expanded { "▾" } else { "▸" },
+                                live.total_tool_calls
+                            )),
+                    )
+                    .when(tools_expanded, |box_col| box_col.child(tools_list)),
+            )
+        })
+        .when(!live.text.is_empty(), |col| {
+            col.child(
+                div()
+                    .id("live-run-text-scroll")
+                    .max_h(gpui_kit::px(220.0))
+                    .overflow_y_scrollbar()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .p_2p5()
+                    .text_xs()
+                    .text_color(palette.text_main)
+                    .child(live.text.clone()),
+            )
+        })
+        .when(!live.log.is_empty(), |col| {
+            col.child(
+                v_flex()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .px_2p5()
+                    .py_2()
+                    .child(
+                        div()
+                            .id("live-run-log-toggle")
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(palette.text_muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.blocked_state.live_run_log_expanded =
+                                    !this.blocked_state.live_run_log_expanded;
+                                cx.notify();
+                            }))
+                            .child(format!(
+                                "{} stderr / 로그",
+                                if log_expanded { "▾" } else { "▸" }
+                            )),
+                    )
+                    .when(log_expanded, |box_col| {
+                        box_col.child(
+                            div()
+                                .id("live-run-log-scroll")
+                                .mt_1p5()
+                                .max_h(gpui_kit::px(160.0))
+                                .overflow_y_scrollbar()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(live.log.clone()),
+                        )
+                    }),
+            )
+        })
+        .into_any_element()
 }
 
 pub(crate) fn is_selected_blocked_ticket_in_scope(
@@ -526,7 +857,22 @@ fn render_history_pane(
         .p_5()
         .gap_3();
 
-    if history.current_block.is_none() {
+    let latest_run = latest_run_for_ticket(shell.dashboard_state.as_ref(), &history.ticket.gid);
+    let is_active_stage = ACTIVE_RUN_STAGES.contains(&history.ticket.stage.as_str());
+    let stall_banner = latest_run
+        .and_then(|r| r.stall.as_ref())
+        .map(|s| render_stall_banner(s, palette));
+    let live_run_panel = state.live_run.as_ref().map(|live| {
+        render_live_run_panel(
+            live,
+            state.live_run_tools_expanded,
+            state.live_run_log_expanded,
+            palette,
+            cx,
+        )
+    });
+
+    if history.current_block.is_none() && !is_active_stage && live_run_panel.is_none() {
         timeline_col = timeline_col.child(
             div()
                 .rounded_lg()
@@ -683,6 +1029,8 @@ fn render_history_pane(
         .h_full()
         .overflow_hidden()
         .child(detail_header)
+        .when_some(stall_banner, |col, b| col.child(b))
+        .when_some(live_run_panel, |col, p| col.child(p))
         .child(timeline_col)
         .when_some(reply_footer, |col, f| col.child(f))
         .into_any_element()

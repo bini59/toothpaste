@@ -245,6 +245,42 @@ pub fn move_fallback_provider(order: &mut [String], index: usize, delta: isize) 
     true
 }
 
+pub const DEFAULT_STALL_ENABLED: bool = true;
+pub const DEFAULT_STALL_IDLE_MIN: u32 = 10;
+pub const DEFAULT_STALL_TOOL_MIN: u32 = 8;
+pub const DEFAULT_STALL_REPEAT_COUNT: u32 = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlobalStallConf {
+    pub enabled: bool,
+    pub idle_min: u32,
+    pub tool_min: u32,
+    pub repeat_count: u32,
+}
+
+impl Default for GlobalStallConf {
+    fn default() -> Self {
+        Self {
+            enabled: DEFAULT_STALL_ENABLED,
+            idle_min: DEFAULT_STALL_IDLE_MIN,
+            tool_min: DEFAULT_STALL_TOOL_MIN,
+            repeat_count: DEFAULT_STALL_REPEAT_COUNT,
+        }
+    }
+}
+
+pub fn normalize_stall_conf(value: Option<&GlobalStallConf>) -> GlobalStallConf {
+    value.cloned().unwrap_or_default()
+}
+
+fn deserialize_stall_conf<'de, D>(deserializer: D) -> Result<GlobalStallConf, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<GlobalStallConf>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 pub const AGENT_ROLE_CHAT: &str = "chat";
 pub const AGENT_ROLES: [&str; 4] = ["work", "review", "check", "chat"];
 
@@ -263,6 +299,8 @@ pub struct GlobalConf {
     pub agent_max_min: u32,
     pub agent_max_tool_calls: u32,
     pub agent_max_tokens: u64,
+    #[serde(default, deserialize_with = "deserialize_stall_conf")]
+    pub stall: GlobalStallConf,
     pub agent_asana_write: bool,
     pub asana_tag: String,
     pub milestone_tag: String,

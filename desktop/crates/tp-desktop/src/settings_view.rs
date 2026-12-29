@@ -158,6 +158,9 @@ pub struct GlobalSettingsInputs {
     pub agent_max_min: Entity<InputState>,
     pub agent_max_tool_calls: Entity<InputState>,
     pub agent_max_tokens: Entity<InputState>,
+    pub stall_idle_min: Entity<InputState>,
+    pub stall_tool_min: Entity<InputState>,
+    pub stall_repeat_count: Entity<InputState>,
     pub agent_fallback_threshold: Entity<InputState>,
     pub agent_fallback_cooldown_min: Entity<InputState>,
     pub review_max_parallel: Entity<InputState>,
@@ -201,6 +204,9 @@ impl GlobalSettingsInputs {
             agent_max_min: cx.new(|cx| InputState::new(window, cx).placeholder("45")),
             agent_max_tool_calls: cx.new(|cx| InputState::new(window, cx).placeholder("0")),
             agent_max_tokens: cx.new(|cx| InputState::new(window, cx).placeholder("0")),
+            stall_idle_min: cx.new(|cx| InputState::new(window, cx).placeholder("10")),
+            stall_tool_min: cx.new(|cx| InputState::new(window, cx).placeholder("8")),
+            stall_repeat_count: cx.new(|cx| InputState::new(window, cx).placeholder("4")),
             agent_fallback_threshold: cx.new(|cx| InputState::new(window, cx).placeholder("98")),
             agent_fallback_cooldown_min: cx.new(|cx| InputState::new(window, cx).placeholder("30")),
             review_max_parallel: cx.new(|cx| InputState::new(window, cx).placeholder("1~8")),
@@ -277,6 +283,15 @@ impl GlobalSettingsInputs {
         self.agent_max_tokens.update(cx, |s, cx| {
             s.set_value(g.agent_max_tokens.to_string(), window, cx)
         });
+        self.stall_idle_min.update(cx, |s, cx| {
+            s.set_value(g.stall.idle_min.to_string(), window, cx)
+        });
+        self.stall_tool_min.update(cx, |s, cx| {
+            s.set_value(g.stall.tool_min.to_string(), window, cx)
+        });
+        self.stall_repeat_count.update(cx, |s, cx| {
+            s.set_value(g.stall.repeat_count.to_string(), window, cx)
+        });
         self.agent_fallback_threshold.update(cx, |s, cx| {
             s.set_value(
                 g.agent_fallback.utilization_threshold.to_string(),
@@ -349,6 +364,21 @@ impl GlobalSettingsInputs {
         }
         if let Ok(v) = self.agent_max_tokens.read(cx).value().trim().parse::<u64>() {
             g.agent_max_tokens = v;
+        }
+        if let Ok(v) = self.stall_idle_min.read(cx).value().trim().parse::<u32>() {
+            g.stall.idle_min = v;
+        }
+        if let Ok(v) = self.stall_tool_min.read(cx).value().trim().parse::<u32>() {
+            g.stall.tool_min = v;
+        }
+        if let Ok(v) = self
+            .stall_repeat_count
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+        {
+            g.stall.repeat_count = v;
         }
         if let Ok(v) = self
             .agent_fallback_threshold
@@ -448,6 +478,9 @@ impl GlobalSettingsInputs {
         check_u32(&self.agent_max_min, "에이전트 최대 실행 (분)", &mut errs);
         check_u32(&self.agent_max_tool_calls, "에이전트 최대 툴콜 수", &mut errs);
         check_u64(&self.agent_max_tokens, "에이전트 최대 토큰 수", &mut errs);
+        check_u32(&self.stall_idle_min, "정체 감지: 무활동 (분)", &mut errs);
+        check_u32(&self.stall_tool_min, "정체 감지: 단일 도구 (분)", &mut errs);
+        check_u32(&self.stall_repeat_count, "정체 감지: 반복 횟수", &mut errs);
         check_u32(&self.agent_fallback_threshold, "사전 회피 임계치 (%)", &mut errs);
         check_u32(&self.agent_fallback_cooldown_min, "기본 쿨다운 (분)", &mut errs);
         check_u32(&self.review_max_parallel, "동시 리뷰 PR 수", &mut errs);
@@ -473,6 +506,9 @@ impl GlobalSettingsInputs {
             &self.agent_max_min,
             &self.agent_max_tool_calls,
             &self.agent_max_tokens,
+            &self.stall_idle_min,
+            &self.stall_tool_min,
+            &self.stall_repeat_count,
             &self.agent_fallback_threshold,
             &self.agent_fallback_cooldown_min,
             &self.review_max_parallel,
@@ -4021,6 +4057,40 @@ pub fn render_settings_view(
                             "최대 토큰 수",
                             Some("0 = 제한 없음".to_string()),
                             div().w(px(160.0)).child(Input::new(&st.inputs.agent_max_tokens)).into_any_element(),
+                            palette,
+                        ),
+                        setting_row(
+                            "에이전트 정체 감지 알림",
+                            Some("무활동·단일 도구 지연·반복 명령/오류를 감지해 알림과 경고 배지로 알려요 (자동 종료 안 함 · stall.enabled).".to_string()),
+                            toggle_switch(
+                                "global-stall-enabled-toggle",
+                                st.draft.stall.enabled,
+                                if st.draft.stall.enabled { "켜짐" } else { "꺼짐" },
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.global_settings_state.draft.stall.enabled =
+                                        !this.global_settings_state.draft.stall.enabled;
+                                    cx.notify();
+                                }),
+                            ),
+                            palette,
+                        ),
+                        setting_row(
+                            "정체 감지: 무활동 (분)",
+                            Some("새 에이전트 활동이 이 시간 동안 없으면 알림 · 0 = 비활성 (stall.idle_min)".to_string()),
+                            div().w(px(120.0)).child(Input::new(&st.inputs.stall_idle_min)).into_any_element(),
+                            palette,
+                        ),
+                        setting_row(
+                            "정체 감지: 단일 도구 (분)",
+                            Some("실행 중인 단일 도구가 이 시간을 넘기면 알림 · 0 = 비활성 (stall.tool_min)".to_string()),
+                            div().w(px(120.0)).child(Input::new(&st.inputs.stall_tool_min)).into_any_element(),
+                            palette,
+                        ),
+                        setting_row(
+                            "정체 감지: 반복 횟수",
+                            Some("동일 명령 연속 반복 또는 동일 오류 반복 임계치 · 0 = 비활성 (stall.repeat_count)".to_string()),
+                            div().w(px(120.0)).child(Input::new(&st.inputs.stall_repeat_count)).into_any_element(),
                             palette,
                         ),
                         setting_row(
