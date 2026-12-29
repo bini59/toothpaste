@@ -48,7 +48,7 @@ use tp_core::{
     infer_content_type, is_image_filename, main_global_conversation, parse_clarify_blocks,
     parse_clarify_blocks_with_streaming, parse_global_chat_file_params, parse_markdown_segments,
     parse_project_draft_blocks, resolve_global_draft, summarize_project_draft,
-    upsert_global_conversation, validate_draft_attachments,
+    upsert_global_conversation, validate_draft_attachments, validate_replace_draft_attachment,
 };
 
 const GLOBAL_CHAT_IDLE_POLL_MS: u64 = 10_000;
@@ -246,6 +246,24 @@ impl GlobalChatViewState {
             && self.live_turn.is_none()
             && !self.stopping
             && self.pending_user_text.is_none()
+    }
+
+    pub fn image_attach_disabled_reason(&self) -> Option<&'static str> {
+        if self.is_viewing_archive() {
+            return Some("이전 대화 아카이브는 읽기 전용이에요");
+        }
+        if self.resetting {
+            return Some("새 주제로 전환하는 중에는 첨부할 수 없어요");
+        }
+        if self.sending
+            || self.is_busy()
+            || self.live_turn.is_some()
+            || self.stopping
+            || self.pending_user_text.is_some()
+        {
+            return Some("에이전트가 응답하는 중에는 첨부할 수 없어요");
+        }
+        None
     }
 
     pub fn can_accept_file_drop(&self) -> bool {
@@ -572,6 +590,7 @@ impl DesktopShell {
         self.global_chat_state.stopping = false;
         self.global_chat_state.renaming_id = None;
         self.global_chat_state.confirm_delete_id = None;
+        self.global_chat_state.image_viewer = None;
         self.global_chat_state.saved_project_banner = None;
         self.global_chat_state.expanded_draft_json.clear();
         self.global_chat_state.clarify_ui.reset();
@@ -610,6 +629,7 @@ impl DesktopShell {
             self.global_chat_state.thread_error = None;
             self.global_chat_state.live_turn = None;
             self.global_chat_state.clear_pending_user_turn();
+            self.global_chat_state.image_viewer = None;
             self.global_chat_state.clarify_ui.reset();
             let scroll_action = self.global_chat_state.scroll_tracker.reset();
             self.global_chat_state
@@ -1289,6 +1309,105 @@ impl DesktopShell {
         cx.notify();
     }
 
+    pub(crate) fn append_global_chat_draft_attachment_checked(
+        &mut self,
+        draft: DraftAttachment,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let current_sizes: Vec<u64> = self
+            .global_chat_state
+            .draft_attachments
+            .iter()
+            .map(|d| d.bytes.len() as u64)
+            .collect();
+        validate_draft_attachments(&current_sizes, &[(draft.name.as_str(), draft.bytes.len() as u64)])?;
+        self.global_chat_state.action_error = None;
+        let new_images = build_draft_images(std::slice::from_ref(&draft));
+        self.global_chat_state.draft_attachments.push(draft);
+        self.global_chat_state.draft_images.extend(new_images);
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn replace_global_chat_draft_attachment_checked(
+        &mut self,
+        draft_idx: usize,
+        draft: DraftAttachment,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let current_sizes: Vec<u64> = self
+            .global_chat_state
+            .draft_attachments
+            .iter()
+            .map(|d| d.bytes.len() as u64)
+            .collect();
+        validate_replace_draft_attachment(
+            &current_sizes,
+            draft_idx,
+            draft.name.as_str(),
+            draft.bytes.len() as u64,
+        )?;
+        self.global_chat_state.action_error = None;
+        let preview = build_draft_images(std::slice::from_ref(&draft))
+            .into_iter()
+            .next()
+            .flatten();
+        self.global_chat_state.draft_attachments[draft_idx] = draft;
+        if draft_idx < self.global_chat_state.draft_images.len() {
+            self.global_chat_state.draft_images[draft_idx] = preview;
+        } else {
+            self.global_chat_state.draft_images =
+                build_draft_images(&self.global_chat_state.draft_attachments);
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn open_global_chat_draft_image_viewer(
+        &mut self,
+        target_draft_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut items = Vec::new();
+        let mut draft_indices = Vec::new();
+        let mut target_viewer_idx = 0usize;
+        for (idx, draft) in self.global_chat_state.draft_attachments.iter().enumerate() {
+            if !draft.is_image {
+                continue;
+            }
+            let Some(image) = self
+                .global_chat_state
+                .draft_images
+                .get(idx)
+                .and_then(|o| o.clone())
+            else {
+                continue;
+            };
+            if idx == target_draft_idx {
+                target_viewer_idx = items.len();
+            }
+            draft_indices.push(idx);
+            items.push(ImageViewerEntry::new(
+                format!("draft://global/{idx}"),
+                draft.name.clone(),
+                image,
+                draft.bytes.clone(),
+            ));
+        }
+        if !items.is_empty() {
+            self.global_chat_state.image_viewer = Some(ImageViewerModal::new_draft_editor(
+                items,
+                target_viewer_idx,
+                draft_indices,
+            ));
+            self.image_viewer_text_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn remove_global_chat_draft_attachment(
         &mut self,
         idx: usize,
@@ -1409,6 +1528,8 @@ impl DesktopShell {
         }
         if !items.is_empty() {
             self.global_chat_state.image_viewer = Some(ImageViewerModal::new(items, target_idx));
+            self.image_viewer_text_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -2377,11 +2498,21 @@ pub fn render_global_chat_view(
                         .py_1()
                         .when_some(thumb, |chip, image| {
                             chip.child(
-                                img(image)
-                                    .w(px(36.0))
-                                    .h(px(36.0))
+                                div()
+                                    .id(("global-chat-draft-thumb", idx))
+                                    .cursor_pointer()
                                     .rounded_md()
-                                    .object_fit(ObjectFit::Cover),
+                                    .overflow_hidden()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_global_chat_draft_image_viewer(idx, window, cx);
+                                    }))
+                                    .child(
+                                        img(image)
+                                            .w(px(36.0))
+                                            .h(px(36.0))
+                                            .rounded_md()
+                                            .object_fit(ObjectFit::Cover),
+                                    ),
                             )
                         })
                         .child(
@@ -4018,5 +4149,43 @@ mod tests {
         state.reset_for_profile_switch();
         assert!(state.scroll_tracker.is_pinned_to_bottom());
         assert!(!state.scroll_tracker.has_pending_scroll_to_bottom());
+    }
+
+    #[test]
+    fn global_image_attach_disabled_reason_covers_archive_reset_and_busy() {
+        let mut state = sample_state_with_busy_thread("gc-1");
+        // Busy / live_turn / stopping
+        assert_eq!(
+            state.image_attach_disabled_reason(),
+            Some("에이전트가 응답하는 중에는 첨부할 수 없어요")
+        );
+
+        state.live_turn = None;
+        state.stopping = false;
+        state.thread.as_mut().unwrap().busy = None;
+        assert_eq!(state.image_attach_disabled_reason(), None);
+
+        // Sending
+        state.sending = true;
+        assert_eq!(
+            state.image_attach_disabled_reason(),
+            Some("에이전트가 응답하는 중에는 첨부할 수 없어요")
+        );
+        state.sending = false;
+
+        // Resetting
+        state.resetting = true;
+        assert_eq!(
+            state.image_attach_disabled_reason(),
+            Some("새 주제로 전환하는 중에는 첨부할 수 없어요")
+        );
+        state.resetting = false;
+
+        // Archive read-only
+        state.thread.as_mut().unwrap().chat.is_main = false;
+        assert_eq!(
+            state.image_attach_disabled_reason(),
+            Some("이전 대화 아카이브는 읽기 전용이에요")
+        );
     }
 }

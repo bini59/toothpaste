@@ -36,9 +36,11 @@ use crate::global_chat_view::{
 };
 use crate::help_view::{HelpViewState, render_help_view};
 use crate::image_viewer::{
-    IMAGE_VIEWER_COPY_FEEDBACK_SECS, ImageViewerKeyAction, ImageViewerTarget, ViewerPoint,
-    ViewerSize, pinch_zoom, prepare_clipboard_image_png, render_image_viewer_modal,
-    resolve_image_viewer_key_action, wheel_zoom,
+    AnnotationColorId, AnnotationSize, AnnotationTool, IMAGE_VIEWER_COPY_FEEDBACK_SECS,
+    ImageViewerApplyMode, ImageViewerKeyAction, ImageViewerTarget, PendingViewerAction,
+    ViewerPoint, ViewerSize, annotated_file_name, composite_annotated_png, pinch_zoom,
+    prepare_clipboard_image_png, render_image_viewer_modal, resolve_image_viewer_key_action,
+    wheel_zoom,
 };
 use crate::inbox_view::{InboxViewState, render_inbox_view};
 use crate::milestones_view::{
@@ -141,7 +143,7 @@ use tp_core::{
     normalize_profile_url, normalize_ui_scale_percent, parse_btw_command, parse_ticket_history,
     plan_chat_thread_sync, plan_open_inbox_item, preflight_update_install, profile_web_url,
     sort_projects_with_stars, step_ui_scale_down, step_ui_scale_up, summarize_profile_switcher,
-    summarize_tray_badge, validate_draft_attachments,
+    summarize_tray_badge, validate_draft_attachments, validate_replace_draft_attachment,
 };
 
 gpui_kit::actions!(
@@ -1168,6 +1170,7 @@ pub struct DesktopShell {
     pub(crate) chat_memory_input: Entity<TextareaState>,
     pub(crate) chat_fts_search_input: Entity<InputState>,
     pub(crate) chat_btw_input: Entity<TextareaState>,
+    pub(crate) image_viewer_text_input: Entity<TextareaState>,
     palette_input: Entity<InputState>,
     pub(crate) tickets_search_input: Entity<InputState>,
     dev_port_input: Entity<InputState>,
@@ -1441,6 +1444,12 @@ impl DesktopShell {
                 .submit_on_enter(true)
                 .context_menu(false)
         });
+        let image_viewer_text_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("텍스트 입력…")
+                .submit_on_enter(true)
+                .context_menu(false)
+        });
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("화면, 프로젝트, 티켓(키·제목), 마일스톤, 서버 프로필 검색…")
@@ -1586,6 +1595,20 @@ impl DesktopShell {
                 {
                     this.submit_btw_composer(window, cx);
                 }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &image_viewer_text_input,
+            window,
+            |this, entity, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let text = entity.read(cx).value().to_string();
+                    this.update_active_image_viewer_text_draft(text, cx);
+                }
+                InputEvent::PressEnter { secondary, shift } if *secondary || !*shift => {
+                    this.commit_active_image_viewer_text_draft(window, cx);
+                }
+                _ => {}
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -1847,6 +1870,7 @@ impl DesktopShell {
             chat_memory_input,
             chat_fts_search_input,
             chat_btw_input,
+            image_viewer_text_input,
             palette_input,
             tickets_search_input,
             dev_port_input,
@@ -5042,6 +5066,8 @@ impl DesktopShell {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.chat_btw_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.image_viewer_text_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.milestones_state.reset_for_profile_switch();
         self.release_state.reset_for_profile_switch();
         self.automations_state.reset_for_profile_switch();
@@ -5187,6 +5213,9 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         let Some(target_id) = resolve_profile_id_by_shortcut(
             self.profile_inputs(),
             self.active_profile_id.as_deref(),
@@ -5460,6 +5489,9 @@ impl DesktopShell {
     }
 
     fn on_navigate_back(&mut self, _: &NavigateBack, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         if self.palette_state.open {
             self.close_command_palette(window, cx);
         }
@@ -5472,6 +5504,9 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         if self.palette_state.open {
             self.close_command_palette(window, cx);
         }
@@ -8684,6 +8719,9 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         if self.palette_state.open {
             self.close_command_palette(window, cx);
         } else {
@@ -9532,8 +9570,150 @@ impl DesktopShell {
         }
         if !items.is_empty() {
             self.chat_state.image_viewer = Some(ImageViewerModal::new(items, target_idx));
+            self.image_viewer_text_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
             window.focus(&self.focus_handle, cx);
             cx.notify();
+        }
+    }
+
+    pub(crate) fn open_chat_draft_image_viewer(
+        &mut self,
+        target_draft_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut items = Vec::new();
+        let mut draft_indices = Vec::new();
+        let mut target_viewer_idx = 0usize;
+        for (idx, draft) in self.chat_state.draft_attachments.iter().enumerate() {
+            if !draft.is_image {
+                continue;
+            }
+            let Some(image) = self
+                .chat_state
+                .draft_images
+                .get(idx)
+                .and_then(|o| o.clone())
+            else {
+                continue;
+            };
+            if idx == target_draft_idx {
+                target_viewer_idx = items.len();
+            }
+            draft_indices.push(idx);
+            items.push(ImageViewerEntry::new(
+                format!("draft://project/{idx}"),
+                draft.name.clone(),
+                image,
+                draft.bytes.clone(),
+            ));
+        }
+        if !items.is_empty() {
+            self.chat_state.image_viewer = Some(ImageViewerModal::new_draft_editor(
+                items,
+                target_viewer_idx,
+                draft_indices,
+            ));
+            self.image_viewer_text_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    fn append_chat_draft_attachment_checked(
+        &mut self,
+        draft: DraftAttachment,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.sync_active_chat_draft_state(cx);
+        let target_key = self.current_chat_draft_key();
+        let current_sizes: Vec<u64> = self
+            .chat_state
+            .draft_attachments
+            .iter()
+            .map(|d| d.bytes.len() as u64)
+            .collect();
+        validate_draft_attachments(
+            &current_sizes,
+            &[(draft.name.as_str(), draft.bytes.len() as u64)],
+        )?;
+        self.chat_state.send_error = None;
+        let preview = if draft.is_image {
+            let fmt = image_format_from_mime_or_name(&draft.content_type, &draft.name);
+            Some(Arc::new(Image::from_bytes(fmt, draft.bytes.clone())))
+        } else {
+            None
+        };
+        self.chat_state.draft_images.push(preview);
+        self.chat_state.draft_attachments.push(draft);
+        if let Some(key) = target_key.or_else(|| self.chat_state.active_draft_key.clone()) {
+            self.chat_state
+                .drafts
+                .set_attachments(key, self.chat_state.draft_attachments.clone());
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    fn replace_chat_draft_attachment_checked(
+        &mut self,
+        draft_idx: usize,
+        draft: DraftAttachment,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.sync_active_chat_draft_state(cx);
+        let target_key = self.current_chat_draft_key();
+        let current_sizes: Vec<u64> = self
+            .chat_state
+            .draft_attachments
+            .iter()
+            .map(|d| d.bytes.len() as u64)
+            .collect();
+        validate_replace_draft_attachment(
+            &current_sizes,
+            draft_idx,
+            draft.name.as_str(),
+            draft.bytes.len() as u64,
+        )?;
+        self.chat_state.send_error = None;
+        let preview = if draft.is_image {
+            let fmt = image_format_from_mime_or_name(&draft.content_type, &draft.name);
+            Some(Arc::new(Image::from_bytes(fmt, draft.bytes.clone())))
+        } else {
+            None
+        };
+        self.chat_state.draft_attachments[draft_idx] = draft;
+        if draft_idx < self.chat_state.draft_images.len() {
+            self.chat_state.draft_images[draft_idx] = preview;
+        } else {
+            self.chat_state.draft_images =
+                crate::chat_view::build_draft_images(&self.chat_state.draft_attachments);
+        }
+        if let Some(key) = target_key.or_else(|| self.chat_state.active_draft_key.clone()) {
+            self.chat_state
+                .drafts
+                .set_attachments(key, self.chat_state.draft_attachments.clone());
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    fn active_image_viewer_target(&self) -> Option<ImageViewerTarget> {
+        if self.chat_state.image_viewer.is_some() {
+            Some(ImageViewerTarget::ProjectChat)
+        } else if self.global_chat_state.image_viewer.is_some() {
+            Some(ImageViewerTarget::GlobalChat)
+        } else {
+            None
+        }
+    }
+
+    fn image_viewer_attach_disabled_reason(&self, target: ImageViewerTarget) -> Option<&'static str> {
+        match target {
+            ImageViewerTarget::ProjectChat => self.chat_state.image_attach_disabled_reason(),
+            ImageViewerTarget::GlobalChat => self.global_chat_state.image_attach_disabled_reason(),
         }
     }
 
@@ -9560,22 +9740,472 @@ impl DesktopShell {
     pub(crate) fn close_image_viewer(
         &mut self,
         target: ImageViewerTarget,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         *self.image_viewer_slot_mut(target) = None;
+        self.image_viewer_text_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
-    pub(crate) fn step_image_viewer_index(
+    fn guard_unsaved_image_viewer_navigation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = self.active_image_viewer_target() else {
+            return false;
+        };
+        if self
+            .image_viewer_ref(target)
+            .is_some_and(ImageViewerModal::has_unsaved_edits)
+        {
+            self.request_close_image_viewer(target, window, cx);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn request_close_image_viewer(
+        &mut self,
+        target: ImageViewerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_text_draft = self
+            .image_viewer_ref(target)
+            .is_some_and(|m| m.text_draft.is_some());
+        let should_close = match self.image_viewer_slot_mut(target).as_mut() {
+            Some(modal) => modal.request_close(),
+            None => return,
+        };
+        if should_close {
+            self.close_image_viewer(target, window, cx);
+        } else {
+            let dropped_text_draft = had_text_draft
+                && self
+                    .image_viewer_ref(target)
+                    .is_some_and(|m| m.text_draft.is_none());
+            if dropped_text_draft {
+                self.image_viewer_text_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                window.focus(&self.focus_handle, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn request_step_image_viewer_index(
         &mut self,
         target: ImageViewerTarget,
         delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_text_draft = self
+            .image_viewer_ref(target)
+            .is_some_and(|m| m.text_draft.is_some());
+        let mut switched_cleanly = false;
+        let changed = if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            let prev_idx = modal.index;
+            let changed = modal.request_step_index(delta);
+            switched_cleanly = modal.index != prev_idx;
+            changed
+        } else {
+            false
+        };
+        let dropped_text_draft = had_text_draft
+            && self
+                .image_viewer_ref(target)
+                .is_some_and(|m| m.text_draft.is_none());
+        if switched_cleanly || dropped_text_draft {
+            self.image_viewer_text_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            window.focus(&self.focus_handle, cx);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_image_viewer_discard(
+        &mut self,
+        target: ImageViewerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = self
+            .image_viewer_slot_mut(target)
+            .as_mut()
+            .and_then(|modal| modal.confirm_discard_pending());
+        match outcome {
+            Some(PendingViewerAction::Close) => self.close_image_viewer(target, window, cx),
+            Some(PendingViewerAction::SwitchIndex(_)) => {
+                self.image_viewer_text_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    pub(crate) fn cancel_image_viewer_pending_action(
+        &mut self,
+        target: ImageViewerTarget,
         cx: &mut Context<Self>,
     ) {
         if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
-            && modal.step_index(delta)
+            && modal.cancel_pending_action()
         {
             cx.notify();
+        }
+    }
+
+    pub(crate) fn select_image_viewer_tool(
+        &mut self,
+        target: ImageViewerTarget,
+        tool: AnnotationTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_text_draft = self
+            .image_viewer_ref(target)
+            .is_some_and(|m| m.text_draft.is_some());
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            modal.select_tool(tool);
+        }
+        if had_text_draft {
+            self.image_viewer_text_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_image_viewer_color(
+        &mut self,
+        target: ImageViewerTarget,
+        color_id: AnnotationColorId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            modal.set_color(color_id);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_image_viewer_stroke_size(
+        &mut self,
+        target: ImageViewerTarget,
+        size: AnnotationSize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            modal.set_stroke_size(size);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn undo_image_viewer_annotation(
+        &mut self,
+        target: ImageViewerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
+            && modal.undo_last()
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_image_viewer_annotations(
+        &mut self,
+        target: ImageViewerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            modal.clear_editing_state();
+            self.image_viewer_text_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_active_image_viewer_text_draft(
+        &mut self,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.active_image_viewer_target() else {
+            return;
+        };
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
+            && modal.update_text_draft(text)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn commit_active_image_viewer_text_draft(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target) = self.active_image_viewer_target() {
+            self.commit_image_viewer_text_draft(target, window, cx);
+        }
+    }
+
+    pub(crate) fn commit_image_viewer_text_draft(
+        &mut self,
+        target: ImageViewerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            modal.commit_text_draft();
+            self.image_viewer_text_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_image_viewer_text_draft(
+        &mut self,
+        target: ImageViewerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
+            && modal.cancel_text_draft()
+        {
+            self.image_viewer_text_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_image_viewer_stage_mouse_down(
+        &mut self,
+        target: ImageViewerTarget,
+        window_pos: ViewerPoint,
+        click_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = window.viewport_size();
+        let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
+        let tool = match self.image_viewer_ref(target) {
+            Some(modal) => modal.tool,
+            None => return,
+        };
+        match tool {
+            AnnotationTool::None => {
+                if click_count >= 2 {
+                    self.toggle_image_viewer_double_click(target, window_pos, window, cx);
+                } else {
+                    self.begin_image_viewer_drag(target, window_pos, window, cx);
+                }
+            }
+            AnnotationTool::Text => {
+                let in_image = self
+                    .image_viewer_ref(target)
+                    .is_some_and(|m| m.window_point_in_image(window_pos, fallback));
+                if !in_image {
+                    self.commit_image_viewer_text_draft(target, window, cx);
+                    return;
+                }
+                let created = if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
+                    && let Some(nat_pt) = modal.window_point_to_natural(window_pos, fallback)
+                {
+                    modal.begin_text_draft(nat_pt).is_some()
+                } else {
+                    false
+                };
+                if created {
+                    self.image_viewer_text_input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                        input.focus(window, cx);
+                    });
+                    cx.notify();
+                }
+            }
+            AnnotationTool::Pen | AnnotationTool::Arrow => {
+                let in_image = self
+                    .image_viewer_ref(target)
+                    .is_some_and(|m| m.window_point_in_image(window_pos, fallback));
+                if !in_image {
+                    return;
+                }
+                if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
+                    && let Some(nat_pt) = modal.window_point_to_natural(window_pos, fallback)
+                    && modal.begin_stroke(nat_pt)
+                {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn move_image_viewer_pointer(
+        &mut self,
+        target: ImageViewerTarget,
+        window_pos: ViewerPoint,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = window.viewport_size();
+        let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            if modal.live_draft.is_some() {
+                if let Some(nat_pt) = modal.window_point_to_natural(window_pos, fallback)
+                    && modal.move_stroke(nat_pt)
+                {
+                    cx.notify();
+                }
+                return;
+            }
+            let stage = modal.effective_stage_size(fallback);
+            if modal.move_drag(window_pos, stage) {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn end_image_viewer_pointer(
+        &mut self,
+        target: ImageViewerTarget,
+        window_pos: Option<ViewerPoint>,
+        commit: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = window.viewport_size();
+        let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            if modal.live_draft.is_some() {
+                let nat_pt =
+                    window_pos.and_then(|pos| modal.window_point_to_natural(pos, fallback));
+                if modal.finish_stroke(nat_pt, commit) {
+                    cx.notify();
+                }
+                return;
+            }
+            if modal.end_drag() {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn apply_image_viewer_annotations(
+        &mut self,
+        target: ImageViewerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reason) = self.image_viewer_attach_disabled_reason(target) {
+            if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+                modal.action_error = Some(reason.to_string());
+                cx.notify();
+            }
+            return;
+        }
+
+        let palette = TpTheme::global(cx).palette;
+        let export_prep = {
+            let Some(modal) = self.image_viewer_slot_mut(target).as_mut() else {
+                return;
+            };
+            if modal.has_text_draft_content() {
+                modal.commit_text_draft();
+            } else {
+                modal.cancel_text_draft();
+            }
+            if modal.annotations.is_empty() {
+                return;
+            }
+            let Some(entry) = modal.current_entry() else {
+                modal.action_error = Some("편집할 이미지를 찾지 못했어요.".to_string());
+                cx.notify();
+                return;
+            };
+            if entry.natural_size.is_none() {
+                modal.action_error = Some("이미지 크기를 확인할 수 없어요.".to_string());
+                cx.notify();
+                return;
+            }
+            (
+                entry.image.format,
+                entry.bytes.clone(),
+                entry.name.clone(),
+                modal.annotations.clone(),
+                modal.apply_mode.clone(),
+                modal.index,
+            )
+        };
+
+        self.image_viewer_text_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+
+        let (format, bytes, name, annotations, apply_mode, viewer_idx) = export_prep;
+        let png_bytes = match composite_annotated_png(format, &bytes, &annotations, &palette) {
+            Ok(out) => out,
+            Err(err) => {
+                if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+                    modal.action_error = Some(err);
+                    cx.notify();
+                }
+                return;
+            }
+        };
+
+        let draft = DraftAttachment {
+            name: annotated_file_name(&name),
+            content_type: "image/png".to_string(),
+            bytes: png_bytes,
+            is_image: true,
+        };
+
+        let attach_res = match (&apply_mode, target) {
+            (ImageViewerApplyMode::AttachToChat, ImageViewerTarget::ProjectChat) => {
+                self.append_chat_draft_attachment_checked(draft, cx)
+            }
+            (ImageViewerApplyMode::AttachToChat, ImageViewerTarget::GlobalChat) => {
+                self.append_global_chat_draft_attachment_checked(draft, cx)
+            }
+            (ImageViewerApplyMode::ReplaceDraft { .. }, ImageViewerTarget::ProjectChat) => {
+                match apply_mode.draft_index_for(viewer_idx) {
+                    Some(draft_idx) => {
+                        self.replace_chat_draft_attachment_checked(draft_idx, draft, cx)
+                    }
+                    None => Err("대상 첨부를 찾을 수 없어요".to_string()),
+                }
+            }
+            (ImageViewerApplyMode::ReplaceDraft { .. }, ImageViewerTarget::GlobalChat) => {
+                match apply_mode.draft_index_for(viewer_idx) {
+                    Some(draft_idx) => {
+                        self.replace_global_chat_draft_attachment_checked(draft_idx, draft, cx)
+                    }
+                    None => Err("대상 첨부를 찾을 수 없어요".to_string()),
+                }
+            }
+        };
+
+        match attach_res {
+            Ok(()) => self.close_image_viewer(target, window, cx),
+            Err(err) => {
+                if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+                    modal.action_error = Some(err);
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -9685,35 +10315,6 @@ impl DesktopShell {
         }
     }
 
-    pub(crate) fn move_image_viewer_drag(
-        &mut self,
-        target: ImageViewerTarget,
-        window_pos: ViewerPoint,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        let vp = window.viewport_size();
-        let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
-        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
-            let stage = modal.effective_stage_size(fallback);
-            if modal.move_drag(window_pos, stage) {
-                cx.notify();
-            }
-        }
-    }
-
-    pub(crate) fn end_image_viewer_drag(
-        &mut self,
-        target: ImageViewerTarget,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
-            && modal.end_drag()
-        {
-            cx.notify();
-        }
-    }
-
     pub(crate) fn copy_image_viewer_current(
         &mut self,
         target: ImageViewerTarget,
@@ -9755,17 +10356,25 @@ impl DesktopShell {
         &mut self,
         target: ImageViewerTarget,
         action: ImageViewerKeyAction,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match action {
-            ImageViewerKeyAction::Close => self.close_image_viewer(target, cx),
-            ImageViewerKeyAction::PrevImage => self.step_image_viewer_index(target, -1, cx),
-            ImageViewerKeyAction::NextImage => self.step_image_viewer_index(target, 1, cx),
+            ImageViewerKeyAction::Close => self.request_close_image_viewer(target, window, cx),
+            ImageViewerKeyAction::CancelTextDraft => {
+                self.cancel_image_viewer_text_draft(target, window, cx)
+            }
+            ImageViewerKeyAction::PrevImage => {
+                self.request_step_image_viewer_index(target, -1, window, cx)
+            }
+            ImageViewerKeyAction::NextImage => {
+                self.request_step_image_viewer_index(target, 1, window, cx)
+            }
             ImageViewerKeyAction::ZoomIn => self.zoom_image_viewer_step(target, 1, window, cx),
             ImageViewerKeyAction::ZoomOut => self.zoom_image_viewer_step(target, -1, window, cx),
             ImageViewerKeyAction::ZoomReset => self.reset_image_viewer_zoom(target, cx),
             ImageViewerKeyAction::CopyImage => self.copy_image_viewer_current(target, cx),
+            ImageViewerKeyAction::Undo => self.undo_image_viewer_annotation(target, cx),
         }
     }
 
@@ -12618,6 +13227,8 @@ impl Render for DesktopShell {
                 render_image_viewer_modal(
                     modal,
                     ImageViewerTarget::ProjectChat,
+                    &self.image_viewer_text_input,
+                    self.chat_state.image_attach_disabled_reason(),
                     &palette,
                     window,
                     cx,
@@ -12628,6 +13239,8 @@ impl Render for DesktopShell {
                     render_image_viewer_modal(
                         modal,
                         ImageViewerTarget::GlobalChat,
+                        &self.image_viewer_text_input,
+                        self.global_chat_state.image_attach_disabled_reason(),
                         &palette,
                         window,
                         cx,
@@ -12750,6 +13363,7 @@ impl Render for DesktopShell {
                         ev.keystroke.modifiers.platform,
                         cfg!(target_os = "macos"),
                         modal.items.len(),
+                        modal.text_draft.is_some(),
                     )
                 {
                     this.handle_image_viewer_key_action(target, action, window, cx);
@@ -12766,13 +13380,35 @@ impl Render for DesktopShell {
                     } else if this.switcher_open {
                         this.close_switcher(cx);
                         cx.stop_propagation();
-                    } else if this.chat_state.image_viewer.is_some() {
-                        this.chat_state.image_viewer = None;
-                        cx.notify();
+                    } else if let Some(modal) = this.chat_state.image_viewer.as_ref() {
+                        if modal.text_draft.is_some() {
+                            this.cancel_image_viewer_text_draft(
+                                ImageViewerTarget::ProjectChat,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.request_close_image_viewer(
+                                ImageViewerTarget::ProjectChat,
+                                window,
+                                cx,
+                            );
+                        }
                         cx.stop_propagation();
-                    } else if this.global_chat_state.image_viewer.is_some() {
-                        this.global_chat_state.image_viewer = None;
-                        cx.notify();
+                    } else if let Some(modal) = this.global_chat_state.image_viewer.as_ref() {
+                        if modal.text_draft.is_some() {
+                            this.cancel_image_viewer_text_draft(
+                                ImageViewerTarget::GlobalChat,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.request_close_image_viewer(
+                                ImageViewerTarget::GlobalChat,
+                                window,
+                                cx,
+                            );
+                        }
                         cx.stop_propagation();
                     } else if this.chat_state.memory_modal.open {
                         this.close_chat_memory_modal(cx);

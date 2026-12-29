@@ -78,6 +78,7 @@ pub use chat::{
     merge_latest_thread, merge_older_thread_page, new_chat_repo_path_ok, parse_btw_command,
     parse_markdown_segments, parse_search_snippet_highlights, plan_chat_thread_sync,
     project_supports_new_chat_repo_picker, resolve_new_chat_repo, validate_draft_attachments,
+    validate_replace_draft_attachment,
 };
 pub use clarify::{
     ClarifyBlock, ClarifyOption, ClarifyQuestion, ClarifyQuestionSelection, ClarifySelectionState,
