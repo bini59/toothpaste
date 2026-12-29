@@ -12,10 +12,12 @@ from statistics import mean
 from typing import Any, cast
 
 from .agents import timestamp
+from .domain import is_milestone_gid
 from .metrics import INTERVENTIONS
 from .metrics import _reported_block as _metrics_reported_block  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
 from .metrics_usage import _review_windows as _usage_review_windows  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
 from .metrics_usage import review_saves as _usage_review_saves  # pyright: ignore[reportUnknownVariableType]
+from .milestone_attribution import attribute_milestone_work, is_unflagged_blocked_review
 
 _reported_block_fn = cast(Callable[[str], bool], _metrics_reported_block)
 _review_windows_fn = cast(
@@ -130,7 +132,11 @@ _FORMULAS: dict[str, str] = {
         "1회 통과(0.30)=first_pass_rate×100, 자율성(0.20)=(1-intervention_rate)×100, "
         "CI 통과(0.20)=ci_pass_rate×100, 속도(0.15)=100×min(duration_s_mean)/duration_s_mean, "
         "토큰 효율(0.15)=100×min(new_tokens_mean)/new_tokens_mean. "
-        f"신규 토큰=input+cache_write+output. 표본 부족 기준: n < {LOW_SAMPLE_THRESHOLD}."
+        "신규 토큰=input+cache_write+output. "
+        "마일스톤(ms:) 티켓은 표본(n)에서 빼고, 마일스톤 반려와 수정 토큰·시간은 변경 파일·줄 기준 책임 하위 티켓"
+        "(또는 문제를 만든 마일스톤 수정 모델)에 집계(티켓당 실패 1회, 책임 티켓이 여럿이면 비용 균등 분배, "
+        "공동·통합 비용·미확인은 별도 집계). 리뷰 지적이 없는 blocked는 1회 통과 실패에서 제외. "
+        f"표본 부족 기준: n < {LOW_SAMPLE_THRESHOLD}."
     ),
     "review": (
         "5축 0~100 정규화 가중 평균 (결측 축은 가중치 재정규화): "
@@ -317,20 +323,25 @@ def _aggregate_work(
     con: sqlite3.Connection,
     start: float | None,
     end: float,
-) -> list[dict[str, Any]]:
-    # Assign each ticket to its first work run (ORDER BY started_at IS NULL, started_at, rowid).
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    # Assign each non-milestone ticket to its first work run (ORDER BY started_at IS NULL, started_at, rowid).
+    # Milestone tickets (`ms:`) are excluded from sample size `n` and attributed via milestone_attribution.
     ticket_combo: dict[str, ComboKey] = {}
     ticket_first_fin: dict[str, float | None] = {}
     work_runs_by_ticket: dict[str, list[sqlite3.Row]] = defaultdict(list)
+    ms_work_runs: dict[str, list[sqlite3.Row]] = defaultdict(list)
 
     for row in con.execute(
-        """SELECT ticket_gid, tool, model, effort, ultracode, started_at, finished_at,
+        """SELECT log, ticket_gid, tool, model, effort, ultracode, started_at, finished_at,
                   input_tokens, cache_write_tokens, output_tokens
            FROM metric_agent_runs
            WHERE kind='work' AND ticket_gid IS NOT NULL AND finished_at > 0
            ORDER BY started_at IS NULL, started_at, rowid"""
     ):
         gid = str(row["ticket_gid"])
+        if is_milestone_gid(gid):
+            ms_work_runs[gid].append(row)
+            continue
         work_runs_by_ticket[gid].append(row)
         if gid not in ticket_combo:
             ticket_combo[gid] = _combo_of(row)
@@ -342,8 +353,30 @@ def _aggregate_work(
         if _in_window(ticket_first_fin[gid], start, end):
             cohort_by_combo[combo].append(gid)
 
-    if not cohort_by_combo:
-        return []
+    findings_by_review: dict[int, int] = {}
+    for row in con.execute("SELECT review_id, COUNT(*) AS cnt FROM review_findings GROUP BY review_id"):
+        findings_by_review[int(row["review_id"])] = int(row["cnt"])
+
+    ms_adj = attribute_milestone_work(
+        con,
+        start=start,
+        end=end,
+        ms_work_runs=ms_work_runs,
+        findings_by_review=findings_by_review,
+    )
+    unattributed_summary = {k: b.to_dict() for k, b in ms_adj.unattributed.items()}
+
+    all_combos: list[ComboKey] = list(cohort_by_combo.keys())
+    for combo in (
+        *ms_adj.fix_run_failures_by_combo.keys(),
+        *ms_adj.extra_tokens_by_combo.keys(),
+        *ms_adj.extra_duration_by_combo.keys(),
+    ):
+        if combo not in cohort_by_combo and combo not in all_combos:
+            all_combos.append(combo)
+
+    if not all_combos:
+        return [], unattributed_summary
 
     intervened = _interventions(con)
     caps = _rework_caps(con)
@@ -370,16 +403,20 @@ def _aggregate_work(
     reworked_tickets: set[str] = set()
 
     for row in con.execute(
-        """SELECT r.pr_url, r.ticket_gid, r.verdict, r.rework_at, r.source, r.manual, p.number
+        """SELECT r.id, r.pr_url, r.ticket_gid, r.verdict, r.body, r.rework_at, r.source, r.manual, p.number
            FROM reviews r
            LEFT JOIN prs p ON p.url = r.pr_url
            ORDER BY r.id"""
     ):
         gid_raw = row["ticket_gid"]
         gid = str(gid_raw) if isinstance(gid_raw, str) and gid_raw else None
+        if gid is not None and is_milestone_gid(gid):
+            continue
         pr_url = str(row["pr_url"] or "")
         is_ai = row["source"] is None and not bool(row["manual"])
         if is_ai:
+            if is_unflagged_blocked_review(row["verdict"], int(row["id"]), row["body"], findings_by_review):
+                continue
             if pr_url:
                 ai_review_prs.add(pr_url)
             if gid is not None:
@@ -395,7 +432,8 @@ def _aggregate_work(
                 reworked_tickets.add(gid)
 
     results: list[dict[str, Any]] = []
-    for combo, gids in cohort_by_combo.items():
+    for combo in all_combos:
+        gids = cohort_by_combo.get(combo, [])
         n = len(gids)
         first_pass_num = 0
         first_pass_den = 0
@@ -412,9 +450,10 @@ def _aggregate_work(
             if gid in intervened:
                 intervened_count += 1
             reworks = rework_count_by_ticket.get(gid, 0)
-            if gid in reviewed_tickets or gid in reworked_tickets:
+            ms_failed = gid in ms_adj.failed_tickets
+            if gid in reviewed_tickets or gid in reworked_tickets or ms_failed:
                 first_pass_den += 1
-                if reworks == 0 and first_ai_verdict.get(gid) == "approve":
+                if reworks == 0 and first_ai_verdict.get(gid) == "approve" and not ms_failed:
                     first_pass_num += 1
             prs = prs_by_ticket.get(gid, [])
             if prs or gid in reviewed_tickets or gid in reworked_tickets:
@@ -445,7 +484,10 @@ def _aggregate_work(
             runs = work_runs_by_ticket[gid]
             tok_vals = [_new_tokens(run) for run in runs]
             if runs and all(tok is not None for tok in tok_vals):
-                token_samples.append(float(sum(tok for tok in tok_vals if tok is not None)))
+                token_samples.append(
+                    float(sum(tok for tok in tok_vals if tok is not None))
+                    + ms_adj.extra_tokens_by_ticket.get(gid, 0.0)
+                )
             dur_vals: list[float] = []
             for run in runs:
                 r_start = run["started_at"]
@@ -453,7 +495,24 @@ def _aggregate_work(
                 if isinstance(r_start, (int, float)) and isinstance(r_end, (int, float)) and r_end > r_start:
                     dur_vals.append(float(r_end) - float(r_start))
             if runs and len(dur_vals) == len(runs):
-                dur_samples.append(sum(dur_vals))
+                dur_samples.append(sum(dur_vals) + ms_adj.extra_duration_by_ticket.get(gid, 0.0))
+
+        # Apply milestone fix-run rejections attributed to this model combo.
+        fix_failures = len(ms_adj.fix_run_failures_by_combo.get(combo, ()))
+        if fix_failures:
+            first_pass_den += fix_failures
+        extra_combo_tok = ms_adj.extra_tokens_by_combo.get(combo, 0.0)
+        if extra_combo_tok > 0:
+            if token_samples:
+                token_samples[0] += extra_combo_tok
+            else:
+                token_samples.append(extra_combo_tok)
+        extra_combo_dur = ms_adj.extra_duration_by_combo.get(combo, 0.0)
+        if extra_combo_dur > 0:
+            if dur_samples:
+                dur_samples[0] += extra_combo_dur
+            else:
+                dur_samples.append(extra_combo_dur)
 
         tool, model, effort, ultracode = combo
         results.append(
@@ -483,7 +542,7 @@ def _aggregate_work(
                 },
             }
         )
-    return results
+    return results, unattributed_summary
 
 
 def _aggregate_review(
@@ -811,11 +870,15 @@ def live_scorecard(
         window_start = _iso(start)
 
     axes = _WORK_AXES if role == "work" else _REVIEW_AXES
-    models = _aggregate_work(con, start, now_ts) if role == "work" else _aggregate_review(con, start, now_ts)
+    unattributed: dict[str, dict[str, Any]] | None = None
+    if role == "work":
+        models, unattributed = _aggregate_work(con, start, now_ts)
+    else:
+        models = _aggregate_review(con, start, now_ts)
     _normalize_radar_and_score(models, axes)
     models.sort(key=lambda m: (m["score"] is None, -(float(m["score"]) if m["score"] is not None else 0.0), -int(m["n"]), str(m["key"])))
 
-    return {
+    resp: dict[str, Any] = {
         "role": role,
         "days": parsed_days,
         "window": {
@@ -827,3 +890,6 @@ def live_scorecard(
         "axes": [dict(a) for a in axes],
         "models": models,
     }
+    if unattributed is not None:
+        resp["unattributed"] = unattributed
+    return resp

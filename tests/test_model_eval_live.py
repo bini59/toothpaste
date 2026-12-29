@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -16,7 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import metrics_usage, model_eval_live, runner, runtime, server
+from ticket_pilot import metrics_usage, milestone_attribution, model_eval_live, runner, runtime, server
 from ticket_pilot.storage import connection, schema
 from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import records
@@ -1012,8 +1013,9 @@ class ModelEvalLiveHTTPTest(unittest.TestCase):
 
         code, data = self._get("/api/model-eval/live")
         self.assertEqual(code, 200)
-        for key in ("role", "days", "window", "formula", "axes", "models"):
+        for key in ("role", "days", "window", "formula", "axes", "models", "unattributed"):
             self.assertIn(key, data)
+        self.assertEqual(set(data["unattributed"].keys()), {"shared", "integration", "unknown"})
         self.assertEqual(data["role"], "work")
         self.assertEqual(data["days"], 30)
         self.assertEqual(len(data["models"]), 1)
@@ -1031,6 +1033,556 @@ class ModelEvalLiveHTTPTest(unittest.TestCase):
         self.assertEqual(self._get("/api/model-eval/live?role=nope")[0], 400)
         self.assertEqual(self._get("/api/model-eval/live?days=bad")[0], 400)
         self.assertEqual(self._get("/api/model-eval/live?days=0")[0], 400)
+
+
+class MilestoneAttributionTest(unittest.TestCase):
+    def setUp(self):
+        self.con = sqlite3.connect(":memory:")
+        self.con.row_factory = sqlite3.Row
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
+        self.addCleanup(self.con.close)
+
+    def _git(self, repo: Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+            env={
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            },
+        )
+        return proc.stdout.strip()
+
+    def _init_repo(self, root: Path, name: str = "app") -> Path:
+        repo = root / name
+        repo.mkdir(parents=True)
+        self._git(repo, "init", "-b", "staging")
+        (repo / "base.py").write_text("line1\nline2\nline3\n", encoding="utf-8")
+        self._git(repo, "add", ".")
+        self._git(repo, "commit", "-m", "initial")
+        self.con.execute("INSERT INTO repos(name, path) VALUES(?, ?)", (name, str(repo)))
+        return repo
+
+    def _seed_work_ticket(
+        self,
+        gid: str,
+        *,
+        tool: str,
+        model: str,
+        started: float,
+        dur: float = 100.0,
+        new_tokens: int = 500,
+        repo: str = "app",
+        pr_num: int = 1,
+        base: str = "staging",
+        head_sha: str = "aaaa111",
+        merge_sha: str | None = None,
+        approved: bool = True,
+    ) -> str:
+        self.con.execute("INSERT OR IGNORE INTO tickets(gid, key, stage) VALUES(?, ?, 'done')", (gid, gid.upper()))
+        self.con.execute(
+            """INSERT INTO metric_agent_runs(
+                 log, kind, ticket_gid, started_at, finished_at, tool, model, effort, ultracode,
+                 tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens)
+               VALUES(?, 'work', ?, ?, ?, ?, ?, 'medium', 0, ?, ?, 0, 0, 0)""",
+            (f"{gid}.log", gid, started, started + dur, tool, model, new_tokens, new_tokens),
+        )
+        pr_url = f"https://github.com/o/{repo}/pull/{pr_num}"
+        self.con.execute(
+            """INSERT INTO prs(url, ticket_gid, repo, number, base, head_sha, merge_sha, state, merged_at)
+               VALUES(?, ?, ?, ?, ?, ?, ?, 'MERGED', ?)""",
+            (pr_url, gid, repo, pr_num, base, head_sha, merge_sha, _iso(started + dur + 10)),
+        )
+        if approved:
+            self.con.execute(
+                "INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, created_at) VALUES(?, ?, ?, 'approve', ?)",
+                (pr_url, gid, head_sha, _iso(started + dur + 5)),
+            )
+        return pr_url
+
+    def test_model_a_bug_fixed_by_model_b_and_cache_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_repo(Path(tmp))
+            self._git(repo, "checkout", "-b", "milestone/gh-o-app-10")
+
+            # Child T1 (model A) modifies a.py
+            self._git(repo, "checkout", "-b", "tp/t1")
+            (repo / "a.py").write_text("def a():\n    return 1\n", encoding="utf-8")
+            self._git(repo, "add", "a.py")
+            self._git(repo, "commit", "-m", "add a.py")
+            t1_head = self._git(repo, "rev-parse", "HEAD")
+            self._git(repo, "checkout", "milestone/gh-o-app-10")
+            self._git(repo, "merge", "--no-ff", "tp/t1", "-m", "merge t1")
+            t1_merge = self._git(repo, "rev-parse", "HEAD")
+
+            # Child T2 (model B) modifies b.py
+            self._git(repo, "checkout", "-b", "tp/t2")
+            (repo / "b.py").write_text("def b():\n    return 2\n", encoding="utf-8")
+            self._git(repo, "add", "b.py")
+            self._git(repo, "commit", "-m", "add b.py")
+            t2_head = self._git(repo, "rev-parse", "HEAD")
+            self._git(repo, "checkout", "milestone/gh-o-app-10")
+            self._git(repo, "merge", "--no-ff", "tp/t2", "-m", "merge t2")
+            t2_merge = self._git(repo, "rev-parse", "HEAD")
+            ms_head = t2_merge
+
+            day = NOW - 86400
+            self._seed_work_ticket(
+                "gh:o/app#11", tool="claude", model="model-a", started=day, dur=100.0, new_tokens=500,
+                pr_num=11, base="milestone/gh-o-app-10", head_sha=t1_head, merge_sha=t1_merge,
+            )
+            self._seed_work_ticket(
+                "gh:o/app#12", tool="codex", model="model-b", started=day + 200, dur=100.0, new_tokens=500,
+                pr_num=12, base="milestone/gh-o-app-10", head_sha=t2_head, merge_sha=t2_merge,
+            )
+
+            # Milestone ticket with 3 findings all on a.py -> fixed by model B.
+            ms_gid = "ms:gh:o/app#10:app"
+            ms_pr = "https://github.com/o/app/pull/10"
+            self.con.execute("INSERT INTO tickets(gid, key, stage) VALUES(?, 'MS-10', 'done')", (ms_gid,))
+            self.con.execute(
+                "INSERT INTO prs(url, ticket_gid, repo, number, base, head_sha, state) VALUES(?, ?, 'app', 10, 'staging', ?, 'MERGED')",
+                (ms_pr, ms_gid, ms_head),
+            )
+            rev_id = self.con.execute(
+                "INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, body, created_at, rework_at) VALUES(?, ?, ?, 'changes', 'fix a.py:2', ?, ?)",
+                (ms_pr, ms_gid, ms_head, _iso(day + 500), _iso(day + 505)),
+            ).lastrowid
+            for idx in range(3):
+                self.con.execute(
+                    "INSERT INTO review_findings(review_id, repo, pr_url, head_sha, category, path, symbol, summary, created_at) "
+                    "VALUES(?, 'app', ?, ?, 'boundary', 'a.py', ?, ?, ?)",
+                    (rev_id, ms_pr, ms_head, f"sym{idx}", f"issue {idx}", _iso(day + 500)),
+                )
+            self.con.execute(
+                """INSERT INTO metric_agent_runs(
+                     log, kind, ticket_gid, started_at, finished_at, tool, model, effort, ultracode,
+                     tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens)
+                   VALUES('ms-app-rework-20261219-120825-000001.log', 'work', ?, ?, ?, 'codex', 'model-b', 'medium', 0, 300, 300, 0, 0, 0)""",
+                (ms_gid, day + 506, day + 566),
+            )
+
+            rep = model_eval_live.live_scorecard(self.con, role="work", days=30, at=NOW)
+            by_model = {m["model"]: m for m in rep["models"]}
+            a = by_model["model-a"]
+            b = by_model["model-b"]
+
+            # Milestone ticket is excluded from n for both models.
+            self.assertEqual(a["n"], 1)
+            self.assertEqual(b["n"], 1)
+            # Only model A fails (once even with 3 findings); model B stays 100%.
+            self.assertEqual(a["first_pass_rate"], 0.0)
+            self.assertEqual(a["counts"]["reviewed_tickets"], 1)
+            self.assertEqual(b["first_pass_rate"], 1.0)
+            self.assertEqual(b["counts"]["reviewed_tickets"], 1)
+            # Fix cost (300 tokens, 60s) is added to model A, not model B.
+            self.assertEqual(a["new_tokens_mean"], 800.0)
+            self.assertEqual(a["duration_s_mean"], 160.0)
+            self.assertEqual(b["new_tokens_mean"], 500.0)
+            self.assertEqual(b["duration_s_mean"], 100.0)
+
+            # Cached in DB: second call must not invoke git (subprocess.run).
+            cached_cnt = self.con.execute("SELECT COUNT(*) FROM milestone_review_attributions").fetchone()[0]
+            self.assertEqual(cached_cnt, 1)
+            with mock.patch.object(milestone_attribution.subprocess, "run", side_effect=AssertionError("git should not run")):
+                rep2 = model_eval_live.live_scorecard(self.con, role="work", days=30, at=NOW)
+            self.assertEqual(rep2["models"], rep["models"])
+
+    def test_equal_split_multi_ticket_and_shared_file_blame_vs_no_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_repo(Path(tmp))
+            self._git(repo, "checkout", "-b", "milestone/gh-o-app-20")
+
+            # Child T1 (model A) edits line 1 of shared.py and a.py
+            self._git(repo, "checkout", "-b", "tp/t1")
+            (repo / "shared.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+            (repo / "a.py").write_text("a = 1\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "t1 changes")
+            t1_head = self._git(repo, "rev-parse", "HEAD")
+            self._git(repo, "checkout", "milestone/gh-o-app-20")
+            self._git(repo, "merge", "--no-ff", "tp/t1", "-m", "merge t1")
+            t1_merge = self._git(repo, "rev-parse", "HEAD")
+
+            # Child T2 (model B) edits line 2 of shared.py and b.py
+            self._git(repo, "checkout", "-b", "tp/t2")
+            (repo / "shared.py").write_text("x = 1\ny = 200\n", encoding="utf-8")
+            (repo / "b.py").write_text("b = 2\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "t2 changes")
+            t2_head = self._git(repo, "rev-parse", "HEAD")
+            self._git(repo, "checkout", "milestone/gh-o-app-20")
+            self._git(repo, "merge", "--no-ff", "tp/t2", "-m", "merge t2")
+            t2_merge = self._git(repo, "rev-parse", "HEAD")
+
+            day = NOW - 86400
+            self._seed_work_ticket(
+                "gh:o/app#21", tool="claude", model="model-a", started=day, dur=100.0, new_tokens=400,
+                pr_num=21, base="milestone/gh-o-app-20", head_sha=t1_head, merge_sha=t1_merge,
+            )
+            self._seed_work_ticket(
+                "gh:o/app#22", tool="codex", model="model-b", started=day + 200, dur=100.0, new_tokens=400,
+                pr_num=22, base="milestone/gh-o-app-20", head_sha=t2_head, merge_sha=t2_merge,
+            )
+
+            ms_gid = "ms:gh:o/app#20:app"
+            ms_pr = "https://github.com/o/app/pull/20"
+            self.con.execute("INSERT INTO tickets(gid, key, stage) VALUES(?, 'MS-20', 'done')", (ms_gid,))
+            self.con.execute(
+                "INSERT INTO prs(url, ticket_gid, repo, number, base, head_sha, state) VALUES(?, ?, 'app', 20, 'staging', ?, 'MERGED')",
+                (ms_pr, ms_gid, t2_merge),
+            )
+
+            # Review 1: shared.py:2 -> blame points to T2 (model B), plus a.py -> T1 (model A).
+            # Cost (200 tokens, 40s) splits 50/50 between T1 and T2.
+            rev1 = self.con.execute(
+                "INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, body, created_at, rework_at) "
+                "VALUES(?, ?, ?, 'changes', 'Bug in shared.py:2 and a.py', ?, ?)",
+                (ms_pr, ms_gid, t2_merge, _iso(day + 400), _iso(day + 405)),
+            ).lastrowid
+            self.con.execute(
+                "INSERT INTO review_findings(review_id, repo, pr_url, head_sha, category, path, summary, created_at) "
+                "VALUES(?, 'app', ?, ?, 'boundary', 'shared.py', 'bad line 2', ?)",
+                (rev1, ms_pr, t2_merge, _iso(day + 400)),
+            )
+            self.con.execute(
+                "INSERT INTO review_findings(review_id, repo, pr_url, head_sha, category, path, summary, created_at) "
+                "VALUES(?, 'app', ?, ?, 'boundary', 'a.py', 'bad a', ?)",
+                (rev1, ms_pr, t2_merge, _iso(day + 400)),
+            )
+            self.con.execute(
+                """INSERT INTO metric_agent_runs(
+                     log, kind, ticket_gid, started_at, finished_at, tool, model, effort, ultracode,
+                     tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens)
+                   VALUES('ms-20-rework-20261219-120646-000001.log', 'work', ?, ?, ?, 'agy', 'model-c', 'medium', 0, 200, 200, 0, 0, 0)""",
+                (ms_gid, day + 406, day + 446),
+            )
+
+            # Review 2 on same head_sha (simulated separate milestone) without line number on shared.py -> "shared".
+            ms2_gid = "ms:gh:o/app#25:app"
+            ms2_pr = "https://github.com/o/app/pull/25"
+            self.con.execute("INSERT INTO tickets(gid, key, stage) VALUES(?, 'MS-25', 'done')", (ms2_gid,))
+            self.con.execute(
+                "INSERT INTO prs(url, ticket_gid, repo, number, base, head_sha, state) VALUES(?, ?, 'app', 25, 'staging', ?, 'MERGED')",
+                (ms2_pr, ms2_gid, t2_merge),
+            )
+            # Re-seed child PR links for ms2 branch pointing to same merge commits.
+            self.con.execute(
+                "INSERT INTO prs(url, ticket_gid, repo, number, base, head_sha, merge_sha, state) "
+                "VALUES('https://github.com/o/app/pull/251', 'gh:o/app#21', 'app', 251, 'milestone/gh-o-app-25', ?, ?, 'MERGED')",
+                (t1_head, t1_merge),
+            )
+            self.con.execute(
+                "INSERT INTO prs(url, ticket_gid, repo, number, base, head_sha, merge_sha, state) "
+                "VALUES('https://github.com/o/app/pull/252', 'gh:o/app#22', 'app', 252, 'milestone/gh-o-app-25', ?, ?, 'MERGED')",
+                (t2_head, t2_merge),
+            )
+            rev2 = self.con.execute(
+                "INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, body, created_at, rework_at) "
+                "VALUES(?, ?, ?, 'changes', 'General issue in shared.py without line number', ?, ?)",
+                (ms2_pr, ms2_gid, t2_merge, _iso(day + 600), _iso(day + 605)),
+            ).lastrowid
+            self.con.execute(
+                "INSERT INTO review_findings(review_id, repo, pr_url, head_sha, category, path, summary, created_at) "
+                "VALUES(?, 'app', ?, ?, 'boundary', 'shared.py', 'no line', ?)",
+                (rev2, ms2_pr, t2_merge, _iso(day + 600)),
+            )
+            self.con.execute(
+                """INSERT INTO metric_agent_runs(
+                     log, kind, ticket_gid, started_at, finished_at, tool, model, effort, ultracode,
+                     tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens)
+                   VALUES('ms-25-rework-20261219-121006-000001.log', 'work', ?, ?, ?, 'agy', 'model-c', 'medium', 0, 150, 150, 0, 0, 0)""",
+                (ms2_gid, day + 606, day + 636),
+            )
+
+            rep = model_eval_live.live_scorecard(self.con, role="work", days=30, at=NOW)
+            by_model = {m["model"]: m for m in rep["models"]}
+            self.assertEqual(by_model["model-a"]["first_pass_rate"], 0.0)
+            self.assertEqual(by_model["model-b"]["first_pass_rate"], 0.0)
+            self.assertEqual(by_model["model-a"]["new_tokens_mean"], 500.0)  # 400 + 200/2
+            self.assertEqual(by_model["model-b"]["new_tokens_mean"], 500.0)  # 400 + 200/2
+            self.assertEqual(by_model["model-a"]["duration_s_mean"], 120.0)  # 100 + 40/2
+            self.assertEqual(by_model["model-b"]["duration_s_mean"], 120.0)  # 100 + 40/2
+            self.assertNotIn("model-c", by_model)  # model C only did milestone reworks
+
+            self.assertEqual(rep["unattributed"]["shared"], {"count": 1, "new_tokens": 150.0, "duration_s": 30.0})
+
+    def test_fix_run_creates_new_problem_integration_conflict_and_missing_path_or_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_repo(Path(tmp))
+            self._git(repo, "checkout", "-b", "milestone/gh-o-app-30")
+
+            # Child T1 (model A) adds a.py
+            self._git(repo, "checkout", "-b", "tp/t1")
+            (repo / "a.py").write_text("a = 1\n", encoding="utf-8")
+            self._git(repo, "add", "a.py")
+            self._git(repo, "commit", "-m", "t1")
+            t1_head = self._git(repo, "rev-parse", "HEAD")
+            self._git(repo, "checkout", "milestone/gh-o-app-30")
+            self._git(repo, "merge", "--no-ff", "tp/t1", "-m", "merge t1")
+            h1 = self._git(repo, "rev-parse", "HEAD")
+
+            # Model B's milestone fix run edits a.py and creates new_bug.py -> h2
+            (repo / "a.py").write_text("a = 2\n", encoding="utf-8")
+            (repo / "new_bug.py").write_text("broken = True\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "fix by model B")
+            h2 = self._git(repo, "rev-parse", "HEAD")
+
+            day = NOW - 86400
+            self._seed_work_ticket(
+                "gh:o/app#31", tool="claude", model="model-a", started=day, dur=100.0, new_tokens=400,
+                pr_num=31, base="milestone/gh-o-app-30", head_sha=t1_head, merge_sha=h1,
+            )
+            # Model B also has 1 passing normal ticket so we can verify its rate drops from 1.0 -> 0.5.
+            self._seed_work_ticket(
+                "gh:o/app#32", tool="codex", model="model-b", started=day + 150, dur=100.0, new_tokens=400,
+                pr_num=32, base="staging", head_sha=t1_head, merge_sha=None,
+            )
+
+            ms_gid = "ms:gh:o/app#30:app"
+            ms_pr = "https://github.com/o/app/pull/30"
+            self.con.execute("INSERT INTO tickets(gid, key, stage) VALUES(?, 'MS-30', 'done')", (ms_gid,))
+            self.con.execute(
+                "INSERT INTO prs(url, ticket_gid, repo, number, base, head_sha, state) VALUES(?, ?, 'app', 30, 'staging', ?, 'MERGED')",
+                (ms_pr, ms_gid, h2),
+            )
+            # Conflict run -> integration bucket
+            self.con.execute(
+                """INSERT INTO metric_agent_runs(
+                     log, kind, ticket_gid, started_at, finished_at, tool, model, effort, ultracode,
+                     tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens)
+                   VALUES('ms-30-conflict-20261219-120000-000001.log', 'work', ?, ?, ?, 'agy', 'model-c', 'medium', 0, 250, 250, 0, 0, 0)""",
+                (ms_gid, day + 300, day + 350),
+            )
+            # Review 1 on h1 flags a.py -> T1 (model A); fixed by model B (120 tokens, 20s)
+            rev1 = self.con.execute(
+                "INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, body, created_at, rework_at) "
+                "VALUES(?, ?, ?, 'changes', 'fix a.py', ?, ?)",
+                (ms_pr, ms_gid, h1, _iso(day + 400), _iso(day + 402)),
+            ).lastrowid
+            self.con.execute(
+                "INSERT INTO review_findings(review_id, repo, pr_url, head_sha, category, path, summary, created_at) "
+                "VALUES(?, 'app', ?, ?, 'boundary', 'a.py', 'bug in a', ?)",
+                (rev1, ms_pr, h1, _iso(day + 400)),
+            )
+            self.con.execute(
+                """INSERT INTO metric_agent_runs(
+                     log, kind, ticket_gid, started_at, finished_at, tool, model, effort, ultracode,
+                     tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens)
+                   VALUES('ms-30-rework-20261219-120643-000001.log', 'work', ?, ?, ?, 'codex', 'model-b', 'medium', 0, 120, 120, 0, 0, 0)""",
+                (ms_gid, day + 403, day + 423),
+            )
+            # Review 2 on h2 flags new_bug.py:1 -> created by model B's fix run; fixed by model C (180 tokens, 30s)
+            rev2 = self.con.execute(
+                "INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, body, created_at, rework_at) "
+                "VALUES(?, ?, ?, 'changes', 'new bug at new_bug.py:1', ?, ?)",
+                (ms_pr, ms_gid, h2, _iso(day + 500), _iso(day + 502)),
+            ).lastrowid
+            self.con.execute(
+                "INSERT INTO review_findings(review_id, repo, pr_url, head_sha, category, path, summary, created_at) "
+                "VALUES(?, 'app', ?, ?, 'boundary', 'new_bug.py', 'new bug', ?)",
+                (rev2, ms_pr, h2, _iso(day + 500)),
+            )
+            self.con.execute(
+                """INSERT INTO metric_agent_runs(
+                     log, kind, ticket_gid, started_at, finished_at, tool, model, effort, ultracode,
+                     tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens)
+                   VALUES('ms-30-rework-20261219-120823-000001.log', 'work', ?, ?, ?, 'agy', 'model-c', 'medium', 0, 180, 180, 0, 0, 0)""",
+                (ms_gid, day + 503, day + 533),
+            )
+            # Review 3 with empty path -> unknown bucket (90 tokens, 15s)
+            rev3 = self.con.execute(
+                "INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, body, created_at, rework_at) "
+                "VALUES(?, ?, ?, 'changes', 'vague failure without path', ?, ?)",
+                (ms_pr, ms_gid, h2, _iso(day + 600), _iso(day + 602)),
+            ).lastrowid
+            self.con.execute(
+                "INSERT INTO review_findings(review_id, repo, pr_url, head_sha, category, path, summary, created_at) "
+                "VALUES(?, 'app', ?, ?, 'other', '', 'no path', ?)",
+                (rev3, ms_pr, h2, _iso(day + 600)),
+            )
+            self.con.execute(
+                """INSERT INTO metric_agent_runs(
+                     log, kind, ticket_gid, started_at, finished_at, tool, model, effort, ultracode,
+                     tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens)
+                   VALUES('ms-30-rework-20261219-121003-000001.log', 'work', ?, ?, ?, 'agy', 'model-c', 'medium', 0, 90, 90, 0, 0, 0)""",
+                (ms_gid, day + 603, day + 618),
+            )
+            # Another milestone whose repo does not exist on disk -> must not fail, goes to unknown.
+            ms_missing = "ms:gh:o/gone#99:gone"
+            self.con.execute("INSERT INTO tickets(gid, key, stage) VALUES(?, 'MS-99', 'done')", (ms_missing,))
+            self.con.execute(
+                "INSERT INTO prs(url, ticket_gid, repo, number, base, head_sha, state) VALUES('https://github.com/o/gone/pull/99', ?, 'gone', 99, 'staging', 'deadbeef', 'MERGED')",
+                (ms_missing,),
+            )
+            rev_gone = self.con.execute(
+                "INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, body, created_at) "
+                "VALUES('https://github.com/o/gone/pull/99', ?, 'deadbeef', 'changes', 'fix x.py', ?)",
+                (ms_missing, _iso(day + 700)),
+            ).lastrowid
+            self.con.execute(
+                "INSERT INTO review_findings(review_id, repo, pr_url, head_sha, category, path, summary, created_at) "
+                "VALUES(?, 'gone', 'https://github.com/o/gone/pull/99', 'deadbeef', 'boundary', 'x.py', 'missing repo', ?)",
+                (rev_gone, _iso(day + 700)),
+            )
+
+            rep = model_eval_live.live_scorecard(self.con, role="work", days=30, at=NOW)
+            by_model = {m["model"]: m for m in rep["models"]}
+            # Model A: 1 ticket failed, +120 tokens, +20s
+            self.assertEqual(by_model["model-a"]["first_pass_rate"], 0.0)
+            self.assertEqual(by_model["model-a"]["new_tokens_mean"], 520.0)
+            self.assertEqual(by_model["model-a"]["duration_s_mean"], 120.0)
+            # Model B: 1 normal ticket passed + 1 fix-run failure -> 0.5, +180 tokens, +30s
+            self.assertEqual(by_model["model-b"]["n"], 1)
+            self.assertEqual(by_model["model-b"]["first_pass_rate"], 0.5)
+            self.assertEqual(by_model["model-b"]["counts"]["reviewed_tickets"], 2)
+            self.assertEqual(by_model["model-b"]["new_tokens_mean"], 580.0)
+            self.assertEqual(by_model["model-b"]["duration_s_mean"], 130.0)
+            # Model C never had a normal ticket or caused a failure
+            self.assertNotIn("model-c", by_model)
+
+            self.assertEqual(rep["unattributed"]["integration"], {"count": 1, "new_tokens": 250.0, "duration_s": 50.0})
+            self.assertEqual(rep["unattributed"]["unknown"], {"count": 2, "new_tokens": 90.0, "duration_s": 15.0})
+
+    def test_unflagged_blocked_is_not_first_pass_failure(self):
+        day = NOW - 86400
+        # t-ok: blocked (no findings, e.g. CI runner) then approve -> passes first pass!
+        pr_ok = self._seed_work_ticket(
+            "t-ok", tool="claude", model="opus", started=day, pr_num=1, approved=False,
+        )
+        self.con.execute(
+            "INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, body, created_at) VALUES(?, 't-ok', 'aaaa111', 'blocked', 'CI runner unavailable', ?)",
+            (pr_ok, _iso(day + 120)),
+        )
+        self.con.execute(
+            "INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, body, created_at) VALUES(?, 't-ok', 'aaaa111', 'approve', 'LGTM', ?)",
+            (pr_ok, _iso(day + 200)),
+        )
+
+        # t-only-blocked: only a blocked review with no findings -> not counted as a failure.
+        pr_only = self._seed_work_ticket(
+            "t-only-blocked", tool="claude", model="opus", started=day + 300, pr_num=2, approved=False,
+        )
+        self.con.execute(
+            "INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, body, created_at) VALUES(?, 't-only-blocked', 'aaaa222', 'blocked', 'runner down', ?)",
+            (pr_only, _iso(day + 420)),
+        )
+
+        # t-flagged-blocked: blocked review WITH a review finding -> DOES count as a failure.
+        pr_flagged = self._seed_work_ticket(
+            "t-flagged-blocked", tool="claude", model="opus", started=day + 600, pr_num=3, approved=False,
+        )
+        rid = self.con.execute(
+            "INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, body, created_at) VALUES(?, 't-flagged-blocked', 'aaaa333', 'blocked', 'Security issue found', ?)",
+            (pr_flagged, _iso(day + 720)),
+        ).lastrowid
+        self.con.execute(
+            "INSERT INTO review_findings(review_id, repo, pr_url, head_sha, category, path, summary, created_at) "
+            "VALUES(?, 'app', ?, 'aaaa333', 'security', 'auth.py', 'leaked token', ?)",
+            (rid, pr_flagged, _iso(day + 720)),
+        )
+
+        rep = model_eval_live.live_scorecard(self.con, role="work", days=30, at=NOW)
+        opus = rep["models"][0]
+        self.assertEqual(opus["n"], 3)
+        self.assertEqual(opus["counts"]["reviewed_tickets"], 2)  # t-ok (pass) + t-flagged-blocked (fail)
+        self.assertEqual(opus["first_pass_rate"], 0.5)
+
+    def test_base_branch_merge_between_rounds_attributes_to_integration_not_fix_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_repo(Path(tmp))
+            self._git(repo, "checkout", "-b", "milestone/gh-o-app-40")
+
+            # Child T1 (model A) adds a.py
+            self._git(repo, "checkout", "-b", "tp/t1")
+            (repo / "a.py").write_text("a = 1\n", encoding="utf-8")
+            self._git(repo, "add", "a.py")
+            self._git(repo, "commit", "-m", "t1")
+            t1_head = self._git(repo, "rev-parse", "HEAD")
+            self._git(repo, "checkout", "milestone/gh-o-app-40")
+            self._git(repo, "merge", "--no-ff", "tp/t1", "-m", "merge t1")
+            h1 = self._git(repo, "rev-parse", "HEAD")
+
+            # Model B fixes a.py -> h_fix
+            (repo / "a.py").write_text("a = 2\n", encoding="utf-8")
+            self._git(repo, "add", "a.py")
+            self._git(repo, "commit", "-m", "fix a.py")
+
+            # Staging gets a new commit touching staging_only.py and is merged into milestone -> h2
+            self._git(repo, "checkout", "staging")
+            (repo / "staging_only.py").write_text("s = 1\n", encoding="utf-8")
+            self._git(repo, "add", "staging_only.py")
+            self._git(repo, "commit", "-m", "staging change")
+            self._git(repo, "checkout", "milestone/gh-o-app-40")
+            self._git(repo, "merge", "--no-ff", "staging", "-m", "merge staging")
+            h2 = self._git(repo, "rev-parse", "HEAD")
+
+            day = NOW - 86400
+            self._seed_work_ticket(
+                "gh:o/app#41", tool="claude", model="model-a", started=day, dur=100.0, new_tokens=400,
+                pr_num=41, base="milestone/gh-o-app-40", head_sha=t1_head, merge_sha=h1,
+            )
+            self._seed_work_ticket(
+                "gh:o/app#42", tool="codex", model="model-b", started=day + 150, dur=100.0, new_tokens=400,
+                pr_num=42, base="staging", head_sha=t1_head, merge_sha=None,
+            )
+
+            ms_gid = "ms:gh:o/app#40:app"
+            ms_pr = "https://github.com/o/app/pull/40"
+            self.con.execute("INSERT INTO tickets(gid, key, stage) VALUES(?, 'MS-40', 'done')", (ms_gid,))
+            self.con.execute(
+                "INSERT INTO prs(url, ticket_gid, repo, number, base, head_sha, state) VALUES(?, ?, 'app', 40, 'staging', ?, 'MERGED')",
+                (ms_pr, ms_gid, h2),
+            )
+            # Review 1 on h1 flags a.py -> T1 (model A); fixed by model B
+            rev1 = self.con.execute(
+                "INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, body, created_at, rework_at) "
+                "VALUES(?, ?, ?, 'changes', 'fix a.py', ?, ?)",
+                (ms_pr, ms_gid, h1, _iso(day + 400), _iso(day + 402)),
+            ).lastrowid
+            self.con.execute(
+                "INSERT INTO review_findings(review_id, repo, pr_url, head_sha, category, path, summary, created_at) "
+                "VALUES(?, 'app', ?, ?, 'boundary', 'a.py', 'bug', ?)",
+                (rev1, ms_pr, h1, _iso(day + 400)),
+            )
+            self.con.execute(
+                """INSERT INTO metric_agent_runs(
+                     log, kind, ticket_gid, started_at, finished_at, tool, model, effort, ultracode,
+                     tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens)
+                   VALUES('ms-40-rework-20261219-120643-000001.log', 'work', ?, ?, ?, 'codex', 'model-b', 'medium', 0, 100, 100, 0, 0, 0)""",
+                (ms_gid, day + 403, day + 423),
+            )
+            # Review 2 on h2 flags staging_only.py:1 (from base branch merge) -> must be integration, NOT model B!
+            rev2 = self.con.execute(
+                "INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, body, created_at, rework_at) "
+                "VALUES(?, ?, ?, 'changes', 'issue in staging_only.py:1', ?, ?)",
+                (ms_pr, ms_gid, h2, _iso(day + 500), _iso(day + 502)),
+            ).lastrowid
+            self.con.execute(
+                "INSERT INTO review_findings(review_id, repo, pr_url, head_sha, category, path, summary, created_at) "
+                "VALUES(?, 'app', ?, ?, 'boundary', 'staging_only.py', 'staging conflict', ?)",
+                (rev2, ms_pr, h2, _iso(day + 500)),
+            )
+            self.con.execute(
+                """INSERT INTO metric_agent_runs(
+                     log, kind, ticket_gid, started_at, finished_at, tool, model, effort, ultracode,
+                     tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens)
+                   VALUES('ms-40-rework-20261219-120823-000001.log', 'work', ?, ?, ?, 'agy', 'model-c', 'medium', 0, 140, 140, 0, 0, 0)""",
+                (ms_gid, day + 503, day + 528),
+            )
+
+            rep = model_eval_live.live_scorecard(self.con, role="work", days=30, at=NOW)
+            by_model = {m["model"]: m for m in rep["models"]}
+            self.assertEqual(by_model["model-b"]["first_pass_rate"], 1.0)
+            self.assertEqual(by_model["model-b"]["new_tokens_mean"], 400.0)
+            self.assertEqual(rep["unattributed"]["integration"], {"count": 1, "new_tokens": 140.0, "duration_s": 25.0})
 
 
 if __name__ == "__main__":
