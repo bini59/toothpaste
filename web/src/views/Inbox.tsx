@@ -71,6 +71,7 @@ const KIND_ICON: Record<string, LucideIcon> = {
   ms_ready: Milestone,
   review_approved: Bot,
   gardener_proposal: Sprout,
+  agent_stalled: AlertTriangle,
   deploy_done: Rocket,
   ms_status_skipped: Milestone,
   review_changes: Bot,

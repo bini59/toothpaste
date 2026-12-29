@@ -96,6 +96,12 @@ export type GardenMode = "propose" | "auto_ticket";
 export interface GardenGlobalConf {
   enabled: boolean;
 }
+interface StallConf {
+  enabled: boolean;
+  idle_min: number | string | null;
+  tool_min: number | string | null;
+  repeat_count: number | string | null;
+}
 export interface RepoGardenConf {
   enabled: boolean;
   mode: GardenMode;
@@ -158,6 +164,7 @@ export type GlobalConf = Record<string, unknown> & {
   agent_max_min: number;
   agent_max_tool_calls: number;
   agent_max_tokens: number;
+  stall?: StallConf;
   agent_asana_write: boolean;
   asana_tag: string;
   owner_name: string;

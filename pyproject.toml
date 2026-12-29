@@ -86,6 +86,7 @@ strict = [
   "ticket_pilot/skills_store.py",
   "ticket_pilot/skills_sync.py",
   "ticket_pilot/staging.py",
+  "ticket_pilot/stall.py",
   "ticket_pilot/state_machine.py",
   "ticket_pilot/storage/__init__.py",
   "ticket_pilot/storage/config_io.py",

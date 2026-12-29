@@ -89,7 +89,7 @@ def old_repo_rules(st):
 
 # settings added after the pre-TP-49 files (local runner, milestones): an imported file without them reads the code defaults
 RUNNER_KEYS = ("asana_enabled", "worktree_root", "clone_root", "branch_prefix", "agent_max_min", "agent_max_tool_calls",
-               "agent_max_tokens", "milestone_tag", "agent_asana_write",
+               "agent_max_tokens", "stall", "milestone_tag", "agent_asana_write",
                "owner_name", "instance_name", "cors_origins", "lan_share", "theme", "agents", "agent_fallback", "agent_instructions", "update", "skills", "garden",
                "notifications", "chat")
 
@@ -602,6 +602,32 @@ class ConfigTest(unittest.TestCase):
                 with self.assertRaises(G.ConfigError) as ctx:
                     G.set_path(key, bad)
                 self.assertTrue(any(key in e for e in ctx.exception.errors), ctx.exception.errors)
+
+    def test_stall_settings_validation(self):
+        self.assertEqual(
+            G.get("global.stall"),
+            {"enabled": True, "idle_min": 10, "tool_min": 8, "repeat_count": 4},
+        )
+        G.set_path("global.stall.enabled", False)
+        self.assertFalse(G.get("global.stall.enabled"))
+        G.set_path("global.stall.enabled", True)
+        self.assertTrue(G.get("global.stall.enabled"))
+
+        for key, valid_vals, bad_vals in (
+            ("global.stall.idle_min", (0, 1, 10, 1440), (-1, 1441, True, "10", 1.5)),
+            ("global.stall.tool_min", (0, 1, 8, 1440), (-1, 1441, False, "8", 2.5)),
+            ("global.stall.repeat_count", (0, 2, 4, 100), (-1, 101, True, "4", 1.5)),
+        ):
+            for val in valid_vals:
+                G.set_path(key, val)
+                self.assertEqual(G.get(key), val)
+            for bad in bad_vals:
+                with self.assertRaises(G.ConfigError) as ctx:
+                    G.set_path(key, bad)
+                self.assertTrue(any(key in e for e in ctx.exception.errors), ctx.exception.errors)
+
+        with self.assertRaises(G.ConfigError):
+            G.set_path("global.stall", {"enabled": True, "idle_min": 10, "tool_min": 8, "repeat_count": 4, "extra": 1})
 
 
 class ClaudeModelsCatalogTest(unittest.TestCase):

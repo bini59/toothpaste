@@ -28,7 +28,7 @@ from ..domain import (
     sql_check_in,
 )
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # TP-91 project tables (also what _migrate_projects recreates). project_map: derived from config_projects (load_map);
 # project_gid links tickets to repos: Asana gid or notion:<tp project id>, otherwise NULL.

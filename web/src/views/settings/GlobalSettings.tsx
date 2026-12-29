@@ -31,6 +31,23 @@ import { changed, fmt, num, same, text } from "./values";
 
 const DAYS = ["월", "화", "수", "목", "금", "토", "일"];
 
+const DEFAULT_STALL: NonNullable<GlobalConf["stall"]> = {
+  enabled: true,
+  idle_min: 10,
+  tool_min: 8,
+  repeat_count: 4,
+};
+
+/** Preserve explicit null/string draft values so clearing a numeric input does not snap back to defaults. */
+export function normalizeStallConf(value: GlobalConf["stall"]): NonNullable<GlobalConf["stall"]> {
+  return {
+    enabled: value?.enabled !== false,
+    idle_min: value?.idle_min === undefined ? DEFAULT_STALL.idle_min : value.idle_min,
+    tool_min: value?.tool_min === undefined ? DEFAULT_STALL.tool_min : value.tool_min,
+    repeat_count: value?.repeat_count === undefined ? DEFAULT_STALL.repeat_count : value.repeat_count,
+  };
+}
+
 /** 테마 (TP-157): the list of themes; GlobalEditor previews the picked one and puts the saved one back on leaving */
 function ThemeSection({ value, onPick }: { value: string; onPick: (id: string) => void }) {
   const [l, setL] = useState<ThemeList | null>(null);
@@ -69,7 +86,7 @@ function ThemeSection({ value, onPick }: { value: string; onPick: (id: string) =
 }
 
 const GLOBAL_SECTIONS: SectionDef[] = [
-  ["agents", "에이전트", ["agent", "agents", "agent_fallback", "agent_instructions", "max_active_runs", "agent_max_min", "agent_max_tool_calls", "agent_max_tokens", "agent_asana_write", "review", "check"]],
+  ["agents", "에이전트", ["agent", "agents", "agent_fallback", "agent_instructions", "max_active_runs", "agent_max_min", "agent_max_tool_calls", "agent_max_tokens", "stall", "agent_asana_write", "review", "check"]],
   ["skills", "스킬", []],
   ["mcp", "MCP", []],
   ["git", "Git · GitHub", ["git_user", "branch_prefix", "worktree_root", "clone_root", "github_issues"]],
@@ -245,6 +262,12 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
               {numField("에이전트 최대 실행 (분)", (g) => g.agent_max_min, (g, v) => void (g.agent_max_min = v as number), "넘기면 멈추고 막힘으로 보내요 · 0 = 제한 없음")}
               {numField("에이전트 최대 툴콜 수", (g) => g.agent_max_tool_calls, (g, v) => void (g.agent_max_tool_calls = v as number), <>누적 툴콜이 이 값을 넘기면 멈추고 막힘으로 보내요 · 0 = 제한 없음 · <Key k="agent_max_tool_calls" /></>)}
               {numField("에이전트 최대 토큰 수", (g) => g.agent_max_tokens, (g, v) => void (g.agent_max_tokens = v as number), <>누적 토큰이 이 값을 넘기면 멈추고 막힘으로 보내요 · 0 = 제한 없음 · <Key k="agent_max_tokens" /></>, "h-9 w-40 text-sm")}
+              <CheckRow label="에이전트 정체 감지 알림" desc={<>무활동·단일 도구 지연·반복 명령/오류를 감지해 수신함·푸시 알림과 경고 배지로 알려요(자동 종료는 하지 않아요) · <Key k="stall.enabled" /></>}
+                checked={normalizeStallConf(d.stall).enabled}
+                onChange={(v) => set((x) => { x.stall = { ...normalizeStallConf(x.stall), enabled: v }; })} />
+              {numField("정체 감지: 무활동 (분)", (g) => normalizeStallConf(g.stall).idle_min, (g, v) => void (g.stall = { ...normalizeStallConf(g.stall), idle_min: v as number | string | null }), <>새 에이전트 활동이 이 시간 동안 없으면 알림 · 0 = 비활성 · <Key k="stall.idle_min" /></>)}
+              {numField("정체 감지: 단일 도구 (분)", (g) => normalizeStallConf(g.stall).tool_min, (g, v) => void (g.stall = { ...normalizeStallConf(g.stall), tool_min: v as number | string | null }), <>실행 중인 단일 도구가 이 시간을 넘기면 알림 · 0 = 비활성 · <Key k="stall.tool_min" /></>)}
+              {numField("정체 감지: 반복 횟수", (g) => normalizeStallConf(g.stall).repeat_count, (g, v) => void (g.stall = { ...normalizeStallConf(g.stall), repeat_count: v as number | string | null }), <>동일 명령 연속 반복 또는 동일 오류 반복 임계치 · 0 = 비활성 · <Key k="stall.repeat_count" /></>)}
               <CheckRow label="에이전트의 Asana 쓰기 허용" desc="채팅·티켓 에이전트가 tp asana로 댓글, 태스크 생성, 상태 변경, 태그를 써요. 끄면 읽기 전용이에요."
                 checked={d.agent_asana_write !== false} onChange={(v) => set((x) => void (x.agent_asana_write = v))} />
             </>)}

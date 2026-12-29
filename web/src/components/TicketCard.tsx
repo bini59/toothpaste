@@ -1,8 +1,16 @@
 import { useState } from "react";
+import { AlertTriangle, CheckCircle2, Loader2, Pause, Play, XCircle } from "lucide-react";
 import { Badge, Button, Card } from "../ui";
 import { blockedTicketHref } from "../app/navigation";
+import {
+  ACTIVE_RUN_STAGES,
+  formatAgentLabel,
+  formatElapsed,
+  formatRelativeSeconds,
+  useNowTick,
+} from "../app/runActivity";
 import { BLOCKED_COLUMN, DROPPABLE, PENDING, VERDICT, formatRepoBadges, inProject, isMs, isOverdue, reposFor, ticketRepos, type BoardMilestoneGroup, type Index } from "../lib";
-import type { Project, State, Ticket } from "../types";
+import type { Project, RunActivitySummary, RunTool, State, Ticket } from "../types";
 import { CheckBadges, OverrideForm } from "./CheckBadges";
 import { ConfirmButton } from "./ConfirmButton";
 import { Select } from "./Select";
@@ -19,10 +27,73 @@ interface Props {
   onOverride: (gid: string, reason: string) => void;
   onReply: (gid: string, text: string) => void;
   onDrop: (gid: string) => void;
+  onPause?: (gid: string) => void;
+  onResume?: (gid: string) => void;
   /** shown inside its milestone's detail page: no link back to it */
   inMilestoneView?: boolean;
   /** 프로젝트 board (TP-91): badges with the ticket's repos */
   repoBadge?: boolean;
+  /** live activity summary for active dispatched/in_progress runs */
+  activity?: RunActivitySummary | null;
+}
+
+function ActivityToolRow({ tool }: { tool: RunTool }) {
+  return (
+    <div className="flex items-center gap-1.5 text-[11px] leading-4 text-text-muted">
+      {tool.status === "running" ? (
+        <Loader2 className="h-3 w-3 shrink-0 animate-spin text-info-600" aria-hidden />
+      ) : tool.status === "completed" ? (
+        <CheckCircle2 className="h-3 w-3 shrink-0 text-success-600" aria-hidden />
+      ) : (
+        <XCircle className="h-3 w-3 shrink-0 text-danger-600" aria-hidden />
+      )}
+      <span className="shrink-0 font-mono font-medium text-text-main">{tool.name}</span>
+      {tool.summary && (
+        <span className="min-w-0 flex-1 truncate font-mono" title={tool.summary}>
+          {tool.summary}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function ActiveRunActivity({
+  activity,
+  startedFallback,
+}: {
+  activity?: RunActivitySummary | null;
+  startedFallback?: string | null;
+}) {
+  const now = useNowTick(true);
+  const agentLabel = formatAgentLabel(activity?.agent, activity?.model);
+  const elapsed = formatElapsed(activity?.started_at ?? startedFallback, now);
+  const recentTools = (activity?.recent_tools ?? []).slice(-2);
+  const currentTool = activity?.current_tool ?? null;
+  const toolCount = activity?.tool_count ?? 0;
+  const lastActivity = activity?.last_event_at != null ? formatRelativeSeconds(activity.last_event_at, now) : null;
+
+  return (
+    <div
+      data-testid="run-activity-block"
+      className="mt-2 space-y-1 rounded-lg border border-border bg-grey-50 px-2.5 py-2 text-[11px]"
+    >
+      <div className="flex items-center justify-between gap-2 text-text-muted">
+        <span className="truncate font-semibold text-text-main">{agentLabel}</span>
+        {elapsed && <span className="shrink-0 tabular-nums">{elapsed}</span>}
+      </div>
+      {(recentTools.length > 0 || currentTool) && (
+        <div className="space-y-0.5 border-t border-border pt-1">
+          {recentTools.map((tool) => (
+            <ActivityToolRow key={tool.id} tool={tool} />
+          ))}
+          {currentTool && <ActivityToolRow tool={currentTool} />}
+        </div>
+      )}
+      <div className="text-[11px] text-text-muted">
+        {lastActivity ? `최근 활동 ${lastActivity}` : "활동 대기 중"} · {toolCount} tool calls
+      </div>
+    </div>
+  );
 }
 
 function BlockedCardFallback({ t, reason, onReply }: { t: Ticket; reason?: string | null; onReply: Props["onReply"] }) {
@@ -51,10 +122,12 @@ function BlockedCardFallback({ t, reason, onReply }: { t: Ticket; reason?: strin
   );
 }
 
-export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onOverride, onReply, onDrop, inMilestoneView, repoBadge }: Props) {
+export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onOverride, onReply, onDrop, onPause, onResume, inMilestoneView, repoBadge, activity }: Props) {
   const blocked = BLOCKED_COLUMN.stages.includes(t.stage);
+  const isActiveRun = ACTIVE_RUN_STAGES.includes(t.stage);
   // Match the inbox's first eligible project (settings order, with 미분류 last).
   const blockedProject = blocked ? projects?.find((p) => inProject(s, I, t, p)) : undefined;
+  const activeRunProject = isActiveRun ? projects?.find((p) => inProject(s, I, t, p)) : undefined;
   const canDrop = DROPPABLE.includes(t.stage) && (t.stage !== "blocked" || !t.reply || t.milestone_kind_blocked);
   const dropButton = (
     <ConfirmButton
@@ -69,6 +142,9 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
     </ConfirmButton>
   );
   const run = (I.runBy[t.gid] || []).at(-1);
+  const isPaused = t.stage === "blocked" && run?.block_reason === "paused";
+  const showPauseBtn = isActiveRun && !!onPause;
+  const showResumeBtn = isPaused && !!onResume && !t.reply;
   const pr = [...(I.prBy[t.gid] || [])].sort((a, b) => b.number - a.number)[0];
   // the AI review of the current head, same as the host check (release.approval_target); tp check failures
   // (source 'check') show as the check badges
@@ -128,6 +204,9 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
     t.stage === "approving" ||
     showFallback ||
     blockedProject ||
+    activeRunProject ||
+    showPauseBtn ||
+    showResumeBtn ||
     showMilestoneLink ||
     canDrop ||
     PENDING.includes(t.stage) ||
@@ -156,6 +235,25 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
           {conflict && <Badge status="danger">{pr.base ?? "base"} 충돌</Badge>}
           <CheckBadges checks={pr.checks} />
         </div>
+      )}
+      {isActiveRun && run?.stall && (
+        <div
+          data-testid="run-stall-warning"
+          className="mt-2 space-y-0.5 rounded-lg border border-warning-200 bg-warning-50 px-2.5 py-2 text-xs text-warning-800"
+        >
+          <Badge status="warning" className="gap-1">
+            <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
+            정체 의심 · {run.stall.reason}
+          </Badge>
+          {run.stall.detail && (
+            <p className="truncate text-[11px] leading-4 text-warning-800" title={run.stall.detail}>
+              {run.stall.detail}
+            </p>
+          )}
+        </div>
+      )}
+      {isActiveRun && (activity || run) && (
+        <ActiveRunActivity activity={activity} startedFallback={run?.created_at} />
       )}
       {hasActions && (
         <div className="mt-auto flex flex-col gap-1.5 pt-2.5">
@@ -228,9 +326,29 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
             </Button>
           )}
           {showFallback && <BlockedCardFallback t={t} reason={blockError || run?.ws_comment} onReply={onReply} />}
+          {showResumeBtn && (
+            <Button size="sm" className="w-full" onClick={() => onResume?.(t.gid)}>
+              <Play className="h-3.5 w-3.5" aria-hidden /> 이어서 실행
+            </Button>
+          )}
+          {showPauseBtn && (
+            <Button
+              size="sm"
+              variant={run?.stall ? "primary" : "secondary"}
+              className="w-full"
+              onClick={() => onPause?.(t.gid)}
+            >
+              <Pause className="h-3.5 w-3.5" aria-hidden /> 일시정지
+            </Button>
+          )}
           {blockedProject && (
             <a href={blockedTicketHref(blockedProject.id, t.gid)} className="ui-button ui-button-sm ui-button-primary w-full">
-              막힘 채팅 열기
+              {isPaused ? "상세/개입 열기" : "막힘 채팅 열기"}
+            </a>
+          )}
+          {activeRunProject && (
+            <a href={blockedTicketHref(activeRunProject.id, t.gid)} className="ui-button ui-button-sm ui-button-secondary w-full">
+              상세/개입 열기
             </a>
           )}
           {showMilestoneLink && milestoneOf && (

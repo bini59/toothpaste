@@ -21,6 +21,7 @@ from . import notion, notion_tickets
 from . import review_context as RC
 from . import review_findings as RF
 from . import runner as R
+from . import stall
 from . import wake
 from .briefs import (
     HANDOFF_MAX_CHARS,
@@ -391,6 +392,7 @@ def escalate_rework(con, t, cap, dry_run=False, log=print) -> bool:
         "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=?, updated_at=? WHERE id=?",
         (WorkspaceStatus.TODO, q, BlockReason.REWORK_CAP, ts, r["id"]),
     )
+    stall.clear_state(con, r["id"])
     block_id = N.blocked(con, t["gid"], q, pr["repo"])
     event(con, "rework_cap", f"{t['key']}: PR #{pr['number']} still needs changes after {cap} rounds -> asked the owner",
           t["gid"], block_id=block_id, run_id=r["id"], data={"pr_number": pr["number"], "cap": cap})
@@ -408,6 +410,7 @@ BLOCK_REASON_LABEL = {
     BlockReason.CHECK_FAIL: "check_fail",
     BlockReason.VIOLATION: "violation",
     BlockReason.BLOCKED: "ws_set_blocked",
+    BlockReason.PAUSED: "paused",
 }
 
 
@@ -470,6 +473,26 @@ def _last_agent_message_supplement(run) -> str | None:
     return cleaned
 
 
+def _recent_tool_summary(run) -> str | None:
+    terminal = row_field(run, "terminal")
+    if not terminal or not R.is_handle(terminal):
+        return None
+    try:
+        activity = R.run_activity_summary(terminal)
+    except Exception:  # noqa: BLE001
+        return None
+    tools = list(activity.get("recent_tools") or [])
+    if current := activity.get("current_tool"):
+        tools.append(current)
+    lines: list[str] = []
+    for item in tools[-5:]:
+        name = visible_text(str(item.get("name") or "")).strip()
+        summary = visible_text(str(item.get("summary") or "")).strip()
+        if name:
+            lines.append(f"- `{name}`" + (f": {summary}" if summary else ""))
+    return "\n".join(lines) if lines else None
+
+
 def _build_handoff_snapshot(
     mode: str,
     t,
@@ -480,6 +503,8 @@ def _build_handoff_snapshot(
     rv=None,
     round_no: int | None = None,
     max_rounds: object = None,
+    from_agent: str | None = None,
+    to_agent: str | None = None,
     max_chars: int = HANDOFF_MAX_CHARS,
 ) -> str:
     base_hint = row_field(pr, "base") or _default_base(t, run)
@@ -524,6 +549,15 @@ def _build_handoff_snapshot(
             metadata.append(f"PR: #{num}")
         if failed := _failed_check_names(con, pr):
             metadata.append(f"Failed tp checks: {', '.join(failed)}")
+    elif mode in ("steer", "handoff"):
+        if base := wt.get("base"):
+            metadata.append(f"Base: `{base}`")
+        if num and sha7:
+            metadata.append(f"PR: #{num} (head `{sha7}`)")
+        elif num:
+            metadata.append(f"PR: #{num}")
+        if mode == "handoff" and (from_agent or to_agent):
+            metadata.append(f"Agent switch: `{from_agent or 'unknown'}` -> `{to_agent or 'unknown'}`")
 
     blocks: list[tuple[str, str]] = []
     if wt.get("commits"):
@@ -532,8 +566,10 @@ def _build_handoff_snapshot(
         blocks.append(("Changed files (`git diff --stat`)", wt["diff_stat"]))
     if wt.get("status"):
         blocks.append(("Working tree (`git status --short`)", wt["status"]))
-    if mode == "unblock" and (msg := _last_agent_message_supplement(run)):
+    if mode in ("unblock", "steer", "handoff") and (msg := _last_agent_message_supplement(run)):
         blocks.append(("Last agent message", msg))
+    if mode in ("steer", "handoff") and (tools_md := _recent_tool_summary(run)):
+        blocks.append(("Recent tool calls", tools_md))
     return format_handoff_snapshot(metadata, blocks, max_chars=max_chars)
 
 
@@ -593,6 +629,7 @@ def rework(con, t, dry_run=False, log=print) -> bool:
         "UPDATE runs SET state=?, ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
         (RunState.ACTIVE, WorkspaceStatus.IN_PROGRESS, comment, handle, ts, r["id"]),
     )
+    stall.clear_state(con, r["id"])
     event(con, "rework", f"{t['key']}: PR #{pr['number']} {rv['summary'] if rv['source'] == 'check' else 'changes requested'}"
                          f" -> agent relaunched in {r['worktree_name']}", t["gid"],
           run_id=r["id"], data={"pr_number": pr["number"], "source": rv["source"] or "review", "repo": r["repo"]})
@@ -646,6 +683,7 @@ def resolve_conflict(con, t, dry_run=False, log=print) -> bool:
         "UPDATE runs SET state=?, ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
         (RunState.ACTIVE, WorkspaceStatus.IN_PROGRESS, comment, handle, ts, r["id"]),
     )
+    stall.clear_state(con, r["id"])
     # a pending dashboard approval cannot merge a conflicting head; the new head needs a fresh review + approval
     con.execute("UPDATE tickets SET approve_requested_at=NULL, approve_error=NULL WHERE gid=?", (t["gid"],))
     event(con, "conflict_rework", f"{t['key']}: PR #{pr['number']} ({(pr['head_sha'] or '')[:7]}) conflicts with "
@@ -653,6 +691,57 @@ def resolve_conflict(con, t, dry_run=False, log=print) -> bool:
     con.commit()
     log(f"conflict {t['key']} -> {r['repo']}/{r['worktree_name']} terminal={handle}")
     return True
+
+
+def build_steer_brief(t, run, instruction: str, *, con=None, pr=None) -> str:
+    tpl = (ROOT / "prompts" / "steer_brief.md").read_text()
+    gid = row_field(t, "gid")
+    orig = find_brief(ROOT, gid, row_field(t, "key") or "", row_field(t, "url")) if gid else None
+    if pr is None and con is not None and (run_id := row_field(run, "id")) is not None:
+        pr = run_pr(con, run_id)
+    handoff = _build_handoff_snapshot("steer", t, run, con=con, pr=pr)
+    for k, v in {
+        "KEY": t["key"],
+        "TITLE": t["name"],
+        "URL": t["url"],
+        "BRANCH": run["branch"] or "",
+        "BRIEF_FILE": str(orig) if orig else "(not available)",
+        "INSTRUCTION": instruction,
+    }.items():
+        tpl = tpl.replace("{{" + k + "}}", str(v))
+    return render_agent_brief(tpl, t, handoff=handoff)
+
+
+def build_handoff_brief(
+    t,
+    run,
+    note: str = "",
+    *,
+    con=None,
+    pr=None,
+    from_agent: str | None = None,
+    to_agent: str | None = None,
+) -> str:
+    tpl = (ROOT / "prompts" / "handoff_brief.md").read_text()
+    gid = row_field(t, "gid")
+    orig = find_brief(ROOT, gid, row_field(t, "key") or "", row_field(t, "url")) if gid else None
+    if pr is None and con is not None and (run_id := row_field(run, "id")) is not None:
+        pr = run_pr(con, run_id)
+    handoff = _build_handoff_snapshot(
+        "handoff", t, run, con=con, pr=pr, from_agent=from_agent, to_agent=to_agent,
+    )
+    switch_label = f" ({from_agent or 'previous'} -> {to_agent})" if to_agent else ""
+    for k, v in {
+        "KEY": t["key"],
+        "TITLE": t["name"],
+        "URL": t["url"],
+        "BRANCH": run["branch"] or "",
+        "BRIEF_FILE": str(orig) if orig else "(not available)",
+        "AGENT_SWITCH": switch_label,
+        "NOTE": note.strip() or "(no extra note)",
+    }.items():
+        tpl = tpl.replace("{{" + k + "}}", str(v))
+    return render_agent_brief(tpl, t, handoff=handoff)
 
 
 def build_unblock_brief(t, run, *, con=None, pr=None) -> str:
@@ -697,8 +786,28 @@ def unblock(con, t, dry_run=False, log=print) -> bool:
         return False
 
     comment = f"answered: {t['reply']}"[:120]
+    resume_sid = None
+    if run_block_reason(r) == BlockReason.PAUSED and r["terminal"]:
+        sess_tool, sess_id = R.session(r["terminal"])
+        if sess_id and (not sess_tool or sess_tool == resolve_run_agent_tool(r)):
+            resume_sid = sess_id
+    handle = None
+    resume_failed = False
     try:
-        handle = relaunch(con, r, brief, f"{slug(t['key'])}-unblock", ticket=t, before_relaunch=reply_still_pending)
+        if resume_sid:
+            try:
+                handle = relaunch(
+                    con, r, str(t["reply"]), f"{slug(t['key'])}-resume",
+                    ticket=t, before_relaunch=reply_still_pending, resume=resume_sid,
+                )
+            except Exception as e:  # noqa: BLE001
+                resume_failed = True
+                event(con, "error", f"{t['key']}: resume session failed, falling back to handoff: {e}", t["gid"], run_id=r["id"])
+                handle = None
+        if handle is None and (resume_sid is None or resume_failed):
+            if resume_sid is not None and not reply_still_pending():
+                return False
+            handle = relaunch(con, r, brief, f"{slug(t['key'])}-unblock", ticket=t, before_relaunch=reply_still_pending)
     except Exception as e:  # noqa: BLE001
         event(con, "error", f"{t['key']}: unblock launch failed: {e}", t["gid"])
         con.commit()
@@ -713,6 +822,7 @@ def unblock(con, t, dry_run=False, log=print) -> bool:
         "UPDATE runs SET state=?, ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
         (RunState.ACTIVE, WorkspaceStatus.IN_PROGRESS, comment, handle, now(), r["id"]),
     )
+    stall.clear_state(con, r["id"])
     con.execute("UPDATE tickets SET reply=NULL WHERE gid=?", (t["gid"],))
     event(con, "unblock", f"{t['key']}: the owner answered -> agent relaunched in {r['worktree_name']}", t["gid"],
           block_id=block_id, run_id=r["id"], data={"repo": r["repo"]})
@@ -746,8 +856,24 @@ def _fetch_milestone_head(r) -> str | None:
         run([*git, "update-ref", "-d", ref], timeout=10, check=False)
 
 
-def relaunch(con, r, brief: str, tag: str, *, ticket=None, before_relaunch=None) -> str | None:
-    """Start the agent again in a run's worktree (rework / conflict / unblock); returns the new handle.
+def resolve_run_agent_tool(r) -> str:
+    """Return the effective agent tool for a run, honoring manual agent_json over repo overrides."""
+    raw_agent = row_field(r, "agent_json")
+    is_manual = agent_fallback.is_manual_pinned_agent(raw_agent)
+    pinned = agent_fallback.parse_pinned_agent(raw_agent) if is_manual else None
+    if pinned is not None:
+        return pinned["tool"]
+    agent = R.repo_extra(r["repo"]).get("agent")
+    has_override = bool(agent and any(agent.values()))
+    if not has_override:
+        pinned = agent_fallback.parse_pinned_agent(raw_agent)
+        if pinned is not None:
+            return pinned["tool"]
+    return R.resolve(agent)["tool"]
+
+
+def relaunch(con, r, brief: str, tag: str, *, ticket=None, before_relaunch=None, resume: str | None = None) -> str | None:
+    """Start the agent again in a run's worktree (rework / conflict / unblock / steer / handoff); returns the new handle.
     An agent still running there is stopped first: two agents on one branch fight over it."""
     head = _fetch_milestone_head(r)
     if before_relaunch and not before_relaunch():
@@ -759,9 +885,11 @@ def relaunch(con, r, brief: str, tag: str, *, ticket=None, before_relaunch=None)
         branch = run([*git, "symbolic-ref", "--quiet", "HEAD"], timeout=10, check=False)
         if branch.stdout.strip() != f"refs/heads/{r['branch']}":
             raise RuntimeError("마일스톤 워크트리의 브랜치가 바뀌었어요")
-    agent = R.repo_extra(r["repo"]).get("agent")
+    raw_agent = row_field(r, "agent_json")
+    is_manual = agent_fallback.is_manual_pinned_agent(raw_agent)
+    agent = None if is_manual else R.repo_extra(r["repo"]).get("agent")
     has_override = bool(agent and any(agent.values()))
-    pinned = None if has_override else agent_fallback.parse_pinned_agent(row_field(r, "agent_json"))
+    pinned = None if has_override else agent_fallback.parse_pinned_agent(raw_agent)
     primary_tool = pinned["tool"] if pinned else R.resolve(agent)["tool"]
     sel = agent_fallback.select_agent(
         con,
@@ -778,6 +906,8 @@ def relaunch(con, r, brief: str, tag: str, *, ticket=None, before_relaunch=None)
               data={"repo": r["repo"], "earliest_reset": sel.earliest_reset, "reason": sel.reason})
         con.commit()
         return None
+    if resume and sel.switched and sel.tool != primary_tool:
+        raise RuntimeError(f"provider fallback switched {primary_tool} -> {sel.tool}; cannot resume session")
     if R.running(r["terminal"]):
         R.stop(r["terminal"])
     if head:
@@ -785,8 +915,8 @@ def relaunch(con, r, brief: str, tag: str, *, ticket=None, before_relaunch=None)
     rp = con.execute("SELECT path FROM repos WHERE name=?", (r["repo"],)).fetchone()
     launch_agent = sel.agent
     handle = R.launch(r["worktree_path"], brief, tag, repo_path=rp["path"] if rp else None,
-                      agent=launch_agent, capture_final=True, repo=r["repo"],
-                      wake_targets=("review",))
+                      agent=launch_agent, resume=resume, capture_final=True, repo=r["repo"],
+                      wake_targets=("review",), stream_events=True, split_stderr=True)
     if pinned is None and sel.from_pool and sel.agent:
         con.execute(
             "UPDATE runs SET agent_json=? WHERE id=? AND agent_json IS NULL",
