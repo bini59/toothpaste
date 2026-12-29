@@ -5,6 +5,7 @@ pub mod chat;
 pub mod clarify;
 pub mod client;
 pub mod error;
+pub mod factory;
 pub mod gardener;
 pub mod global_chat;
 pub mod inbox;
@@ -78,6 +79,7 @@ pub use chat::{
     merge_latest_thread, merge_older_thread_page, new_chat_repo_path_ok, parse_btw_command,
     parse_markdown_segments, parse_search_snippet_highlights, plan_chat_thread_sync,
     project_supports_new_chat_repo_picker, resolve_new_chat_repo, validate_draft_attachments,
+    validate_replace_draft_attachment,
 };
 pub use clarify::{
     ClarifyBlock, ClarifyOption, ClarifyQuestion, ClarifyQuestionSelection, ClarifySelectionState,
@@ -87,6 +89,17 @@ pub use clarify::{
 };
 pub use client::TpClient;
 pub use error::CoreError;
+pub use factory::{
+    FACTORY_ANIM_FRAMES, FACTORY_BOARD_SPAN, FACTORY_TILE_H, FACTORY_TILE_W, FACTORY_WALL_H,
+    FactoryBench, FactoryBenchSlot, FactoryBenchStage, FactoryCanvasBox, FactoryCrate,
+    FactoryCrateReason, FactoryCrateSlot, FactoryCrew, FactoryCrewKey, FactoryCrewSlot,
+    FactoryCrewStatus, FactoryHitArea, FactoryItem, FactoryLabel, FactoryLaneLayout,
+    FactoryLayout, FactoryLight, FactoryProjection, FactoryPt, FactoryRasterFrame, FactoryRect,
+    FactoryReleaseBoard, FactoryRepo, FactoryScene, FactorySpot, FactoryTarget, PixelColorToken,
+    PixelFamily, build_factory_scene, compute_factory_layout, compute_factory_projection,
+    factory_layout_footprints, factory_queue_at, hit_test_factory, rasterize_factory_frame,
+    repo_color_family,
+};
 pub use gardener::{
     FINDING_CATEGORIES, GardenGlobalConf, GardenInterval, GardenMode, GardenerFindingsCounts,
     GardenerFindingsResponse, GardenerFindingsUpdateResponse, GardenerOpenPr, GardenerOpenTicket,

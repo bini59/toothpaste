@@ -1,21 +1,29 @@
 use crate::chat_view::{
-    CachedAttachmentImage, ImageViewerEntry, ImageViewerModal, build_draft_images,
-    can_accept_external_paths_drop, image_format_from_mime_or_name,
+    ArtifactPreviewLoadingTarget, CachedArtifactSource, CachedAttachmentImage, CachedSvgPreview,
+    ImageViewerEntry, ImageViewerModal, SvgInlineDisplay, build_draft_images,
+    can_accept_external_paths_drop, image_format_from_mime_or_name, resolve_svg_inline_display,
 };
 use crate::clarify_card::{
     ClarifyTarget, ClarifyUiState, render_clarify_card, render_clarify_pending_card,
     resolve_global_clarify_mode,
 };
 use crate::context_menu::{
-    CodeBlockMenuContext, ConversationMenuTarget, TextInputTarget, build_chat_message_menu_items,
+    CodeBlockMenuContext, ConversationMenuTarget, TextInputTarget,
+    build_artifact_attachment_menu_items, build_chat_message_menu_items,
     build_conversation_item_menu_items, with_text_input_context_menu,
 };
+use crate::onboard_modal::render_onboard_panel;
 use crate::shell::{
-    DesktopShell, NavRoute, ProjectTab, SettingsCallback, ShellAsyncEvent, clipboard_has_image,
-    extract_chat_clipboard_attachments,
+    ArtifactPreviewMode, DesktopShell, NavRoute, ProjectTab, SettingsCallback, ShellAsyncEvent,
+    WebViewOpenOutcome, clipboard_has_image, extract_chat_clipboard_attachments,
+    plan_in_app_artifact_preview, preview_content_kind_for_artifact,
+    resolve_webview_open_outcome, validate_artifact_preview_size,
+    write_artifact_browser_preview_file,
 };
+use crate::svg_preview::{SVG_PREVIEW_MAX_INPUT_BYTES, rasterize_svg_preview};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{PillTone, format_relative_time, pill_badge, text_badge_size, text_secondary_size};
+use crate::webview_preview::{PreviewArtifactRequest, is_webview_runtime_available};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -39,16 +47,17 @@ use tokio::task::AbortHandle;
 use tp_core::{
     CHAT_BUBBLE_MAX_WIDTH_RATIO, CHAT_FALLBACK_POLL_DELAY_MS, CHAT_RECONNECT_DELAY_MS,
     COMPOSER_MAX_FILE_BYTES, ChatAttachment, ChatLiveTurn, ChatScrollAction, ChatScrollTracker,
-    ChatStreamConnection, ChatToolStatus,
-    DraftAttachment, GLOBAL_CHAT_EXAMPLES, GLOBAL_CHAT_MAX_TEXT, GlobalChatConversation,
-    GlobalChatMessage, GlobalChatMessagesResponse, GlobalChatStreamDone, GlobalChatStreamEvent,
+    ChatStreamConnection, ChatToolStatus, DraftAttachment, GLOBAL_CHAT_EXAMPLES,
+    GLOBAL_CHAT_MAX_TEXT, GlobalChatConversation, GlobalChatMessage, GlobalChatMessagesResponse,
+    GlobalChatStreamDone, GlobalChatStreamEvent, HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind,
     MarkdownSegment, ProjectDraft, RequestSlot, RequestToken, apply_done_to_global_thread,
     apply_global_stream_event_to_live_turn, archived_global_conversations, build_chat_send_files,
     canonical_draft_key, filter_archived_global_conversations, format_artifact_size,
-    infer_content_type, is_image_filename, main_global_conversation, parse_clarify_blocks,
-    parse_clarify_blocks_with_streaming, parse_global_chat_file_params, parse_markdown_segments,
-    parse_project_draft_blocks, resolve_global_draft, summarize_project_draft,
-    upsert_global_conversation, validate_draft_attachments,
+    html_artifact_kind, infer_content_type, is_html_artifact_attachment, is_image_filename,
+    main_global_conversation, parse_clarify_blocks, parse_clarify_blocks_with_streaming,
+    parse_global_chat_file_params, parse_markdown_segments, parse_project_draft_blocks,
+    resolve_global_draft, summarize_project_draft, upsert_global_conversation,
+    validate_draft_attachments, validate_replace_draft_attachment,
 };
 
 const GLOBAL_CHAT_IDLE_POLL_MS: u64 = 10_000;
@@ -100,9 +109,16 @@ pub struct GlobalChatViewState {
     pub draft_attachments: Vec<DraftAttachment>,
     pub draft_images: Vec<Option<Arc<Image>>>,
     pub cached_images: HashMap<String, CachedAttachmentImage>,
+    pub cached_artifacts: HashMap<String, CachedArtifactSource>,
+    pub cached_svg_previews: HashMap<String, CachedSvgPreview>,
+    pub expanded_artifact_code: HashSet<String>,
+    pub artifact_preview: RequestSlot<(String, ArtifactPreviewLoadingTarget)>,
     pub image_viewer: Option<ImageViewerModal>,
     pub attachment_notice: Option<String>,
 
+    pub draft_panel_open: bool,
+    pub last_auto_opened_draft_key: String,
+    pub pending_auto_open_draft: Option<ProjectDraft>,
     pub saved_project_banner: Option<(String, String)>,
     pub timeline_scroll: ScrollHandle,
     pub scroll_tracker: ChatScrollTracker,
@@ -142,8 +158,15 @@ impl Default for GlobalChatViewState {
             draft_attachments: Vec::new(),
             draft_images: Vec::new(),
             cached_images: HashMap::new(),
+            cached_artifacts: HashMap::new(),
+            cached_svg_previews: HashMap::new(),
+            expanded_artifact_code: HashSet::new(),
+            artifact_preview: RequestSlot::default(),
             image_viewer: None,
             attachment_notice: None,
+            draft_panel_open: false,
+            last_auto_opened_draft_key: String::new(),
+            pending_auto_open_draft: None,
             saved_project_banner: None,
             timeline_scroll: ScrollHandle::new(),
             scroll_tracker: ChatScrollTracker::new(),
@@ -199,6 +222,7 @@ impl GlobalChatViewState {
             self.conversations = upsert_global_conversation(&self.conversations, chat_copy);
         }
         self.clarify_ui.clear_custom_inputs();
+        self.record_auto_open_draft_if_new();
         let msg_count = self.thread.as_ref().map_or(0, |t| t.messages.len());
         let (offset_y, max_offset_y) = self.timeline_scroll_metrics();
         let scroll_action = self
@@ -248,6 +272,24 @@ impl GlobalChatViewState {
             && self.pending_user_text.is_none()
     }
 
+    pub fn image_attach_disabled_reason(&self) -> Option<&'static str> {
+        if self.is_viewing_archive() {
+            return Some("이전 대화 아카이브는 읽기 전용이에요");
+        }
+        if self.resetting {
+            return Some("새 주제로 전환하는 중에는 첨부할 수 없어요");
+        }
+        if self.sending
+            || self.is_busy()
+            || self.live_turn.is_some()
+            || self.stopping
+            || self.pending_user_text.is_some()
+        {
+            return Some("에이전트가 응답하는 중에는 첨부할 수 없어요");
+        }
+        None
+    }
+
     pub fn can_accept_file_drop(&self) -> bool {
         self.can_send() && self.image_viewer.is_none() && !self.archive_modal_open
     }
@@ -285,6 +327,78 @@ impl GlobalChatViewState {
     pub fn active_draft(&self) -> Option<ProjectDraft> {
         let thread = self.active_thread()?;
         resolve_global_draft(thread.draft.as_ref(), &thread.messages)
+    }
+
+    pub fn record_auto_open_draft_if_new(&mut self) -> bool {
+        if self.is_viewing_archive() {
+            return false;
+        }
+        let draft = self.active_draft();
+        let draft_key = canonical_draft_key(draft.as_ref());
+        if should_auto_open_draft_panel(
+            false,
+            draft.is_some(),
+            &draft_key,
+            &self.last_auto_opened_draft_key,
+        ) {
+            self.last_auto_opened_draft_key = draft_key;
+            self.pending_auto_open_draft = draft;
+            return true;
+        }
+        false
+    }
+
+    pub fn close_draft_panel_for_navigation(&mut self) {
+        self.draft_panel_open = false;
+        self.pending_auto_open_draft = None;
+    }
+
+    pub fn reset_draft_panel_tracking(&mut self) {
+        self.draft_panel_open = false;
+        self.pending_auto_open_draft = None;
+        self.last_auto_opened_draft_key.clear();
+    }
+
+    pub fn begin_artifact_preview_request(
+        &mut self,
+        url: &str,
+        target: ArtifactPreviewLoadingTarget,
+    ) -> RequestToken {
+        self.artifact_preview.begin_with((url.to_string(), target))
+    }
+
+    pub fn invalidate_artifact_preview_requests(&mut self) {
+        self.artifact_preview.invalidate();
+    }
+
+    pub fn is_artifact_preview_request_current(
+        &self,
+        active_profile_id: Option<&str>,
+        expected_profile_id: &str,
+        expected_conversation_id: Option<&str>,
+        req_token: RequestToken,
+    ) -> bool {
+        active_profile_id == Some(expected_profile_id)
+            && self.selected_id.as_deref() == expected_conversation_id
+            && self.artifact_preview.is_current(req_token)
+    }
+
+    pub fn finish_artifact_preview_request(&mut self, req_token: RequestToken) {
+        let _ = self.artifact_preview.finish(req_token);
+    }
+
+    pub fn is_artifact_preview_loading(
+        &self,
+        url: &str,
+        target: Option<ArtifactPreviewLoadingTarget>,
+    ) -> bool {
+        match (self.artifact_preview.in_flight(), target) {
+            (Some((in_flight_url, in_flight_target)), Some(expected_target)) => {
+                in_flight_url == url && *in_flight_target == expected_target
+            }
+            (Some((in_flight_url, _)), None) => in_flight_url == url,
+            (None, _) => false,
+        }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -337,8 +451,13 @@ impl GlobalChatViewState {
         self.expanded_draft_json.clear();
         self.clear_draft_attachments();
         self.cached_images.clear();
+        self.cached_artifacts.clear();
+        self.cached_svg_previews.clear();
+        self.expanded_artifact_code.clear();
+        self.invalidate_artifact_preview_requests();
         self.image_viewer = None;
         self.attachment_notice = None;
+        self.reset_draft_panel_tracking();
         self.saved_project_banner = None;
         self.clarify_ui.reset();
         let action = self.scroll_tracker.reset();
@@ -401,7 +520,10 @@ impl DesktopShell {
                 self.global_chat_state.renaming_id = None;
                 self.global_chat_state.confirm_delete_id = None;
                 self.global_chat_state.expanded_draft_json.clear();
+                self.global_chat_state.expanded_artifact_code.clear();
+                self.global_chat_state.invalidate_artifact_preview_requests();
                 self.global_chat_state.clarify_ui.reset();
+                self.global_chat_state.close_draft_panel_for_navigation();
                 self.global_chat_state.saved_project_banner = None;
                 let scroll_action = self
                     .global_chat_state
@@ -572,9 +694,13 @@ impl DesktopShell {
         self.global_chat_state.stopping = false;
         self.global_chat_state.renaming_id = None;
         self.global_chat_state.confirm_delete_id = None;
+        self.global_chat_state.image_viewer = None;
         self.global_chat_state.saved_project_banner = None;
         self.global_chat_state.expanded_draft_json.clear();
+        self.global_chat_state.expanded_artifact_code.clear();
+        self.global_chat_state.invalidate_artifact_preview_requests();
         self.global_chat_state.clarify_ui.reset();
+        self.global_chat_state.close_draft_panel_for_navigation();
         let scroll_action = self
             .global_chat_state
             .scroll_tracker
@@ -610,6 +736,7 @@ impl DesktopShell {
             self.global_chat_state.thread_error = None;
             self.global_chat_state.live_turn = None;
             self.global_chat_state.clear_pending_user_turn();
+            self.global_chat_state.image_viewer = None;
             self.global_chat_state.clarify_ui.reset();
             let scroll_action = self.global_chat_state.scroll_tracker.reset();
             self.global_chat_state
@@ -699,6 +826,7 @@ impl DesktopShell {
                                 );
                             this.global_chat_state
                                 .apply_timeline_scroll_action(scroll_action);
+                            this.global_chat_state.record_auto_open_draft_if_new();
                             this.ensure_global_chat_attachment_images(cx);
 
                             if !is_busy {
@@ -807,6 +935,15 @@ impl DesktopShell {
                             );
                             this.global_chat_state.expanded_draft_json.clear();
                             this.global_chat_state.clarify_ui.reset();
+                            this.global_chat_state.reset_draft_panel_tracking();
+                            if this
+                                .onboard_modal
+                                .as_ref()
+                                .is_some_and(|m| m.origin_global_chat)
+                                && let Some(mut modal) = this.onboard_modal.take()
+                            {
+                                modal.abort_clone_polling();
+                            }
                             this.global_chat_state.saved_project_banner = None;
                             this.global_chat_state.reset_notice = Some(
                                 "새 주제로 전환했어요. 이전 대화는 위쪽 타임라인에 그대로 남아 있어요."
@@ -1289,6 +1426,104 @@ impl DesktopShell {
         cx.notify();
     }
 
+    pub(crate) fn append_global_chat_draft_attachment_checked(
+        &mut self,
+        draft: DraftAttachment,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let current_sizes: Vec<u64> = self
+            .global_chat_state
+            .draft_attachments
+            .iter()
+            .map(|d| d.bytes.len() as u64)
+            .collect();
+        validate_draft_attachments(&current_sizes, &[(draft.name.as_str(), draft.bytes.len() as u64)])?;
+        self.global_chat_state.action_error = None;
+        let new_images = build_draft_images(std::slice::from_ref(&draft));
+        self.global_chat_state.draft_attachments.push(draft);
+        self.global_chat_state.draft_images.extend(new_images);
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn replace_global_chat_draft_attachment_checked(
+        &mut self,
+        draft_idx: usize,
+        draft: DraftAttachment,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let current_sizes: Vec<u64> = self
+            .global_chat_state
+            .draft_attachments
+            .iter()
+            .map(|d| d.bytes.len() as u64)
+            .collect();
+        validate_replace_draft_attachment(
+            &current_sizes,
+            draft_idx,
+            draft.name.as_str(),
+            draft.bytes.len() as u64,
+        )?;
+        self.global_chat_state.action_error = None;
+        let preview = build_draft_images(std::slice::from_ref(&draft))
+            .into_iter()
+            .next()
+            .flatten();
+        self.global_chat_state.draft_attachments[draft_idx] = draft;
+        if draft_idx < self.global_chat_state.draft_images.len() {
+            self.global_chat_state.draft_images[draft_idx] = preview;
+        } else {
+            self.global_chat_state.draft_images =
+                build_draft_images(&self.global_chat_state.draft_attachments);
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn open_global_chat_draft_image_viewer(
+        &mut self,
+        target_draft_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut items = Vec::new();
+        let mut draft_indices = Vec::new();
+        let mut target_viewer_idx = 0usize;
+        for (idx, draft) in self.global_chat_state.draft_attachments.iter().enumerate() {
+            if !draft.is_image {
+                continue;
+            }
+            let Some(image) = self
+                .global_chat_state
+                .draft_images
+                .get(idx)
+                .and_then(|o| o.clone())
+            else {
+                continue;
+            };
+            if idx == target_draft_idx {
+                target_viewer_idx = items.len();
+            }
+            draft_indices.push(idx);
+            items.push(ImageViewerEntry::new(
+                format!("draft://global/{idx}"),
+                draft.name.clone(),
+                image,
+                draft.bytes.clone(),
+            ));
+        }
+        if !items.is_empty() {
+            self.global_chat_state.image_viewer = Some(ImageViewerModal::new_draft_editor(
+                items,
+                target_viewer_idx,
+                draft_indices,
+            ));
+            self.clear_image_viewer_text_input(window, cx);
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn remove_global_chat_draft_attachment(
         &mut self,
         idx: usize,
@@ -1307,22 +1542,495 @@ impl DesktopShell {
         let Some(thread) = self.global_chat_state.active_thread() else {
             return;
         };
-        let mut to_fetch: Vec<(String, String, String)> = Vec::new();
+        let mut to_fetch_images: Vec<(String, String, String)> = Vec::new();
+        let mut to_fetch_svgs: Vec<(String, u64)> = Vec::new();
         for msg in &thread.messages {
             for att in &msg.attachments {
                 if att.image
                     && !self.global_chat_state.cached_images.contains_key(&att.url)
                 {
-                    to_fetch.push((
+                    to_fetch_images.push((
                         att.url.clone(),
                         att.name.clone(),
                         att.content_type.clone(),
                     ));
+                } else if !att.image
+                    && html_artifact_kind(att) == Some(HtmlArtifactKind::Svg)
+                    && !self
+                        .global_chat_state
+                        .cached_svg_previews
+                        .contains_key(&att.url)
+                {
+                    to_fetch_svgs.push((att.url.clone(), att.size));
                 }
             }
         }
-        for (url, name, content_type) in to_fetch {
+        for (url, name, content_type) in to_fetch_images {
             self.fetch_global_chat_image_attachment(url, name, content_type, cx);
+        }
+        for (url, size) in to_fetch_svgs {
+            self.fetch_global_chat_svg_preview(url, size, cx);
+        }
+    }
+
+    pub(crate) fn fetch_global_chat_svg_preview(
+        &mut self,
+        url: String,
+        advertised_size: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if advertised_size > SVG_PREVIEW_MAX_INPUT_BYTES as u64 {
+            self.global_chat_state.cached_svg_previews.insert(
+                url,
+                CachedSvgPreview::Fallback(format!(
+                    "SVG 파일이 인라인 미리보기 크기 제한({SVG_PREVIEW_MAX_INPUT_BYTES}B)을 초과했어요"
+                )),
+            );
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.global_chat_state
+            .cached_svg_previews
+            .insert(url.clone(), CachedSvgPreview::Loading);
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let outcome = match client
+                .fetch_attachment_bytes(&url, SVG_PREVIEW_MAX_INPUT_BYTES)
+                .await
+            {
+                Ok(bytes) => {
+                    let source = Some(String::from_utf8_lossy(&bytes).into_owned());
+                    let result = tokio::task::spawn_blocking(move || rasterize_svg_preview(&bytes))
+                        .await
+                        .unwrap_or_else(|err| Err(format!("SVG 렌더 작업 실패: {err}")));
+                    (source, result)
+                }
+                Err(err) => (None, Err(err.to_string())),
+            };
+            let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(
+                Box::new(move |this, cx| {
+                    if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                        return;
+                    }
+                    let (source, result) = outcome;
+                    if result.is_ok()
+                        && let Some(src) = source
+                        && !matches!(
+                            this.global_chat_state.cached_artifacts.get(&url),
+                            Some(CachedArtifactSource::Ready(_))
+                        )
+                    {
+                        this.global_chat_state
+                            .cached_artifacts
+                            .insert(url.clone(), CachedArtifactSource::Ready(src));
+                    }
+                    match result {
+                        Ok(rasterized) => {
+                            let image = Arc::new(Image::from_bytes(
+                                gpui_kit::ImageFormat::Png,
+                                rasterized.png_bytes,
+                            ));
+                            this.global_chat_state.cached_svg_previews.insert(
+                                url,
+                                CachedSvgPreview::Ready {
+                                    image,
+                                    width: rasterized.width,
+                                    height: rasterized.height,
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            this.global_chat_state
+                                .cached_svg_previews
+                                .insert(url, CachedSvgPreview::Fallback(err));
+                        }
+                    }
+                    let (offset_y, max_offset_y) = this.global_chat_state.timeline_scroll_metrics();
+                    let scroll_action = this
+                        .global_chat_state
+                        .scroll_tracker
+                        .on_content_resized(offset_y, max_offset_y);
+                    this.global_chat_state
+                        .apply_timeline_scroll_action(scroll_action);
+                    cx.notify();
+                }),
+            )));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_global_chat_artifact_code(
+        &mut self,
+        url: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.global_chat_state.expanded_artifact_code.remove(&url) {
+            cx.notify();
+            return;
+        }
+        self.global_chat_state
+            .expanded_artifact_code
+            .insert(url.clone());
+        if !matches!(
+            self.global_chat_state.cached_artifacts.get(&url),
+            Some(CachedArtifactSource::Ready(_) | CachedArtifactSource::Loading)
+        ) {
+            let Ok((profile_id, client)) = self.active_client() else {
+                cx.notify();
+                return;
+            };
+            self.global_chat_state
+                .cached_artifacts
+                .insert(url.clone(), CachedArtifactSource::Loading);
+            let tx = self.event_tx.clone();
+            self.runtime.spawn(async move {
+                let result = client
+                    .fetch_attachment_bytes(&url, HTML_ARTIFACT_MAX_BYTES as usize)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(
+                    Box::new(move |this, cx| {
+                        if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                            return;
+                        }
+                        match result {
+                            Ok(src) => {
+                                this.global_chat_state
+                                    .cached_artifacts
+                                    .insert(url, CachedArtifactSource::Ready(src));
+                            }
+                            Err(err) => {
+                                this.global_chat_state
+                                    .cached_artifacts
+                                    .insert(url, CachedArtifactSource::Error(err));
+                            }
+                        }
+                        cx.notify();
+                    }),
+                )));
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_global_chat_artifact_full_view(
+        &mut self,
+        url: String,
+        name: String,
+        kind: HtmlArtifactKind,
+        advertised_size: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = validate_artifact_preview_size(advertised_size) {
+            self.global_chat_state.action_error = Some(err);
+            cx.notify();
+            return;
+        }
+        match plan_in_app_artifact_preview(is_webview_runtime_available()) {
+            Ok(plan) => {
+                self.start_global_chat_artifact_preview(
+                    url,
+                    name,
+                    kind,
+                    advertised_size,
+                    plan.mode,
+                    ArtifactPreviewLoadingTarget::InAppWebView,
+                    plan.fallback_notice,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.global_chat_state.action_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn preview_global_chat_artifact_in_browser(
+        &mut self,
+        url: String,
+        name: String,
+        kind: HtmlArtifactKind,
+        advertised_size: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_global_chat_artifact_preview(
+            url,
+            name,
+            kind,
+            advertised_size,
+            ArtifactPreviewMode::ExternalBrowser,
+            ArtifactPreviewLoadingTarget::ExternalBrowser,
+            None,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_global_chat_artifact_preview(
+        &mut self,
+        url: String,
+        name: String,
+        kind: HtmlArtifactKind,
+        advertised_size: u64,
+        mode: ArtifactPreviewMode,
+        loading_target: ArtifactPreviewLoadingTarget,
+        fallback_notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = validate_artifact_preview_size(advertised_size) {
+            self.global_chat_state.action_error = Some(err);
+            cx.notify();
+            return;
+        }
+        let cached_src = match self.global_chat_state.cached_artifacts.get(&url) {
+            Some(CachedArtifactSource::Ready(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let conversation_id = self.global_chat_state.selected_id.clone();
+        let req_seq = self
+            .global_chat_state
+            .begin_artifact_preview_request(&url, loading_target);
+        self.webview_preview.cancel_pending_open();
+        self.global_chat_state.action_error = None;
+
+        if let Some(source) = cached_src {
+            match mode {
+                ArtifactPreviewMode::InAppWebView => {
+                    self.open_loaded_global_artifact_in_webview(
+                        profile_id,
+                        conversation_id,
+                        req_seq,
+                        name,
+                        kind,
+                        source,
+                        cx,
+                    );
+                }
+                ArtifactPreviewMode::ExternalBrowser => {
+                    self.spawn_global_artifact_browser_preview_file(
+                        profile_id,
+                        conversation_id,
+                        req_seq,
+                        name,
+                        kind,
+                        source,
+                        fallback_notice,
+                    );
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_attachment_bytes(&url, HTML_ARTIFACT_MAX_BYTES as usize)
+                .await
+                .map_err(|e| e.to_string())
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(
+                Box::new(move |this, cx| {
+                    if !this.global_chat_state.is_artifact_preview_request_current(
+                        this.active_profile_id.as_deref(),
+                        &profile_id,
+                        conversation_id.as_deref(),
+                        req_seq,
+                    ) {
+                        return;
+                    }
+                    match result {
+                        Ok(source) => {
+                            if !matches!(
+                                this.global_chat_state.cached_artifacts.get(&url),
+                                Some(CachedArtifactSource::Ready(_))
+                            ) {
+                                this.global_chat_state
+                                    .cached_artifacts
+                                    .insert(url, CachedArtifactSource::Ready(source.clone()));
+                            }
+                            match mode {
+                                ArtifactPreviewMode::InAppWebView => {
+                                    this.open_loaded_global_artifact_in_webview(
+                                        profile_id,
+                                        conversation_id,
+                                        req_seq,
+                                        name,
+                                        kind,
+                                        source,
+                                        cx,
+                                    );
+                                }
+                                ArtifactPreviewMode::ExternalBrowser => {
+                                    this.spawn_global_artifact_browser_preview_file(
+                                        profile_id,
+                                        conversation_id,
+                                        req_seq,
+                                        name,
+                                        kind,
+                                        source,
+                                        fallback_notice,
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            this.global_chat_state
+                                .finish_artifact_preview_request(req_seq);
+                            this.global_chat_state.action_error =
+                                Some(format!("아티팩트 불러오기 실패: {err}"));
+                            cx.notify();
+                        }
+                    }
+                }),
+            )));
+        });
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_loaded_global_artifact_in_webview(
+        &mut self,
+        profile_id: String,
+        conversation_id: Option<String>,
+        req_seq: RequestToken,
+        name: String,
+        kind: HtmlArtifactKind,
+        source: String,
+        cx: &mut Context<Self>,
+    ) {
+        let request = PreviewArtifactRequest {
+            filename: name.clone(),
+            content: source.clone(),
+            kind: preview_content_kind_for_artifact(kind),
+        };
+        let open_task = self.webview_preview.open_or_update(request, cx);
+        cx.spawn(async move |this, cx| {
+            let open_res = open_task.await;
+            let _ = this.update(cx, |shell, cx| {
+                if !shell.global_chat_state.is_artifact_preview_request_current(
+                    shell.active_profile_id.as_deref(),
+                    &profile_id,
+                    conversation_id.as_deref(),
+                    req_seq,
+                ) {
+                    return;
+                }
+                match resolve_webview_open_outcome(open_res) {
+                    WebViewOpenOutcome::Opened => {
+                        shell
+                            .global_chat_state
+                            .finish_artifact_preview_request(req_seq);
+                        cx.notify();
+                    }
+                    WebViewOpenOutcome::FallbackToExternalBrowser { notice } => {
+                        shell.spawn_global_artifact_browser_preview_file(
+                            profile_id,
+                            conversation_id,
+                            req_seq,
+                            name,
+                            kind,
+                            source,
+                            Some(notice),
+                        );
+                    }
+                    WebViewOpenOutcome::Failed(err) => {
+                        shell
+                            .global_chat_state
+                            .finish_artifact_preview_request(req_seq);
+                        shell.global_chat_state.action_error = Some(err);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_global_artifact_browser_preview_file(
+        &self,
+        profile_id: String,
+        conversation_id: Option<String>,
+        req_seq: RequestToken,
+        name: String,
+        kind: HtmlArtifactKind,
+        source: String,
+        fallback_notice: Option<String>,
+    ) {
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = write_artifact_browser_preview_file(&name, &source, kind);
+            let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(
+                Box::new(move |this, cx| {
+                    if !this.global_chat_state.is_artifact_preview_request_current(
+                        this.active_profile_id.as_deref(),
+                        &profile_id,
+                        conversation_id.as_deref(),
+                        req_seq,
+                    ) {
+                        return;
+                    }
+                    this.global_chat_state
+                        .finish_artifact_preview_request(req_seq);
+                    match result {
+                        Ok(path) => {
+                            if let Some(notice) = fallback_notice {
+                                this.global_chat_state.attachment_notice = Some(notice);
+                            }
+                            cx.open_with_system(&path);
+                        }
+                        Err(err) => {
+                            this.global_chat_state.action_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                }),
+            )));
+        });
+    }
+
+    pub(crate) fn open_global_chat_draft_panel(
+        &mut self,
+        draft: ProjectDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = canonical_draft_key(Some(&draft));
+        if !key.is_empty() {
+            self.global_chat_state.last_auto_opened_draft_key = key;
+        }
+        self.global_chat_state.pending_auto_open_draft = None;
+        self.global_chat_state.draft_panel_open = true;
+        self.open_onboard_modal_with_draft(draft, window, cx);
+    }
+
+    pub(crate) fn toggle_global_chat_draft_panel(
+        &mut self,
+        draft: ProjectDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.global_chat_state.draft_panel_open {
+            self.global_chat_state.draft_panel_open = false;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        } else if self
+            .onboard_modal
+            .as_ref()
+            .is_some_and(|m| m.origin_global_chat)
+        {
+            self.global_chat_state.draft_panel_open = true;
+            cx.notify();
+        } else {
+            self.open_global_chat_draft_panel(draft, window, cx);
         }
     }
 
@@ -1409,6 +2117,7 @@ impl DesktopShell {
         }
         if !items.is_empty() {
             self.global_chat_state.image_viewer = Some(ImageViewerModal::new(items, target_idx));
+            self.clear_image_viewer_text_input(window, cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -1726,6 +2435,7 @@ pub fn render_global_chat_view(
     shell: &DesktopShell,
     composer_input: &Entity<TextareaState>,
     rename_input: &Entity<InputState>,
+    window: &mut Window,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let theme = TpTheme::global(cx).clone();
@@ -1923,18 +2633,45 @@ pub fn render_global_chat_view(
             );
         }
     }
+    if !is_archive
+        && state.pending_auto_open_draft.is_some()
+        && state.image_viewer.is_none()
+    {
+        let shell_weak = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = shell_weak.update(cx, |this, cx| {
+                if !this.global_chat_state.is_viewing_archive()
+                    && this.global_chat_state.image_viewer.is_none()
+                    && let Some(draft) = this.global_chat_state.pending_auto_open_draft.take()
+                {
+                    this.open_global_chat_draft_panel(draft, window, cx);
+                }
+            });
+        });
+    }
+
+    let show_draft_panel = !is_archive
+        && active_draft.is_some()
+        && state.draft_panel_open
+        && shell
+            .onboard_modal
+            .as_ref()
+            .is_some_and(|m| m.origin_global_chat);
+
     if let Some(draft) = active_draft.clone() {
         let draft_for_btn = draft;
-        header_actions = header_actions.child(
-            Button::new("global-chat-open-draft")
-                .primary()
-                .small()
-                .icon(IconName::Plus)
-                .label("초안으로 프로젝트 생성")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_onboard_modal_with_draft(draft_for_btn.clone(), window, cx);
-                })),
-        );
+        let btn = Button::new("global-chat-open-draft")
+            .small()
+            .icon(IconName::Plus)
+            .label("프로젝트 초안")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_global_chat_draft_panel(draft_for_btn.clone(), window, cx);
+            }));
+        header_actions = header_actions.child(if show_draft_panel {
+            btn.primary()
+        } else {
+            btn.secondary()
+        });
     }
     header = header.child(header_actions);
 
@@ -2377,11 +3114,21 @@ pub fn render_global_chat_view(
                         .py_1()
                         .when_some(thumb, |chip, image| {
                             chip.child(
-                                img(image)
-                                    .w(px(36.0))
-                                    .h(px(36.0))
+                                div()
+                                    .id(("global-chat-draft-thumb", idx))
+                                    .cursor_pointer()
                                     .rounded_md()
-                                    .object_fit(ObjectFit::Cover),
+                                    .overflow_hidden()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_global_chat_draft_image_viewer(idx, window, cx);
+                                    }))
+                                    .child(
+                                        img(image)
+                                            .w(px(36.0))
+                                            .h(px(36.0))
+                                            .rounded_md()
+                                            .object_fit(ObjectFit::Cover),
+                                    ),
                             )
                         })
                         .child(
@@ -2524,6 +3271,21 @@ pub fn render_global_chat_view(
     };
 
     main_col = main_col.child(footer);
+
+    if show_draft_panel
+        && let Some(modal) = shell.onboard_modal.as_ref()
+    {
+        return h_flex()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(main_col)
+            .child(render_onboard_panel(shell, modal, window, cx))
+            .into_any_element();
+    }
 
     main_col.into_any_element()
 }
@@ -2902,24 +3664,254 @@ fn render_empty_state(is_archive: bool, theme: &TpTheme, cx: &mut Context<Deskto
         .into_any_element()
 }
 
+#[derive(Debug, Default)]
+struct ClassifiedGlobalAttachments<'a> {
+    images: Vec<&'a ChatAttachment>,
+    svg_inline: Vec<&'a ChatAttachment>,
+    artifact_cards: Vec<&'a ChatAttachment>,
+    other_files: Vec<&'a ChatAttachment>,
+}
+
+fn classify_global_message_attachments<'a>(
+    attachments: &'a [ChatAttachment],
+    cached_svg_previews: &HashMap<String, CachedSvgPreview>,
+) -> ClassifiedGlobalAttachments<'a> {
+    let mut out = ClassifiedGlobalAttachments::default();
+    for att in attachments {
+        if att.image {
+            out.images.push(att);
+        } else if is_html_artifact_attachment(att) {
+            if html_artifact_kind(att) == Some(HtmlArtifactKind::Svg)
+                && resolve_svg_inline_display(cached_svg_previews.get(&att.url))
+                    != SvgInlineDisplay::FallbackCard
+            {
+                out.svg_inline.push(att);
+            } else {
+                out.artifact_cards.push(att);
+            }
+        } else {
+            out.other_files.push(att);
+        }
+    }
+    out
+}
+
+fn should_auto_open_draft_panel(
+    is_archive: bool,
+    has_draft: bool,
+    draft_key: &str,
+    last_auto_opened_key: &str,
+) -> bool {
+    !is_archive && has_draft && !draft_key.is_empty() && draft_key != last_auto_opened_key
+}
+
+fn render_global_html_artifact_card(
+    id_key: usize,
+    att: &ChatAttachment,
+    kind: HtmlArtifactKind,
+    state: &GlobalChatViewState,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = theme.palette;
+    let expanded = state.expanded_artifact_code.contains(&att.url);
+    let cached = state.cached_artifacts.get(&att.url);
+    let is_in_app_loading = state.is_artifact_preview_loading(
+        &att.url,
+        Some(ArtifactPreviewLoadingTarget::InAppWebView),
+    );
+    let is_browser_loading = state.is_artifact_preview_loading(
+        &att.url,
+        Some(ArtifactPreviewLoadingTarget::ExternalBrowser),
+    );
+
+    let url_toggle = att.url.clone();
+    let url_dl = att.url.clone();
+    let name_dl = att.name.clone();
+    let url_browser = att.url.clone();
+    let name_browser = att.name.clone();
+    let url_preview = att.url.clone();
+    let name_preview = att.name.clone();
+    let att_size = att.size;
+    let ctx_url = att.url.clone();
+    let ctx_name = att.name.clone();
+    let svg_ready = kind == HtmlArtifactKind::Svg
+        && matches!(
+            state.cached_svg_previews.get(&att.url),
+            Some(CachedSvgPreview::Ready { .. })
+        );
+
+    v_flex()
+        .w_full()
+        .rounded_lg()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .overflow_hidden()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.open_context_menu(
+                    ev.position,
+                    build_artifact_attachment_menu_items(
+                        &ctx_url, &ctx_name, kind, att_size, svg_ready,
+                    ),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(palette.border)
+                .bg(palette.grey.s50)
+                .px_3()
+                .py_2()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .truncate()
+                                .child(att.name.clone()),
+                        )
+                        .child(pill_badge(kind.badge(), PillTone::Info, &palette, None))
+                        .child(
+                            div()
+                                .text_size(rems(0.7))
+                                .text_color(palette.text_muted)
+                                .child(format_artifact_size(att.size)),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new(("gchat-artifact-code-toggle", id_key))
+                                .secondary()
+                                .label(if expanded { "코드 숨기기" } else { "코드 보기" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_global_chat_artifact_code(url_toggle.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("gchat-artifact-download", id_key))
+                                .secondary()
+                                .label("다운로드")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.download_global_chat_attachment(
+                                        url_dl.clone(),
+                                        name_dl.clone(),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(("gchat-artifact-open-browser", id_key))
+                                .secondary()
+                                .icon(IconName::ExternalLink)
+                                .loading(is_browser_loading)
+                                .label(if is_browser_loading {
+                                    "여는 중…"
+                                } else {
+                                    "브라우저에서 열기"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.preview_global_chat_artifact_in_browser(
+                                        url_browser.clone(),
+                                        name_browser.clone(),
+                                        kind,
+                                        att_size,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(("gchat-artifact-preview", id_key))
+                                .primary()
+                                .loading(is_in_app_loading)
+                                .label(if is_in_app_loading {
+                                    "여는 중…"
+                                } else {
+                                    "미리보기"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_global_chat_artifact_full_view(
+                                        url_preview.clone(),
+                                        name_preview.clone(),
+                                        kind,
+                                        att_size,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                ),
+        )
+        .when(expanded, |col| {
+            let body: AnyElement = match cached {
+                Some(CachedArtifactSource::Ready(source)) => div()
+                    .id(("gchat-artifact-code-body", id_key))
+                    .max_h(rems(20.0))
+                    .overflow_y_scrollbar()
+                    .bg(palette.background)
+                    .p_3()
+                    .font_family(theme.typography.mono_family.clone())
+                    .text_size(theme.typography.mono)
+                    .text_color(palette.text_main)
+                    .child(source.clone())
+                    .into_any_element(),
+                Some(CachedArtifactSource::Error(err)) => div()
+                    .bg(palette.danger.s50)
+                    .p_3()
+                    .text_xs()
+                    .text_color(palette.danger.s700)
+                    .child(format!("소스 불러오기 실패: {err}"))
+                    .into_any_element(),
+                _ => div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child("소스 불러오는 중…")
+                    .into_any_element(),
+            };
+            col.child(body)
+        })
+        .into_any_element()
+}
+
 fn render_global_message_attachments(
     msg_idx: usize,
     attachments: &[ChatAttachment],
     state: &GlobalChatViewState,
-    palette: &TpPalette,
+    theme: &TpTheme,
     is_user_bubble: bool,
     cx: &mut Context<DesktopShell>,
 ) -> Option<AnyElement> {
     if attachments.is_empty() {
         return None;
     }
-    let image_atts: Vec<&ChatAttachment> = attachments.iter().filter(|a| a.image).collect();
-    let other_atts: Vec<&ChatAttachment> = attachments.iter().filter(|a| !a.image).collect();
+    let palette = &theme.palette;
+    let classified = classify_global_message_attachments(attachments, &state.cached_svg_previews);
     let mut wrap = v_flex().gap_2().pt_1();
 
-    if !image_atts.is_empty() {
+    if !classified.images.is_empty() {
         let mut img_row = h_flex().flex_wrap().items_start().gap_2();
-        for (img_idx, att) in image_atts.iter().enumerate() {
+        for (img_idx, att) in classified.images.iter().enumerate() {
             let att_url = att.url.clone();
             let att_name = att.name.clone();
             let id_key = msg_idx * 1000 + img_idx;
@@ -3005,9 +3997,158 @@ fn render_global_message_attachments(
         wrap = wrap.child(img_row);
     }
 
-    if !other_atts.is_empty() {
+    if !classified.svg_inline.is_empty() {
+        let mut svg_row = h_flex().flex_wrap().items_start().gap_2();
+        for (svg_idx, att) in classified.svg_inline.iter().enumerate() {
+            let att_url = att.url.clone();
+            let att_name = att.name.clone();
+            let open_size = att.size;
+            let cached = state.cached_svg_previews.get(&att.url);
+            let id_key = msg_idx * 1000 + svg_idx;
+            let tile: AnyElement = match cached {
+                Some(CachedSvgPreview::Ready { image, .. }) => {
+                    let open_url = att_url.clone();
+                    let open_name = att_name.clone();
+                    let ctx_url = att_url.clone();
+                    let ctx_name = att_name.clone();
+                    let is_preview_loading = state.is_artifact_preview_loading(&att.url, None);
+                    v_flex()
+                        .id(("global-chat-svg-thumb", id_key))
+                        .cursor_pointer()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.background)
+                        .overflow_hidden()
+                        .hover(|s| s.border_color(palette.primary))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                this.open_context_menu(
+                                    ev.position,
+                                    build_artifact_attachment_menu_items(
+                                        &ctx_url,
+                                        &ctx_name,
+                                        HtmlArtifactKind::Svg,
+                                        open_size,
+                                        true,
+                                    ),
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_global_chat_artifact_full_view(
+                                open_url.clone(),
+                                open_name.clone(),
+                                HtmlArtifactKind::Svg,
+                                open_size,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(hsla(0.0, 0.0, 1.0, 1.0))
+                                .p_2()
+                                .child(
+                                    img(image.clone())
+                                        .h(px(140.0))
+                                        .max_w(px(260.0))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .border_t_1()
+                                .border_color(palette.border)
+                                .px_2()
+                                .py_1()
+                                .max_w(px(276.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_size(rems(0.7))
+                                        .text_color(palette.text_muted)
+                                        .truncate()
+                                        .child(att_name),
+                                )
+                                .child(pill_badge(
+                                    if is_preview_loading {
+                                        "여는 중…"
+                                    } else {
+                                        "SVG"
+                                    },
+                                    PillTone::Info,
+                                    palette,
+                                    None,
+                                )),
+                        )
+                        .into_any_element()
+                }
+                _ => {
+                    let ctx_url = att_url.clone();
+                    let ctx_name = att_name.clone();
+                    div()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.background)
+                        .px_3()
+                        .py_4()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                this.open_context_menu(
+                                    ev.position,
+                                    build_artifact_attachment_menu_items(
+                                        &ctx_url,
+                                        &ctx_name,
+                                        HtmlArtifactKind::Svg,
+                                        open_size,
+                                        false,
+                                    ),
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(format!("{att_name} 미리보기 불러오는 중…"))
+                        .into_any_element()
+                }
+            };
+            svg_row = svg_row.child(tile);
+        }
+        wrap = wrap.child(svg_row);
+    }
+
+    for (art_idx, att) in classified.artifact_cards.iter().enumerate() {
+        if let Some(kind) = html_artifact_kind(att) {
+            wrap = wrap.child(render_global_html_artifact_card(
+                msg_idx * 1000 + art_idx,
+                att,
+                kind,
+                state,
+                theme,
+                cx,
+            ));
+        }
+    }
+
+    if !classified.other_files.is_empty() {
         let mut file_row = h_flex().flex_wrap().gap_1p5();
-        for (f_idx, att) in other_atts.iter().enumerate() {
+        for (f_idx, att) in classified.other_files.iter().enumerate() {
             let open_url = att.url.clone();
             let dl_url = att.url.clone();
             let dl_name = att.name.clone();
@@ -3081,7 +4222,13 @@ fn render_user_bubble(
     let palette = theme.palette;
     let raw_md = text.to_string();
     let has_text = !text.trim().is_empty();
-    let att_el = render_global_message_attachments(msg_idx, attachments, state, &palette, true, cx);
+    let has_artifact_card = !classify_global_message_attachments(
+        attachments,
+        &state.cached_svg_previews,
+    )
+    .artifact_cards
+    .is_empty();
+    let att_el = render_global_message_attachments(msg_idx, attachments, state, theme, true, cx);
 
     let pending_el = (!pending_drafts.is_empty()).then(|| {
         let mut row = h_flex().flex_wrap().gap_2().pt_1();
@@ -3133,6 +4280,7 @@ fn render_user_bubble(
             v_flex()
                 .min_w_0()
                 .max_w(relative(CHAT_BUBBLE_MAX_WIDTH_RATIO))
+                .when(has_artifact_card, |c| c.w_full())
                 .gap_1p5()
                 .rounded_xl()
                 .bg(palette.primary)
@@ -3196,11 +4344,17 @@ fn render_assistant_bubble(
         ""
     };
 
+    let has_artifact_card = !classify_global_message_attachments(
+        attachments,
+        &state.cached_svg_previews,
+    )
+    .artifact_cards
+    .is_empty();
     let raw_md_card = text.to_string();
     let mut card = v_flex()
         .min_w_0()
         .max_w(relative(CHAT_BUBBLE_MAX_WIDTH_RATIO))
-        .when(has_clarify, |c| c.w_full())
+        .when(has_clarify || has_artifact_card, |c| c.w_full())
         .gap_2()
         .rounded_xl()
         .border_1()
@@ -3346,7 +4500,7 @@ fn render_assistant_bubble(
                     )
                     .when_some(block.draft.clone().filter(|_| block.valid), |row, draft| {
                         let btn_label = if is_active_draft {
-                            "이 초안으로 프로젝트 생성"
+                            "초안 패널 열기"
                         } else {
                             "이 초안 적용"
                         };
@@ -3360,7 +4514,17 @@ fn render_assistant_bubble(
                             .icon(IconName::Plus)
                             .label(btn_label)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_onboard_modal_with_draft(draft.clone(), window, cx);
+                                if is_active_draft
+                                    && this
+                                        .onboard_modal
+                                        .as_ref()
+                                        .is_some_and(|m| m.origin_global_chat)
+                                {
+                                    this.global_chat_state.draft_panel_open = true;
+                                    cx.notify();
+                                } else {
+                                    this.open_global_chat_draft_panel(draft.clone(), window, cx);
+                                }
                             })),
                         )
                     }),
@@ -3474,7 +4638,7 @@ fn render_assistant_bubble(
     }
 
     if let Some(att_el) =
-        render_global_message_attachments(msg_idx, attachments, state, &palette, false, cx)
+        render_global_message_attachments(msg_idx, attachments, state, theme, false, cx)
     {
         card = card.child(att_el);
     }
@@ -4018,5 +5182,196 @@ mod tests {
         state.reset_for_profile_switch();
         assert!(state.scroll_tracker.is_pinned_to_bottom());
         assert!(!state.scroll_tracker.has_pending_scroll_to_bottom());
+    }
+
+    #[test]
+    fn global_image_attach_disabled_reason_covers_archive_reset_and_busy() {
+        let mut state = sample_state_with_busy_thread("gc-1");
+        // Busy / live_turn / stopping
+        assert_eq!(
+            state.image_attach_disabled_reason(),
+            Some("에이전트가 응답하는 중에는 첨부할 수 없어요")
+        );
+
+        state.live_turn = None;
+        state.stopping = false;
+        state.thread.as_mut().unwrap().busy = None;
+        assert_eq!(state.image_attach_disabled_reason(), None);
+
+        // Sending
+        state.sending = true;
+        assert_eq!(
+            state.image_attach_disabled_reason(),
+            Some("에이전트가 응답하는 중에는 첨부할 수 없어요")
+        );
+        state.sending = false;
+
+        // Resetting
+        state.resetting = true;
+        assert_eq!(
+            state.image_attach_disabled_reason(),
+            Some("새 주제로 전환하는 중에는 첨부할 수 없어요")
+        );
+        state.resetting = false;
+
+        // Archive read-only
+        state.thread.as_mut().unwrap().chat.is_main = false;
+        assert_eq!(
+            state.image_attach_disabled_reason(),
+            Some("이전 대화 아카이브는 읽기 전용이에요")
+        );
+    }
+
+    #[test]
+    fn should_auto_open_draft_panel_gates_correctly() {
+        assert!(should_auto_open_draft_panel(false, true, "key-1", ""));
+        assert!(!should_auto_open_draft_panel(false, true, "key-1", "key-1"));
+        assert!(should_auto_open_draft_panel(false, true, "key-2", "key-1"));
+        assert!(!should_auto_open_draft_panel(true, true, "key-2", "key-1"));
+        assert!(!should_auto_open_draft_panel(false, false, "key-2", "key-1"));
+        assert!(!should_auto_open_draft_panel(false, true, "", ""));
+    }
+
+    #[test]
+    fn draft_panel_tracking_records_new_draft_and_resets_cleanly() {
+        let mut state = sample_state_with_busy_thread("gc-1");
+        let draft = ProjectDraft {
+            name: Some("Demo App".to_string()),
+            id: Some("demo-app".to_string()),
+            ..ProjectDraft::default()
+        };
+        if let Some(t) = state.thread.as_mut() {
+            t.chat.is_main = true;
+            t.draft = Some(draft.clone());
+        }
+        assert!(state.record_auto_open_draft_if_new());
+        assert!(state.pending_auto_open_draft.is_some());
+        assert!(!state.record_auto_open_draft_if_new());
+
+        state.draft_panel_open = true;
+        state.pending_auto_open_draft = Some(draft.clone());
+        let saved_key = state.last_auto_opened_draft_key.clone();
+        state.close_draft_panel_for_navigation();
+        assert!(!state.draft_panel_open);
+        assert!(state.pending_auto_open_draft.is_none());
+        assert_eq!(state.last_auto_opened_draft_key, saved_key);
+        // Returning to main with the same draft must not auto-reopen or overwrite edits.
+        assert!(!state.record_auto_open_draft_if_new());
+
+        state.draft_panel_open = true;
+        state.pending_auto_open_draft = Some(draft);
+        state.reset_draft_panel_tracking();
+        assert!(!state.draft_panel_open);
+        assert!(state.pending_auto_open_draft.is_none());
+        assert!(state.last_auto_opened_draft_key.is_empty());
+        // After a full reset (e.g. new topic), the same draft key may auto-open again.
+        assert!(state.record_auto_open_draft_if_new());
+    }
+
+    #[test]
+    fn classify_global_message_attachments_separates_images_svg_html_and_files() {
+        let attachments = vec![
+            ChatAttachment {
+                name: "shot.png".to_string(),
+                url: "/files/shot.png".to_string(),
+                size: 100,
+                content_type: "image/png".to_string(),
+                image: true,
+            },
+            ChatAttachment {
+                name: "diagram.svg".to_string(),
+                url: "/files/diagram.svg".to_string(),
+                size: 200,
+                content_type: "image/svg+xml".to_string(),
+                image: false,
+            },
+            ChatAttachment {
+                name: "broken.svg".to_string(),
+                url: "/files/broken.svg".to_string(),
+                size: 200,
+                content_type: "image/svg+xml".to_string(),
+                image: false,
+            },
+            ChatAttachment {
+                name: "mockup.html".to_string(),
+                url: "/files/mockup.html".to_string(),
+                size: 500,
+                content_type: "text/html".to_string(),
+                image: false,
+            },
+            ChatAttachment {
+                name: "notes.txt".to_string(),
+                url: "/files/notes.txt".to_string(),
+                size: 50,
+                content_type: "text/plain".to_string(),
+                image: false,
+            },
+        ];
+        let mut svg_cache = HashMap::new();
+        svg_cache.insert(
+            "/files/diagram.svg".to_string(),
+            CachedSvgPreview::Loading,
+        );
+        svg_cache.insert(
+            "/files/broken.svg".to_string(),
+            CachedSvgPreview::Fallback("parse error".to_string()),
+        );
+        let classified = classify_global_message_attachments(&attachments, &svg_cache);
+        assert_eq!(classified.images.len(), 1);
+        assert_eq!(classified.images[0].name, "shot.png");
+        assert_eq!(classified.svg_inline.len(), 1);
+        assert_eq!(classified.svg_inline[0].name, "diagram.svg");
+        assert_eq!(classified.artifact_cards.len(), 2);
+        assert_eq!(classified.artifact_cards[0].name, "broken.svg");
+        assert_eq!(classified.artifact_cards[1].name, "mockup.html");
+        assert_eq!(classified.other_files.len(), 1);
+        assert_eq!(classified.other_files[0].name, "notes.txt");
+
+        // Uncached SVG falls back to artifact card until fetch starts.
+        let uncached = classify_global_message_attachments(&attachments, &HashMap::new());
+        assert_eq!(uncached.svg_inline.len(), 0);
+        assert_eq!(uncached.artifact_cards.len(), 3);
+    }
+
+    #[test]
+    fn artifact_preview_request_slot_tracks_and_invalidates() {
+        let mut state = sample_state_with_busy_thread("gc-1");
+        let tok1 = state.begin_artifact_preview_request(
+            "/files/a.html",
+            ArtifactPreviewLoadingTarget::InAppWebView,
+        );
+        assert!(state.is_artifact_preview_loading(
+            "/files/a.html",
+            Some(ArtifactPreviewLoadingTarget::InAppWebView)
+        ));
+        assert!(!state.is_artifact_preview_loading(
+            "/files/a.html",
+            Some(ArtifactPreviewLoadingTarget::ExternalBrowser)
+        ));
+        assert!(state.is_artifact_preview_request_current(
+            Some("prof-1"),
+            "prof-1",
+            Some("gc-1"),
+            tok1
+        ));
+
+        let tok2 = state.begin_artifact_preview_request(
+            "/files/b.html",
+            ArtifactPreviewLoadingTarget::ExternalBrowser,
+        );
+        assert!(!state.is_artifact_preview_request_current(
+            Some("prof-1"),
+            "prof-1",
+            Some("gc-1"),
+            tok1
+        ));
+        assert!(state.is_artifact_preview_request_current(
+            Some("prof-1"),
+            "prof-1",
+            Some("gc-1"),
+            tok2
+        ));
+        state.finish_artifact_preview_request(tok2);
+        assert!(!state.is_artifact_preview_loading("/files/b.html", None));
     }
 }
