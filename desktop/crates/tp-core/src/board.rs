@@ -1,4 +1,7 @@
-use crate::types::{DashboardState, Project, PullRequest, ReviewVerdict, Run, Stage, Ticket};
+use crate::types::{
+    ACTIVE_RUN_STAGES, DashboardState, Project, PullRequest, ReviewVerdict, Run, Stage, Ticket,
+    is_run_paused,
+};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -854,6 +857,10 @@ pub struct TicketCardContext {
     pub can_ignore_checks: bool,
     pub can_cancel_approve: bool,
     pub is_blocked: bool,
+    pub is_active_run: bool,
+    pub is_paused: bool,
+    pub can_pause: bool,
+    pub can_resume: bool,
     pub block_reason: Option<String>,
     pub can_reply: bool,
     pub can_cancel_reply: bool,
@@ -881,8 +888,8 @@ pub fn compute_ticket_card_context(state: &DashboardState, ticket: &Ticket) -> T
     let latest_run = state
         .runs
         .iter()
-        .rev()
-        .find(|r| r.ticket_gid == ticket.gid)
+        .filter(|r| r.ticket_gid == ticket.gid)
+        .max_by_key(|r| r.id)
         .cloned();
 
     let latest_pr = state
@@ -1023,10 +1030,14 @@ pub fn compute_ticket_card_context(state: &DashboardState, ticket: &Ticket) -> T
     let can_cancel_approve = ticket.stage == "approving";
 
     let is_blocked = BLOCKED_STAGES.contains(&ticket.stage.as_str());
+    let is_active_run = ACTIVE_RUN_STAGES.contains(&ticket.stage.as_str());
+    let is_paused = is_run_paused(&ticket.stage, latest_run.as_ref());
     let has_reply = ticket
         .reply
         .as_deref()
         .is_some_and(|r| !r.trim().is_empty());
+    let can_pause = is_active_run;
+    let can_resume = is_paused && !has_reply;
     let milestone_kind_blocked = ticket.milestone_kind_blocked.unwrap_or(false);
     let can_reply = ticket.stage == "blocked" && !milestone_kind_blocked && !has_reply;
     let can_cancel_reply = ticket.stage == "blocked" && !milestone_kind_blocked && has_reply;
@@ -1071,6 +1082,10 @@ pub fn compute_ticket_card_context(state: &DashboardState, ticket: &Ticket) -> T
         can_ignore_checks,
         can_cancel_approve,
         is_blocked,
+        is_active_run,
+        is_paused,
+        can_pause,
+        can_resume,
         block_reason,
         can_reply,
         can_cancel_reply,

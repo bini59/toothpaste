@@ -3,7 +3,8 @@ use crate::context_menu::{TextInputTarget, with_text_input_context_menu};
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
-    PillTone, format_relative_time, pill_badge, server_color_badge, text_secondary_size,
+    PendingInputSync, PillTone, format_relative_time, pill_badge, server_color_badge,
+    text_secondary_size,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
@@ -18,23 +19,40 @@ use gpui_kit::{
 };
 use tp_core::{
     ACTIVE_RUN_STAGES, DROPPABLE_STAGES, DashboardState, ParsedTicketHistory, Project, RequestSeq,
-    Run, RunStall, RunStreamConnection, RunStreamState, ServerProfile, Ticket, TimelineEntry,
-    blocked_tickets_for_scope, format_agent_label, format_elapsed_secs, format_relative_seconds,
-    pending_reply_record_id, resolve_ticket_project_id, stage_meta, ticket_in_project,
-    timeline_kind_label, verdict_meta,
+    Run, RunStall, RunStreamConnection, RunStreamState, ServerProfile, Ticket,
+    TicketInterventionCapabilities, TimelineEntry, blocked_tickets_for_scope,
+    compute_ticket_intervention_capabilities, format_agent_label, format_elapsed_secs,
+    format_relative_seconds, is_run_paused, pending_reply_record_id, resolve_ticket_project_id,
+    stage_meta, ticket_in_project, timeline_kind_label, verdict_meta,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockedInterventionKind {
+    Pause,
+    Resume,
+    Steer,
+    SwitchAgent,
+}
 
 #[derive(Debug, Clone)]
 pub struct BlockedViewState {
     pub selected_gid: Option<String>,
     pub selected_project_id: Option<String>,
     pub history_req: RequestSeq,
+    pub action_req: RequestSeq,
     pub history: Option<ParsedTicketHistory>,
     pub loading: bool,
     pub error: Option<String>,
     pub action_busy: bool,
+    pub intervention_busy: Option<BlockedInterventionKind>,
     pub action_error: Option<String>,
+    pub action_notice: Option<String>,
     pub confirm_drop_gid: Option<String>,
+    pub switch_agent_open: bool,
+    pub switch_agent_tool: String,
+    pub switch_agent_model: Option<String>,
+    pub switch_agent_effort: Option<String>,
+    pub intervention_inputs_sync: PendingInputSync,
     pub expanded_review_entries: std::collections::HashSet<String>,
     pub live_run_req: RequestSeq,
     pub live_run_key: Option<String>,
@@ -49,12 +67,20 @@ impl Default for BlockedViewState {
             selected_gid: None,
             selected_project_id: None,
             history_req: RequestSeq::default(),
+            action_req: RequestSeq::default(),
             history: None,
             loading: false,
             error: None,
             action_busy: false,
+            intervention_busy: None,
             action_error: None,
+            action_notice: None,
             confirm_drop_gid: None,
+            switch_agent_open: false,
+            switch_agent_tool: "claude".to_string(),
+            switch_agent_model: None,
+            switch_agent_effort: None,
+            intervention_inputs_sync: PendingInputSync::default(),
             expanded_review_entries: std::collections::HashSet::new(),
             live_run_req: RequestSeq::default(),
             live_run_key: None,
@@ -66,16 +92,47 @@ impl Default for BlockedViewState {
 }
 
 impl BlockedViewState {
+    pub fn is_busy(&self) -> bool {
+        self.action_busy || self.intervention_busy.is_some()
+    }
+
+    pub fn apply_switch_agent_tool_change(&mut self, tool: String) {
+        self.switch_agent_tool = tool;
+        self.switch_agent_model = None;
+        self.switch_agent_effort = None;
+    }
+
+    pub fn apply_switch_agent_model_change(
+        &mut self,
+        model: Option<String>,
+        valid_efforts: &[String],
+    ) {
+        self.switch_agent_model = model;
+        if let Some(cur_effort) = self.switch_agent_effort.as_deref()
+            && !valid_efforts.iter().any(|e| e == cur_effort)
+        {
+            self.switch_agent_effort = None;
+        }
+    }
+
     pub fn clear_selection(&mut self) {
         self.selected_gid = None;
         self.selected_project_id = None;
         self.history_req.invalidate();
+        self.action_req.invalidate();
         self.history = None;
         self.loading = false;
         self.error = None;
         self.action_busy = false;
+        self.intervention_busy = None;
         self.action_error = None;
+        self.action_notice = None;
         self.confirm_drop_gid = None;
+        self.switch_agent_open = false;
+        self.switch_agent_tool = "claude".to_string();
+        self.switch_agent_model = None;
+        self.switch_agent_effort = None;
+        self.intervention_inputs_sync.mark_pending();
         self.expanded_review_entries.clear();
         self.live_run_req.invalidate();
         self.live_run_key = None;
@@ -86,6 +143,7 @@ impl BlockedViewState {
 
     pub fn reset_for_profile_switch(&mut self) {
         self.clear_selection();
+        self.intervention_inputs_sync.reset();
     }
 }
 
@@ -409,11 +467,14 @@ pub(crate) fn is_selected_blocked_ticket_in_scope(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_blocked_view(
     shell: &DesktopShell,
     profile: Option<&ServerProfile>,
     scoped_project: Option<&Project>,
     reply_input: &Entity<TextareaState>,
+    steer_input: &Entity<TextareaState>,
+    switch_note_input: &Entity<TextareaState>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let theme = TpTheme::global(cx).clone();
@@ -513,6 +574,7 @@ pub fn render_blocked_view(
         for (idx, t) in tickets.iter().enumerate() {
             let active = selected_gid == Some(t.gid.as_str());
             let (stage_label, stage_tone) = stage_meta(&t.stage);
+            let is_paused = is_run_paused(&t.stage, latest_run_for_ticket(Some(dashboard), &t.gid));
             let gid_click = t.gid.clone();
             let pid_click = scoped_project
                 .map(|p| p.id.clone())
@@ -566,7 +628,15 @@ pub fn render_blocked_view(
                                 tone_to_pill(stage_tone),
                                 &palette,
                                 None,
-                            )),
+                            ))
+                            .when(is_paused, |row| {
+                                row.child(pill_badge(
+                                    "일시정지됨",
+                                    PillTone::Warning,
+                                    &palette,
+                                    None,
+                                ))
+                            }),
                     )
                     .child(
                         div()
@@ -584,7 +654,7 @@ pub fn render_blocked_view(
         }
     }
 
-    // Right pane: ticket history timeline + reply / drop
+    // Right pane: ticket history timeline + reply / intervention / drop
     let right_pane = render_history_pane(
         shell,
         dashboard,
@@ -592,6 +662,8 @@ pub fn render_blocked_view(
         state,
         &tickets,
         reply_input,
+        steer_input,
+        switch_note_input,
         &palette,
         cx,
     );
@@ -625,6 +697,8 @@ fn render_history_pane(
     state: &BlockedViewState,
     tickets: &[Ticket],
     reply_input: &Entity<TextareaState>,
+    steer_input: &Entity<TextareaState>,
+    switch_note_input: &Entity<TextareaState>,
     palette: &TpPalette,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
@@ -691,12 +765,17 @@ fn render_history_pane(
             can_drop,
             confirming_drop,
             reply_input,
+            steer_input,
+            switch_note_input,
             palette,
             cx,
         );
     };
 
     let (stage_label, stage_tone) = stage_meta(&history.ticket.stage);
+    let latest_run = latest_run_for_ticket(Some(dashboard), &history.ticket.gid);
+    let is_paused = is_run_paused(&history.ticket.stage, latest_run);
+    let is_busy = state.is_busy();
     let ticket_url = history.ticket.url.clone();
     let gid_for_drop = sel_gid.to_string();
     let gid_for_drop_confirm = sel_gid.to_string();
@@ -763,7 +842,15 @@ fn render_history_pane(
                             tone_to_pill(stage_tone),
                             palette,
                             None,
-                        ))),
+                        )))
+                        .when(is_paused, |row| {
+                            row.child(div().flex_shrink_0().child(pill_badge(
+                                "일시정지됨",
+                                PillTone::Warning,
+                                palette,
+                                None,
+                            )))
+                        }),
                 )
                 .child(
                     h_flex()
@@ -774,7 +861,7 @@ fn render_history_pane(
                             row.child(
                                 Button::new("blocked-drop-ask")
                                     .secondary()
-                                    .disabled(state.action_busy)
+                                    .disabled(is_busy)
                                     .label("그만두기")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.blocked_state.confirm_drop_gid =
@@ -825,7 +912,7 @@ fn render_history_pane(
                                 Button::new("blocked-drop-confirm")
                                     .danger()
                                     .loading(state.action_busy)
-                                    .disabled(state.action_busy)
+                                    .disabled(is_busy)
                                     .label("그만두기 확인")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.submit_blocked_drop(gid_for_drop_confirm.clone(), cx);
@@ -859,7 +946,6 @@ fn render_history_pane(
         .p_5()
         .gap_3();
 
-    let latest_run = latest_run_for_ticket(shell.dashboard_state.as_ref(), &history.ticket.gid);
     let is_active_stage = ACTIVE_RUN_STAGES.contains(&history.ticket.stage.as_str());
     let stall_banner = latest_run
         .and_then(|r| r.stall.as_ref())
@@ -918,7 +1004,7 @@ fn render_history_pane(
         }
     }
 
-    // Inline reply footer
+    // Inline reply footer + intervention bar
     let cancel_record = pending_reply_record_id(history);
     let reply_record = history
         .current_block
@@ -926,6 +1012,14 @@ fn render_history_pane(
         .filter(|b| b.can_reply && !b.reply_pending)
         .and_then(|b| b.record_id.clone());
     let action_record = cancel_record.clone().or(reply_record);
+    let intervention_caps = compute_ticket_intervention_capabilities(
+        &history.ticket.stage,
+        latest_run,
+        cancel_record.is_some(),
+        action_record.is_some(),
+    );
+
+    let feedback_banner = render_action_feedback_banners(state, palette, cx);
 
     let reply_footer = action_record.map(|record_id| {
         let is_pending = cancel_record.is_some();
@@ -945,14 +1039,6 @@ fn render_history_pane(
             .px_5()
             .py_3()
             .gap_2()
-            .when_some(state.action_error.clone(), |col, err| {
-                col.child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.danger.s700)
-                        .child(err),
-                )
-            })
             .child(if is_pending {
                 h_flex()
                     .w_full()
@@ -970,7 +1056,7 @@ fn render_history_pane(
                         Button::new("blocked-reply-cancel")
                             .secondary()
                             .loading(state.action_busy)
-                            .disabled(state.action_busy)
+                            .disabled(is_busy)
                             .label("답장 취소")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.submit_blocked_reply(
@@ -1001,7 +1087,7 @@ fn render_history_pane(
                                 Button::new("blocked-reply-send")
                                     .primary()
                                     .loading(state.action_busy)
-                                    .disabled(state.action_busy)
+                                    .disabled(is_busy)
                                     .label("답장하고 재실행")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let text = this
@@ -1013,6 +1099,7 @@ fn render_history_pane(
                                         if text.is_empty() {
                                             this.blocked_state.action_error =
                                                 Some("답장 내용을 입력해 주세요.".to_string());
+                                            this.blocked_state.action_notice = None;
                                             cx.notify();
                                             return;
                                         }
@@ -1031,6 +1118,19 @@ fn render_history_pane(
             })
     });
 
+    let intervention_bar = intervention_caps.can_intervene.then(|| {
+        render_intervention_bar(
+            shell,
+            state,
+            &history.ticket.gid,
+            intervention_caps,
+            steer_input,
+            switch_note_input,
+            palette,
+            cx,
+        )
+    });
+
     v_flex()
         .flex_1()
         .min_w_0()
@@ -1039,7 +1139,9 @@ fn render_history_pane(
         .overflow_hidden()
         .child(detail_header)
         .child(timeline_col)
+        .when_some(feedback_banner, |col, b| col.child(b))
         .when_some(reply_footer, |col, f| col.child(f))
+        .when_some(intervention_bar, |col, bar| col.child(bar))
         .into_any_element()
 }
 
@@ -1277,6 +1379,426 @@ fn render_timeline_entry(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_action_feedback_banners(
+    state: &BlockedViewState,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> Option<AnyElement> {
+    if state.action_error.is_none() && state.action_notice.is_none() {
+        return None;
+    }
+    let mut box_col = v_flex()
+        .w_full()
+        .flex_shrink_0()
+        .border_t_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .px_5()
+        .py_2()
+        .gap_1p5();
+    if let Some(err) = state.action_error.clone() {
+        box_col = box_col.child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(palette.danger.s200)
+                .bg(palette.danger.s50)
+                .px_3()
+                .py_1p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(palette.danger.s800)
+                        .child(err),
+                )
+                .child(
+                    Button::new("blocked-error-dismiss")
+                        .ghost()
+                        .small()
+                        .label("닫기")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.blocked_state.action_error = None;
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+    if let Some(notice) = state.action_notice.clone() {
+        box_col = box_col.child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(palette.success.s200)
+                .bg(palette.success.s50)
+                .px_3()
+                .py_1p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(palette.success.s800)
+                        .child(notice),
+                )
+                .child(
+                    Button::new("blocked-notice-dismiss")
+                        .ghost()
+                        .small()
+                        .label("닫기")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.blocked_state.action_notice = None;
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+    Some(box_col.into_any_element())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_intervention_bar(
+    shell: &DesktopShell,
+    state: &BlockedViewState,
+    gid: &str,
+    caps: TicketInterventionCapabilities,
+    steer_input: &Entity<TextareaState>,
+    switch_note_input: &Entity<TextareaState>,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let is_busy = state.is_busy();
+    let busy_kind = state.intervention_busy;
+    let gid_pause = gid.to_string();
+    let gid_resume = gid.to_string();
+    let gid_steer = gid.to_string();
+    let gid_switch = gid.to_string();
+
+    let mut action_row = h_flex().w_full().flex_wrap().items_center().gap_2();
+    if caps.can_pause {
+        action_row = action_row.child(
+            Button::new("blocked-intervention-pause")
+                .secondary()
+                .small()
+                .loading(busy_kind == Some(BlockedInterventionKind::Pause))
+                .disabled(is_busy)
+                .label("일시정지")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.submit_blocked_pause(gid_pause.clone(), cx);
+                })),
+        );
+    }
+    if caps.can_resume {
+        let read_steer_text = caps.can_steer;
+        action_row = action_row.child(
+            Button::new("blocked-intervention-resume")
+                .primary()
+                .small()
+                .loading(busy_kind == Some(BlockedInterventionKind::Resume))
+                .disabled(is_busy)
+                .label("이어서 실행")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let text = if read_steer_text {
+                        let v = this.blocked_steer_input.read(cx).value().trim().to_string();
+                        (!v.is_empty()).then_some(v)
+                    } else {
+                        None
+                    };
+                    this.submit_blocked_resume(gid_resume.clone(), text, window, cx);
+                })),
+        );
+    }
+    if caps.can_switch_agent {
+        let btn = Button::new("blocked-intervention-switch-toggle")
+            .small()
+            .icon(IconName::RefreshCw)
+            .disabled(is_busy)
+            .label("에이전트 교체");
+        let btn = if state.switch_agent_open {
+            btn.primary()
+        } else {
+            btn.secondary()
+        };
+        action_row = action_row.child(btn.on_click(cx.listener(|this, _, _, cx| {
+            this.toggle_blocked_switch_agent(cx);
+        })));
+    }
+
+    let steer_form = caps.can_steer.then(|| {
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(with_text_input_context_menu(
+                TextInputTarget::BlockedSteer,
+                Textarea::new(steer_input).h(rems(4.0)),
+                cx,
+            ))
+            .child(
+                h_flex().w_full().justify_end().child(
+                    Button::new("blocked-intervention-steer-send")
+                        .primary()
+                        .small()
+                        .loading(busy_kind == Some(BlockedInterventionKind::Steer))
+                        .disabled(is_busy)
+                        .label("추가 지시 보내기")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let text = this.blocked_steer_input.read(cx).value().to_string();
+                            this.submit_blocked_steer(gid_steer.clone(), text, window, cx);
+                        })),
+                ),
+            )
+    });
+
+    let switch_panel = state.switch_agent_open.then(|| {
+        let config = shell.global_settings_state.config.as_ref();
+        let agent_models = shell.global_settings_state.agent_models.as_ref();
+        let available_tools: Vec<String> = config
+            .map(|c| c.agents.clone())
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(|| {
+                vec![
+                    "claude".to_string(),
+                    "codex".to_string(),
+                    "agy".to_string(),
+                ]
+            });
+        let selected_tool = state.switch_agent_tool.clone();
+        let models_for_tool = agent_models
+            .and_then(|m| m.agent_models.get(&selected_tool))
+            .cloned()
+            .unwrap_or_default();
+        let fallback_efforts = config
+            .map(|c| c.agent_efforts.clone())
+            .unwrap_or_default();
+        let efforts_for_tool = agent_models
+            .map(|m| {
+                m.efforts_for(
+                    &selected_tool,
+                    state.switch_agent_model.as_deref(),
+                    &fallback_efforts,
+                )
+            })
+            .unwrap_or_else(|| {
+                fallback_efforts
+                    .get(&selected_tool)
+                    .cloned()
+                    .unwrap_or_default()
+            });
+        let default_efforts_for_tool = fallback_efforts
+            .get(&selected_tool)
+            .cloned()
+            .unwrap_or_default();
+
+        let tool_row = h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .w(rems(4.5))
+                    .text_xs()
+                    .font_medium()
+                    .text_color(palette.text_muted)
+                    .child("도구"),
+            )
+            .children(available_tools.iter().map(|tool| {
+                let selected = selected_tool == *tool;
+                let tool_val = tool.clone();
+                let btn = Button::new(format!("blocked-switch-tool-{tool}"))
+                    .small()
+                    .disabled(is_busy)
+                    .label(tool.clone());
+                let btn = if selected {
+                    btn.primary()
+                } else {
+                    btn.secondary()
+                };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_blocked_switch_tool(tool_val.clone(), cx);
+                }))
+            }));
+
+        let cur_model = state.switch_agent_model.clone().unwrap_or_default();
+        let default_efforts_for_none = default_efforts_for_tool.clone();
+        let model_row = h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .w(rems(4.5))
+                    .text_xs()
+                    .font_medium()
+                    .text_color(palette.text_muted)
+                    .child("모델 (선택)"),
+            )
+            .child({
+                let btn = Button::new("blocked-switch-model-default")
+                    .small()
+                    .disabled(is_busy)
+                    .label("기본값");
+                let btn = if cur_model.is_empty() {
+                    btn.primary()
+                } else {
+                    btn.secondary()
+                };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_blocked_switch_model(None, &default_efforts_for_none, cx);
+                }))
+            })
+            .children(models_for_tool.iter().enumerate().map(|(idx, m)| {
+                let selected = cur_model == m.id;
+                let mid = m.id.clone();
+                let valid_efforts = if m.efforts.is_empty() {
+                    default_efforts_for_tool.clone()
+                } else {
+                    m.efforts.clone()
+                };
+                let btn = Button::new(("blocked-switch-model-opt", idx))
+                    .small()
+                    .disabled(is_busy)
+                    .label(m.name.clone());
+                let btn = if selected {
+                    btn.primary()
+                } else {
+                    btn.secondary()
+                };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_blocked_switch_model(Some(mid.clone()), &valid_efforts, cx);
+                }))
+            }))
+            .when(
+                models_for_tool.is_empty() && shell.global_settings_state.agent_models_loading,
+                |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child("모델 목록 불러오는 중…"),
+                    )
+                },
+            );
+
+        let effort_row = (!efforts_for_tool.is_empty()).then(|| {
+            let cur_effort = state.switch_agent_effort.clone().unwrap_or_default();
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .w(rems(4.5))
+                        .text_xs()
+                        .font_medium()
+                        .text_color(palette.text_muted)
+                        .child("effort (선택)"),
+                )
+                .child({
+                    let btn = Button::new("blocked-switch-effort-default")
+                        .small()
+                        .disabled(is_busy)
+                        .label("기본값");
+                    let btn = if cur_effort.is_empty() {
+                        btn.primary()
+                    } else {
+                        btn.secondary()
+                    };
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.select_blocked_switch_effort(None, cx);
+                    }))
+                })
+                .children(efforts_for_tool.iter().enumerate().map(|(idx, ef)| {
+                    let selected = cur_effort == *ef;
+                    let ef_val = ef.clone();
+                    let btn = Button::new(("blocked-switch-effort-opt", idx))
+                        .small()
+                        .disabled(is_busy)
+                        .label(ef.clone());
+                    let btn = if selected {
+                        btn.primary()
+                    } else {
+                        btn.secondary()
+                    };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_blocked_switch_effort(Some(ef_val.clone()), cx);
+                    }))
+                }))
+        });
+
+        v_flex()
+            .w_full()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.grey.s50)
+            .p_3()
+            .child(tool_row)
+            .child(model_row)
+            .when_some(effort_row, |col, row| col.child(row))
+            .child(with_text_input_context_menu(
+                TextInputTarget::BlockedSwitchNote,
+                Textarea::new(switch_note_input).h(rems(3.5)),
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("blocked-switch-cancel")
+                            .secondary()
+                            .small()
+                            .disabled(is_busy)
+                            .label("취소")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.blocked_state.switch_agent_open = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("blocked-switch-submit")
+                            .primary()
+                            .small()
+                            .loading(busy_kind == Some(BlockedInterventionKind::SwitchAgent))
+                            .disabled(is_busy)
+                            .label("에이전트 교체 실행")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.submit_blocked_switch_agent(gid_switch.clone(), window, cx);
+                            })),
+                    ),
+            )
+    });
+
+    v_flex()
+        .w_full()
+        .flex_shrink_0()
+        .border_t_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .px_5()
+        .py_3()
+        .gap_2()
+        .child(action_row)
+        .when_some(steer_form, |col, f| col.child(f))
+        .when_some(switch_panel, |col, p| col.child(p))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_fallback_blocked_pane(
     shell: &DesktopShell,
     dashboard: &DashboardState,
@@ -1286,6 +1808,8 @@ fn render_fallback_blocked_pane(
     can_drop: bool,
     confirming_drop: bool,
     reply_input: &Entity<TextareaState>,
+    steer_input: &Entity<TextareaState>,
+    switch_note_input: &Entity<TextareaState>,
     palette: &TpPalette,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
@@ -1323,6 +1847,9 @@ fn render_fallback_blocked_pane(
     };
 
     let (stage_label, stage_tone) = stage_meta(&ticket.stage);
+    let latest_run = latest_run_for_ticket(Some(dashboard), &ticket.gid);
+    let is_paused = is_run_paused(&ticket.stage, latest_run);
+    let is_busy = state.is_busy();
     let ticket_url = (!ticket.url.is_empty()).then(|| ticket.url.clone());
     let gid_for_drop = sel_gid.to_string();
     let gid_for_drop_confirm = sel_gid.to_string();
@@ -1389,7 +1916,15 @@ fn render_fallback_blocked_pane(
                             tone_to_pill(stage_tone),
                             palette,
                             None,
-                        ))),
+                        )))
+                        .when(is_paused, |row| {
+                            row.child(div().flex_shrink_0().child(pill_badge(
+                                "일시정지됨",
+                                PillTone::Warning,
+                                palette,
+                                None,
+                            )))
+                        }),
                 )
                 .child(
                     h_flex()
@@ -1400,7 +1935,7 @@ fn render_fallback_blocked_pane(
                             row.child(
                                 Button::new("blocked-fallback-drop-ask")
                                     .secondary()
-                                    .disabled(state.action_busy)
+                                    .disabled(is_busy)
                                     .label("그만두기")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.blocked_state.confirm_drop_gid =
@@ -1453,7 +1988,7 @@ fn render_fallback_blocked_pane(
                                 Button::new("blocked-fallback-drop-confirm")
                                     .danger()
                                     .loading(state.action_busy)
-                                    .disabled(state.action_busy)
+                                    .disabled(is_busy)
                                     .label("그만두기 확인")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.submit_blocked_drop(gid_for_drop_confirm.clone(), cx);
@@ -1472,25 +2007,26 @@ fn render_fallback_blocked_pane(
             )
         });
 
-    let block_reason = ticket
-        .staging_config_error
-        .as_deref()
-        .or(ticket.milestone_error.as_deref())
-        .or(ticket.approve_error.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            dashboard
-                .runs
-                .iter()
-                .filter(|r| r.ticket_gid == ticket.gid)
-                .max_by_key(|r| r.id)
-                .and_then(|r| r.ws_comment.as_deref())
+    let block_reason = tp_core::BLOCKED_STAGES
+        .contains(&ticket.stage.as_str())
+        .then(|| {
+            ticket
+                .staging_config_error
+                .as_deref()
+                .or(ticket.milestone_error.as_deref())
+                .or(ticket.approve_error.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-        });
+                .or_else(|| {
+                    latest_run
+                        .and_then(|r| r.ws_comment.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+        })
+        .flatten();
 
     let mut body = v_flex()
         .id("blocked-fallback-scroll")
@@ -1501,7 +2037,6 @@ fn render_fallback_blocked_pane(
         .p_5()
         .gap_3();
 
-    let latest_run = latest_run_for_ticket(Some(dashboard), &ticket.gid);
     if let Some(stall) = latest_run.and_then(|r| r.stall.as_ref()) {
         body = body.child(render_stall_banner(stall, palette));
     }
@@ -1562,12 +2097,27 @@ fn render_fallback_blocked_pane(
     }
 
     if let Some(reason) = block_reason {
+        let (border_c, bg_c, title_c, heading) = if is_paused {
+            (
+                palette.warning.s300,
+                palette.warning.s50,
+                palette.warning.s800,
+                "일시정지 상태",
+            )
+        } else {
+            (
+                palette.danger.s300,
+                palette.danger.s50,
+                palette.danger.s700,
+                "막힘 사유",
+            )
+        };
         body = body.child(
             v_flex()
                 .rounded_lg()
                 .border_1()
-                .border_color(palette.danger.s300)
-                .bg(palette.danger.s50)
+                .border_color(border_c)
+                .bg(bg_c)
                 .px_3p5()
                 .py_2p5()
                 .gap_1()
@@ -1575,8 +2125,8 @@ fn render_fallback_blocked_pane(
                     div()
                         .text_xs()
                         .font_semibold()
-                        .text_color(palette.danger.s700)
-                        .child("막힘 사유"),
+                        .text_color(title_c)
+                        .child(heading),
                 )
                 .child(
                     div()
@@ -1589,8 +2139,16 @@ fn render_fallback_blocked_pane(
 
     let can_reply_fallback =
         ticket.stage == "blocked" && !ticket.milestone_kind_blocked.unwrap_or(false);
+    let is_pending_fallback = ticket.reply.as_deref().is_some_and(|r| !r.trim().is_empty());
+    let intervention_caps = compute_ticket_intervention_capabilities(
+        &ticket.stage,
+        latest_run,
+        is_pending_fallback,
+        can_reply_fallback,
+    );
+    let feedback_banner = render_action_feedback_banners(state, palette, cx);
     let reply_footer = can_reply_fallback.then(|| {
-        let is_pending = ticket.reply.as_deref().is_some_and(|r| !r.trim().is_empty());
+        let is_pending = is_pending_fallback;
         let gid_send = ticket.gid.clone();
         let gid_cancel = ticket.gid.clone();
 
@@ -1603,14 +2161,6 @@ fn render_fallback_blocked_pane(
             .px_5()
             .py_3()
             .gap_2()
-            .when_some(state.action_error.clone(), |col, err| {
-                col.child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.danger.s700)
-                        .child(err),
-                )
-            })
             .child(if is_pending {
                 h_flex()
                     .w_full()
@@ -1628,7 +2178,7 @@ fn render_fallback_blocked_pane(
                         Button::new("blocked-fallback-reply-cancel")
                             .secondary()
                             .loading(state.action_busy)
-                            .disabled(state.action_busy)
+                            .disabled(is_busy)
                             .label("답장 취소")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.submit_blocked_reply(
@@ -1659,7 +2209,7 @@ fn render_fallback_blocked_pane(
                                 Button::new("blocked-fallback-reply-send")
                                     .primary()
                                     .loading(state.action_busy)
-                                    .disabled(state.action_busy)
+                                    .disabled(is_busy)
                                     .label("답장하고 재실행")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let text = this
@@ -1671,6 +2221,7 @@ fn render_fallback_blocked_pane(
                                         if text.is_empty() {
                                             this.blocked_state.action_error =
                                                 Some("답장 내용을 입력해 주세요.".to_string());
+                                            this.blocked_state.action_notice = None;
                                             cx.notify();
                                             return;
                                         }
@@ -1689,6 +2240,19 @@ fn render_fallback_blocked_pane(
             })
     });
 
+    let intervention_bar = intervention_caps.can_intervene.then(|| {
+        render_intervention_bar(
+            shell,
+            state,
+            &ticket.gid,
+            intervention_caps,
+            steer_input,
+            switch_note_input,
+            palette,
+            cx,
+        )
+    });
+
     v_flex()
         .flex_1()
         .min_w_0()
@@ -1697,7 +2261,9 @@ fn render_fallback_blocked_pane(
         .overflow_hidden()
         .child(detail_header)
         .child(body)
+        .when_some(feedback_banner, |col, b| col.child(b))
         .when_some(reply_footer, |col, f| col.child(f))
+        .when_some(intervention_bar, |col, bar| col.child(bar))
         .into_any_element()
 }
 
@@ -1804,15 +2370,60 @@ mod tests {
             ..Default::default()
         };
         let token = state.history_req.begin();
+        let action_token = state.action_req.begin();
         state.expanded_review_entries.insert("e1".to_string());
         state.clear_selection();
 
         assert!(state.selected_gid.is_none());
         assert!(state.selected_project_id.is_none());
         assert!(!state.history_req.is_current(token));
+        assert!(!state.action_req.is_current(action_token));
         assert!(!state.loading);
         assert!(state.error.is_none());
         assert!(state.confirm_drop_gid.is_none());
         assert!(state.expanded_review_entries.is_empty());
+        assert!(state.intervention_busy.is_none());
+        assert!(state.action_notice.is_none());
+        assert!(!state.switch_agent_open);
+        assert_eq!(state.switch_agent_tool, "claude");
+        assert!(state.switch_agent_model.is_none());
+        assert!(state.switch_agent_effort.is_none());
+        assert!(state.intervention_inputs_sync.is_pending());
+    }
+
+    #[test]
+    fn switch_agent_selection_and_busy_helpers_behave_consistently() {
+        let mut state = BlockedViewState::default();
+        assert!(!state.is_busy());
+
+        state.intervention_busy = Some(BlockedInterventionKind::Steer);
+        assert!(state.is_busy());
+        state.intervention_busy = None;
+        state.action_busy = true;
+        assert!(state.is_busy());
+        state.action_busy = false;
+        assert!(!state.is_busy());
+
+        state.switch_agent_model = Some("opus".to_string());
+        state.switch_agent_effort = Some("high".to_string());
+        state.apply_switch_agent_tool_change("codex".to_string());
+        assert_eq!(state.switch_agent_tool, "codex");
+        assert!(state.switch_agent_model.is_none());
+        assert!(state.switch_agent_effort.is_none());
+
+        state.switch_agent_effort = Some("high".to_string());
+        state.apply_switch_agent_model_change(
+            Some("gpt-5.4".to_string()),
+            &["low".to_string(), "high".to_string()],
+        );
+        assert_eq!(state.switch_agent_model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(state.switch_agent_effort.as_deref(), Some("high"));
+
+        state.apply_switch_agent_model_change(
+            Some("gpt-5.4-mini".to_string()),
+            &["low".to_string(), "medium".to_string()],
+        );
+        assert_eq!(state.switch_agent_model.as_deref(), Some("gpt-5.4-mini"));
+        assert!(state.switch_agent_effort.is_none());
     }
 }

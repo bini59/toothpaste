@@ -6933,3 +6933,309 @@ async fn client_fetch_runs_activity_and_run_stream_validation() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn ticket_intervention_request_serialization_and_client_roundtrip() {
+    use serde_json::json;
+    use tp_core::{TicketResumeRequest, TicketSwitchAgentRequest};
+
+    // 1. Pure request serialization checks
+    let resume_no_text = serde_json::to_value(TicketResumeRequest::new("g1", None)).unwrap();
+    assert_eq!(resume_no_text, json!({ "ticket": "g1" }));
+
+    let resume_blank_text =
+        serde_json::to_value(TicketResumeRequest::new("g1", Some("   "))).unwrap();
+    assert_eq!(resume_blank_text, json!({ "ticket": "g1" }));
+
+    let resume_with_text =
+        serde_json::to_value(TicketResumeRequest::new("g1", Some("  계속 진행해 주세요  ")))
+            .unwrap();
+    assert_eq!(
+        resume_with_text,
+        json!({ "ticket": "g1", "text": "계속 진행해 주세요" })
+    );
+
+    let switch_minimal = serde_json::to_value(TicketSwitchAgentRequest::new(
+        "g1",
+        "codex",
+        Some("  "),
+        None,
+        Some("  "),
+    ))
+    .unwrap();
+    assert_eq!(
+        switch_minimal,
+        json!({ "ticket": "g1", "agent": { "tool": "codex" }, "note": "" })
+    );
+
+    let switch_full = serde_json::to_value(TicketSwitchAgentRequest::new(
+        "g1",
+        "claude",
+        Some(" opus "),
+        Some(" high "),
+        Some(" PR 코멘트 먼저 확인 "),
+    ))
+    .unwrap();
+    assert_eq!(
+        switch_full,
+        json!({
+            "ticket": "g1",
+            "agent": { "tool": "claude", "model": "opus", "effort": "high" },
+            "note": "PR 코멘트 먼저 확인"
+        })
+    );
+
+    // 2. HTTP roundtrip via TpClient
+    let (base_url, recorded, handle) = spawn_mock_server(|req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/tickets/pause") => MockReply::json(
+                200,
+                json!({ "ok": true, "run_id": 10, "stopped": true }),
+            ),
+            ("POST", "/api/tickets/resume") => MockReply::json(
+                200,
+                json!({ "ok": true, "run_id": 10 }),
+            ),
+            ("POST", "/api/tickets/steer") => {
+                let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+                if body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
+                    MockReply::json(400, json!({ "error": "text가 필요해요" }))
+                } else {
+                    MockReply::json(
+                        200,
+                        json!({
+                            "ok": true,
+                            "run_id": 10,
+                            "mode": "session_resume",
+                            "terminal": "99999 /tmp/new.log"
+                        }),
+                    )
+                }
+            }
+            ("POST", "/api/tickets/switch-agent") => MockReply::json(
+                200,
+                json!({
+                    "ok": true,
+                    "run_id": 10,
+                    "agent": { "tool": "codex", "model": "gpt-5.4", "effort": "high", "manual": true },
+                    "terminal": "88888 /tmp/codex.log"
+                }),
+            ),
+            _ => MockReply::json(404, json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).expect("client");
+
+    let pause = client.pause_ticket("g1").await.expect("pause");
+    assert!(pause.ok);
+    assert_eq!(pause.run_id, Some(10));
+    assert!(pause.stopped);
+
+    let resume = client
+        .resume_ticket("g1", Some("테스트부터 확인"))
+        .await
+        .expect("resume");
+    assert!(resume.ok);
+    assert_eq!(resume.run_id, Some(10));
+
+    let steer = client
+        .steer_ticket("g1", "우선 린트를 통과시켜 주세요")
+        .await
+        .expect("steer");
+    assert!(steer.ok);
+    assert_eq!(steer.mode.as_deref(), Some("session_resume"));
+    assert_eq!(steer.terminal.as_deref(), Some("99999 /tmp/new.log"));
+
+    let steer_err = client.steer_ticket("g1", "   ").await.expect_err("blank steer");
+    assert!(steer_err.to_string().contains("text가 필요해요"));
+
+    let switch_req = TicketSwitchAgentRequest::new(
+        "g1",
+        "codex",
+        Some("gpt-5.4"),
+        Some("high"),
+        Some("남은 작업 이어서 진행"),
+    );
+    let switched = client
+        .switch_ticket_agent(&switch_req)
+        .await
+        .expect("switch agent");
+    assert!(switched.ok);
+    assert_eq!(switched.run_id, Some(10));
+    assert_eq!(switched.terminal.as_deref(), Some("88888 /tmp/codex.log"));
+
+    let reqs = recorded.lock().expect("lock");
+    assert_eq!(reqs.len(), 5);
+    assert_eq!(reqs[0].path, "/api/tickets/pause");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reqs[0].body).unwrap(),
+        json!({ "ticket": "g1" })
+    );
+    assert_eq!(reqs[1].path, "/api/tickets/resume");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reqs[1].body).unwrap(),
+        json!({ "ticket": "g1", "text": "테스트부터 확인" })
+    );
+    assert_eq!(reqs[2].path, "/api/tickets/steer");
+    assert_eq!(reqs[4].path, "/api/tickets/switch-agent");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reqs[4].body).unwrap(),
+        json!({
+            "ticket": "g1",
+            "agent": { "tool": "codex", "model": "gpt-5.4", "effort": "high" },
+            "note": "남은 작업 이어서 진행"
+        })
+    );
+
+    handle.abort();
+}
+
+#[test]
+fn ticket_intervention_capabilities_and_state_transitions() {
+    use chrono::Utc;
+    use tp_core::{
+        DashboardState, Run, Ticket, TicketTableFilter, build_ticket_table_rows,
+        compute_ticket_card_context, compute_ticket_intervention_capabilities, is_run_paused,
+    };
+
+    let active_run = Run {
+        id: 5,
+        ticket_gid: "g1".to_string(),
+        state: Some("active".to_string()),
+        block_reason: None,
+        ..Default::default()
+    };
+
+    // 1. Active in_progress run: pause, steer, switch-agent enabled; not paused / not resumable
+    let caps_active =
+        compute_ticket_intervention_capabilities("in_progress", Some(&active_run), false, false);
+    assert!(caps_active.can_intervene);
+    assert!(caps_active.is_active_stage);
+    assert!(!caps_active.is_paused);
+    assert!(caps_active.can_pause);
+    assert!(!caps_active.can_resume);
+    assert!(caps_active.can_steer);
+    assert!(caps_active.can_switch_agent);
+    assert_eq!(caps_active.active_run_id, Some(5));
+
+    // 2. Paused run: stage=blocked + block_reason=paused -> resume & switch-agent enabled; pause disabled
+    let paused_run = Run {
+        block_reason: Some("paused".to_string()),
+        ws_comment: Some("일시정지됨".to_string()),
+        ..active_run.clone()
+    };
+    assert!(is_run_paused("blocked", Some(&paused_run)));
+    assert!(!is_run_paused("in_progress", Some(&paused_run)));
+
+    let caps_paused_with_reply_form =
+        compute_ticket_intervention_capabilities("blocked", Some(&paused_run), false, true);
+    assert!(caps_paused_with_reply_form.can_intervene);
+    assert!(caps_paused_with_reply_form.is_paused);
+    assert!(!caps_paused_with_reply_form.can_pause);
+    assert!(caps_paused_with_reply_form.can_resume);
+    assert!(!caps_paused_with_reply_form.can_steer);
+    assert!(caps_paused_with_reply_form.can_switch_agent);
+
+    // 3. Paused run after resume queued (pending_reply=true): resume & steer disabled to avoid duplicates
+    let caps_pending =
+        compute_ticket_intervention_capabilities("blocked", Some(&paused_run), true, true);
+    assert!(caps_pending.can_intervene);
+    assert!(caps_pending.is_paused);
+    assert!(!caps_pending.can_resume);
+    assert!(!caps_pending.can_steer);
+    assert!(caps_pending.can_switch_agent);
+
+    // 4. Finished / abandoned runs cannot intervene or be treated as paused
+    let finished_run = Run {
+        state: Some("finished".to_string()),
+        block_reason: Some("paused".to_string()),
+        ..active_run.clone()
+    };
+    assert!(!is_run_paused("blocked", Some(&finished_run)));
+    let caps_finished =
+        compute_ticket_intervention_capabilities("blocked", Some(&finished_run), false, false);
+    assert!(!caps_finished.is_paused);
+    assert!(!caps_finished.can_intervene);
+    assert!(!caps_finished.can_pause);
+    assert!(!caps_finished.can_resume);
+    assert!(!caps_finished.can_steer);
+    assert!(!caps_finished.can_switch_agent);
+
+    // 5. Board card context and Tickets table rows mirror pause/resume state
+    let ticket_active = Ticket {
+        gid: "g1".to_string(),
+        key: "TP-1".to_string(),
+        name: "Running".to_string(),
+        stage: "in_progress".to_string(),
+        assigned: 1,
+        ..Default::default()
+    };
+    let ticket_paused = Ticket {
+        gid: "g2".to_string(),
+        key: "TP-2".to_string(),
+        name: "Paused".to_string(),
+        stage: "blocked".to_string(),
+        assigned: 1,
+        ..Default::default()
+    };
+    let ticket_paused_pending = Ticket {
+        gid: "g3".to_string(),
+        key: "TP-3".to_string(),
+        name: "Paused with pending resume".to_string(),
+        stage: "blocked".to_string(),
+        reply: Some("이어서 진행".to_string()),
+        assigned: 1,
+        ..Default::default()
+    };
+    let dash = DashboardState {
+        tickets: vec![
+            ticket_active.clone(),
+            ticket_paused.clone(),
+            ticket_paused_pending.clone(),
+        ],
+        runs: vec![
+            active_run,
+            Run {
+                id: 6,
+                ticket_gid: "g2".to_string(),
+                state: Some("active".to_string()),
+                block_reason: Some("paused".to_string()),
+                ..Default::default()
+            },
+            Run {
+                id: 7,
+                ticket_gid: "g3".to_string(),
+                state: Some("active".to_string()),
+                block_reason: Some("paused".to_string()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let ctx_active = compute_ticket_card_context(&dash, &ticket_active);
+    assert!(ctx_active.is_active_run);
+    assert!(ctx_active.can_pause);
+    assert!(!ctx_active.is_paused);
+    assert!(!ctx_active.can_resume);
+
+    let ctx_paused = compute_ticket_card_context(&dash, &ticket_paused);
+    assert!(!ctx_paused.is_active_run);
+    assert!(!ctx_paused.can_pause);
+    assert!(ctx_paused.is_paused);
+    assert!(ctx_paused.can_resume);
+
+    let ctx_paused_pending = compute_ticket_card_context(&dash, &ticket_paused_pending);
+    assert!(ctx_paused_pending.is_paused);
+    assert!(!ctx_paused_pending.can_resume);
+
+    let rows = build_ticket_table_rows(&dash, None, &TicketTableFilter::default(), Utc::now());
+    let row_g1 = rows.iter().find(|r| r.ticket.gid == "g1").unwrap();
+    let row_g2 = rows.iter().find(|r| r.ticket.gid == "g2").unwrap();
+    let row_g3 = rows.iter().find(|r| r.ticket.gid == "g3").unwrap();
+    assert!(row_g1.is_active_run && row_g1.can_pause && !row_g1.is_paused && !row_g1.can_resume);
+    assert!(!row_g2.is_active_run && !row_g2.can_pause && row_g2.is_paused && row_g2.can_resume);
+    assert!(!row_g3.is_active_run && row_g3.is_paused && !row_g3.can_resume);
+}

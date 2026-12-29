@@ -56,7 +56,9 @@ use crate::types::{
     ExternalMilestoneSubtask, FileTokenResponse, InboxResponse, LanMe, LanMeOutcome,
     MilestoneDoneRequest, NotificationPriority, OkResponse, ProjectMemory,
     ProjectMemorySaveResponse, ProjectsResponse, ReplyRequest, ReviewsResponse, ServerMeta,
-    ServerMetaProbe, SkipRequest, ThemeList, TicketHistoryDetail,
+    ServerMetaProbe, SkipRequest, ThemeList, TicketHistoryDetail, TicketPauseRequest,
+    TicketPauseResponse, TicketResumeRequest, TicketResumeResponse, TicketSteerRequest,
+    TicketSteerResponse, TicketSwitchAgentRequest, TicketSwitchAgentResponse,
 };
 use crate::usage::AgentUsage;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, HeaderMap, HeaderValue, ORIGIN};
@@ -345,6 +347,41 @@ impl TpClient {
             ticket: ticket.to_string(),
         };
         self.post_json("/api/drop", &req).await
+    }
+
+    pub async fn pause_ticket(&self, ticket: &str) -> Result<TicketPauseResponse, CoreError> {
+        let req = TicketPauseRequest {
+            ticket: ticket.to_string(),
+        };
+        self.post_json("/api/tickets/pause", &req).await
+    }
+
+    pub async fn resume_ticket(
+        &self,
+        ticket: &str,
+        text: Option<&str>,
+    ) -> Result<TicketResumeResponse, CoreError> {
+        let req = TicketResumeRequest::new(ticket, text);
+        self.post_json("/api/tickets/resume", &req).await
+    }
+
+    pub async fn steer_ticket(
+        &self,
+        ticket: &str,
+        text: &str,
+    ) -> Result<TicketSteerResponse, CoreError> {
+        let req = TicketSteerRequest {
+            ticket: ticket.to_string(),
+            text: text.to_string(),
+        };
+        self.post_json("/api/tickets/steer", &req).await
+    }
+
+    pub async fn switch_ticket_agent(
+        &self,
+        req: &TicketSwitchAgentRequest,
+    ) -> Result<TicketSwitchAgentResponse, CoreError> {
+        self.post_json("/api/tickets/switch-agent", req).await
     }
 
     pub async fn override_checks(
