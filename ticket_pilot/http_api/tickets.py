@@ -1,12 +1,16 @@
 """Dashboard ticket, review, milestone and deploy HTTP handlers."""
 import json
+import sqlite3
 import threading
+import time
 from contextlib import closing
+from pathlib import Path
 
 from .. import agent_fallback
 from .. import checks as K
 from .. import deploy as D
 from .. import devserver as DS
+from .. import lan as L
 from .. import milestone as MS
 from .. import notion_tickets
 from .. import pipeline as P
@@ -19,6 +23,10 @@ from ..config_runtime import project_map, repo_rules, settings
 from ..runtime import ROOT
 from ..storage.db import db
 from ..storage.records import meta_get, meta_set
+from . import stream
+
+RUN_STREAM_POLL_INTERVAL = 0.08
+RUN_STREAM_DB_INTERVAL = 0.4
 
 _sync_lock = threading.Lock()
 
@@ -135,6 +143,233 @@ def factory_repo(name: str) -> dict:
 
 def get_state(req):
     return req._send(200, state())
+
+
+def _load_run_row(run_id: int) -> dict | None:
+    with closing(db()) as con:
+        row = con.execute(
+            "SELECT id, ticket_gid, repo, worktree_name, terminal, state, created_at, updated_at FROM runs WHERE id=?",
+            (run_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def _run_meta(handle: str | None) -> dict:
+    log = runner.log_path(handle)
+    if log is None:
+        return {}
+    try:
+        data = json.loads(Path(f"{log}.json").read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def get_runs_activity(req):
+    q = req.query(keep_blank_values=True)
+    with closing(db()) as con:
+        if "ticket" in q:
+            values = q.get("ticket") or []
+            if len(values) != 1 or not values[0]:
+                return req._send(400, {"error": "ticket 파라미터가 필요해요"})
+            rows = [
+                dict(r)
+                for r in con.execute(
+                    "SELECT id, terminal FROM runs WHERE ticket_gid=? AND removed_at IS NULL ORDER BY id",
+                    (values[0],),
+                )
+            ]
+        else:
+            rows = [
+                dict(r)
+                for r in con.execute(
+                    "SELECT id, terminal FROM runs WHERE state='active' AND removed_at IS NULL ORDER BY id"
+                )
+            ]
+    return req._send(200, {str(r["id"]): runner.run_activity_summary(r["terminal"]) for r in rows})
+
+
+def get_run_stream(req):
+    q = req.query()
+    run_id_raw = (q.get("run_id") or [""])[0]
+    if not run_id_raw.isascii() or not run_id_raw.isdigit() or int(run_id_raw) <= 0:
+        return req._send(400, {"error": "잘못된 run_id예요"})
+    run_id = int(run_id_raw)
+    row = _load_run_row(run_id)
+    if row is None:
+        return req._send(404, {"error": "not found"})
+
+    hub = stream.hub_for(req.server)
+    close_event = hub.acquire_slot()
+    if close_event is None:
+        if hub.closed:
+            return req._send(503, {"error": "서버가 종료 중이에요"})
+        return req._send(
+            503,
+            {"error": "실시간 연결 한도에 도달했어요. 잠시 뒤 다시 시도하세요"},
+            headers=[("Retry-After", "5")],
+        )
+
+    req.close_connection = True
+    try:
+        req.connection.settimeout(stream.WRITE_TIMEOUT)
+    except OSError:
+        pass
+
+    seq = 0
+
+    def emit(event_name: str, payload: dict, *, prefix: str = "") -> None:
+        nonlocal seq
+        seq += 1
+        frame = f"{prefix}id: {seq}\nevent: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
+        stream._write_frame(req, frame)
+
+    def emit_snapshot(cur_row: dict, cur_handle: str | None, cur_running: bool, *, first: bool = False):
+        cur_meta = _run_meta(cur_handle)
+        cur_reader = runner.open_stream(cur_handle, include_timestamps=True) if cur_handle else None
+        if cur_reader is not None:
+            cur_reader.poll(eof=not cur_running)
+        snap = (
+            cur_reader.activity_snapshot()
+            if cur_reader is not None
+            else {"text": "", "tools": [], "log": "", "total_tool_calls": 0, "last_event_at": None}
+        )
+        emit(
+            "snapshot",
+            {
+                "run_id": run_id,
+                "ticket_gid": cur_row["ticket_gid"],
+                "running": cur_running,
+                "agent": cur_meta.get("agent") or "",
+                "model": cur_meta.get("model"),
+                "started_at": cur_meta.get("started"),
+                **snap,
+            },
+            prefix=f"retry: {stream.RETRY_MS}\n" if first else "",
+        )
+        return cur_reader
+
+    def emit_reader_events(cur_reader, *, eof: bool) -> bool:
+        emitted = False
+        for ev in cur_reader.poll(eof=eof):
+            ev_type = ev["type"]
+            payload = {k: v for k, v in ev.items() if k != "type"}
+            payload["run_id"] = run_id
+            payload["last_event_at"] = cur_reader.last_event_at
+            if ev_type == "tool":
+                payload["total_tool_calls"] = cur_reader.total_tool_calls
+            emit(ev_type, payload)
+            emitted = True
+        return emitted
+
+    try:
+        req.send_response(200)
+        req.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        req.send_header("Cache-Control", "no-cache")
+        req.send_header("Connection", "close")
+        req.send_header("X-Accel-Buffering", "no")
+        req.end_headers()
+
+        handle = row["terminal"]
+        is_running = bool(row["state"] == "active" and handle and runner.running(handle))
+        reader = emit_snapshot(row, handle, is_running, first=True)
+
+        if not is_running:
+            _, exit_code = runner.agent_state(handle) if handle else (False, None)
+            emit(
+                "done",
+                {
+                    "run_id": run_id,
+                    "ticket_gid": row["ticket_gid"],
+                    "running": False,
+                    "state": row["state"],
+                    "exit_code": exit_code,
+                },
+            )
+            return
+
+        last_activity = time.monotonic()
+        last_auth_check = last_activity
+        last_db_check = last_activity
+
+        while not close_event.is_set() and not hub._server_is_stopping():
+            if reader is not None and emit_reader_events(reader, eof=False):
+                last_activity = time.monotonic()
+
+            now = time.monotonic()
+            if not req.local and now - last_auth_check >= stream.HEARTBEAT_INTERVAL:
+                try:
+                    if L.session_login(req._session_token(), L.org()) is None:
+                        break
+                except sqlite3.Error:
+                    pass
+                last_auth_check = now
+
+            if not handle or not runner.running(handle) or now - last_db_check >= RUN_STREAM_DB_INTERVAL:
+                last_db_check = now
+                cur_row = _load_run_row(run_id)
+                if cur_row is None:
+                    emit(
+                        "done",
+                        {
+                            "run_id": run_id,
+                            "ticket_gid": row["ticket_gid"],
+                            "running": False,
+                            "state": "deleted",
+                            "exit_code": None,
+                        },
+                    )
+                    break
+                row = cur_row
+                next_handle = row["terminal"]
+                if next_handle != handle:
+                    handle = next_handle
+                    still_running = bool(row["state"] == "active" and handle and runner.running(handle))
+                    reader = emit_snapshot(row, handle, still_running)
+                    last_activity = time.monotonic()
+                    if not still_running:
+                        _, exit_code = runner.agent_state(handle) if handle else (False, None)
+                        emit(
+                            "done",
+                            {
+                                "run_id": run_id,
+                                "ticket_gid": row["ticket_gid"],
+                                "running": False,
+                                "state": row["state"],
+                                "exit_code": exit_code,
+                            },
+                        )
+                        break
+                    continue
+                if row["state"] != "active" or not handle or not runner.running(handle):
+                    if reader is not None:
+                        emit_reader_events(reader, eof=True)
+                    _, exit_code = runner.agent_state(handle) if handle else (False, None)
+                    emit(
+                        "done",
+                        {
+                            "run_id": run_id,
+                            "ticket_gid": row["ticket_gid"],
+                            "running": False,
+                            "state": row["state"],
+                            "exit_code": exit_code,
+                        },
+                    )
+                    break
+
+            if stream._peer_closed(req.connection):
+                break
+
+            now = time.monotonic()
+            if now - last_activity >= stream.HEARTBEAT_INTERVAL:
+                stream._write_frame(req, b": keep-alive\n\n")
+                last_activity = now
+
+            close_event.wait(timeout=RUN_STREAM_POLL_INTERVAL)
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError, ValueError):
+        pass
+    finally:
+        hub.release_slot()
 
 
 def get_history(req):

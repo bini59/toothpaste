@@ -8,6 +8,7 @@ import { streamPollingInterval, useStreamConnected } from "../app/stream";
 import { StageBadge } from "../components/StageBadge";
 import type { Project, Ticket } from "../types";
 import { Button, cn } from "../ui";
+import { LiveRunPanel } from "./blocked/LiveRunPanel";
 import { ExternalLink, linkClass, pendingReplyRecord, TicketTimeline, type TicketHistory } from "./blocked/Timeline";
 
 function TicketReply({ project, gid, recordId, pending, onError, onChanged }: {
@@ -49,8 +50,8 @@ function TicketReply({ project, gid, recordId, pending, onError, onChanged }: {
 }
 
 /** @testonly */
-export function TicketDetail({ history, settingsHref, onChanged }: {
-  history: TicketHistory; settingsHref: string; onChanged: () => Promise<void>;
+export function TicketDetail({ history, settingsHref, onChanged, activeRunId }: {
+  history: TicketHistory; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null;
 }) {
   const { project, ticket, current_block: block } = history;
   const [replyError, setReplyError] = useState("");
@@ -66,6 +67,7 @@ export function TicketDetail({ history, settingsHref, onChanged }: {
         </div>
         <h2 className="wrap-anywhere text-sm font-bold text-text-main">{ticket.name}</h2>
       </div>
+      {activeRunId != null && <LiveRunPanel key={activeRunId} runId={activeRunId} onDone={onChanged} />}
       <TicketTimeline history={history} settingsHref={settingsHref} />
       {replyError && <p role="alert" className="px-3 py-2 text-sm text-danger-700">{replyError}</p>}
       {actionRecord && (
@@ -76,8 +78,8 @@ export function TicketDetail({ history, settingsHref, onChanged }: {
   );
 }
 
-function TicketHistoryView({ projectId, gid, settingsHref, onChanged }: {
-  projectId: string; gid: string; settingsHref: string; onChanged: () => Promise<void>;
+function TicketHistoryView({ projectId, gid, settingsHref, onChanged, activeRunId }: {
+  projectId: string; gid: string; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null;
 }) {
   const queryClient = useQueryClient();
   const streamConnected = useStreamConnected();
@@ -109,33 +111,38 @@ function TicketHistoryView({ projectId, gid, settingsHref, onChanged }: {
         <Button size="sm" variant="secondary" onClick={() => void reload()}>다시 시도</Button>
         {notFound && <a href={projectHref(projectId, "board")} className={linkClass}>프로젝트 보드 열기</a>}
       </div>}
-      {history ? <TicketDetail history={history} settingsHref={settingsHref} onChanged={afterReply} />
+      {history ? <TicketDetail history={history} settingsHref={settingsHref} onChanged={afterReply} activeRunId={activeRunId} />
         : !error && <p role="status" className="p-3 text-sm text-text-muted">작업 기록을 불러오는 중…</p>}
     </>
   );
 }
 
-export function BlockedTickets({ project, tickets, gid, settingsHref, onChanged }: {
-  project: Project; tickets: Ticket[]; gid: string; settingsHref: string; onChanged: () => Promise<void>;
+export function BlockedTickets({ project, tickets, gid, settingsHref, onChanged, activeRunId }: {
+  project: Project; tickets: Ticket[]; gid: string; settingsHref: string; onChanged: () => Promise<void>; activeRunId?: number | null;
 }) {
+  const backHref = tickets.length > 0 ? projectHref(project.id, "blocked") : projectHref(project.id, "board");
+  const backLabel = tickets.length > 0 ? "막힘 목록" : "보드";
+  const hideSidebar = Boolean(gid && tickets.length === 0 && activeRunId != null);
   return (
     <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-      <nav aria-label="막힌 티켓 목록"
-        className={cn("min-w-0 flex-col gap-1 overflow-y-auto border-border p-2 lg:w-[280px] lg:shrink-0 lg:border-r", gid ? "hidden lg:flex" : "flex")}>
-        {tickets.length ? tickets.map((t) => (
-          <a key={t.gid} href={blockedTicketHref(project.id, t.gid)} aria-current={t.gid === gid ? "page" : undefined}
-            className={cn("block rounded-lg px-3 py-2 text-sm transition-colors", t.gid === gid ? "bg-primary-50 text-primary-700" : "text-text-main hover:bg-grey-50")}>
-            <span className="flex flex-wrap items-center gap-2 text-xs text-text-muted">{t.key}<StageBadge stage={t.stage} /></span>
-            <span className="mt-1 block wrap-anywhere font-medium">{t.name}</span>
-          </a>
-        )) : <p className="px-3 py-6 text-center text-sm text-text-muted">막힌 티켓이 없어요.</p>}
-      </nav>
+      {!hideSidebar && (
+        <nav aria-label="막힌 티켓 목록"
+          className={cn("min-w-0 flex-col gap-1 overflow-y-auto border-border p-2 lg:w-[280px] lg:shrink-0 lg:border-r", gid ? "hidden lg:flex" : "flex")}>
+          {tickets.length ? tickets.map((t) => (
+            <a key={t.gid} href={blockedTicketHref(project.id, t.gid)} aria-current={t.gid === gid ? "page" : undefined}
+              className={cn("block rounded-lg px-3 py-2 text-sm transition-colors", t.gid === gid ? "bg-primary-50 text-primary-700" : "text-text-main hover:bg-grey-50")}>
+              <span className="flex flex-wrap items-center gap-2 text-xs text-text-muted">{t.key}<StageBadge stage={t.stage} /></span>
+              <span className="mt-1 block wrap-anywhere font-medium">{t.name}</span>
+            </a>
+          )) : <p className="px-3 py-6 text-center text-sm text-text-muted">막힌 티켓이 없어요.</p>}
+        </nav>
+      )}
       {gid ? (
         <section className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <a href={projectHref(project.id, "blocked")} className={cn("flex items-center gap-1 border-b border-border px-3 py-2 text-xs lg:hidden", linkClass)}>
-            <ArrowLeft aria-hidden className="h-3.5 w-3.5" /> 막힘 목록
+          <a href={backHref} className={cn("flex items-center gap-1 border-b border-border px-3 py-2 text-xs lg:hidden", linkClass)}>
+            <ArrowLeft aria-hidden className="h-3.5 w-3.5" /> {backLabel}
           </a>
-          <TicketHistoryView key={gid} projectId={project.id} gid={gid} settingsHref={settingsHref} onChanged={onChanged} />
+          <TicketHistoryView key={gid} projectId={project.id} gid={gid} settingsHref={settingsHref} onChanged={onChanged} activeRunId={activeRunId} />
         </section>
       ) : tickets.length > 0 && <p className="hidden flex-1 p-4 text-sm text-text-muted lg:block">티켓을 선택해 막힌 내용을 확인하세요.</p>}
     </div>

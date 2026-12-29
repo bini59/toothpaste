@@ -786,7 +786,7 @@ def relaunch(con, r, brief: str, tag: str, *, ticket=None, before_relaunch=None)
     launch_agent = sel.agent
     handle = R.launch(r["worktree_path"], brief, tag, repo_path=rp["path"] if rp else None,
                       agent=launch_agent, capture_final=True, repo=r["repo"],
-                      wake_targets=("review",))
+                      wake_targets=("review",), stream_events=True, split_stderr=True)
     if pinned is None and sel.from_pool and sel.agent:
         con.execute(
             "UPDATE runs SET agent_json=? WHERE id=? AND agent_json IS NULL",

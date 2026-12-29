@@ -395,6 +395,7 @@ def agent_exits(con, *, run_ids=None) -> None:
                                 r["worktree_path"], saved_prompt, r["worktree_name"],
                                 repo_path=rp["path"] if rp else None, agent=sel.agent,
                                 capture_final=True, repo=r["repo"], wake_targets=("review",),
+                                stream_events=True, split_stderr=True,
                             )
                             tried.append(sel.tool)
                             meta_set(con, tried_key, tried)

@@ -121,9 +121,10 @@ export function TicketTimeline({ history, settingsHref }: { history: TicketHisto
     if (target) anchor.current?.scrollIntoView({ block: "center" });
   }, [target]);
 
+  const hasBlockHistory = history.timeline.some((entry) => entry.kind === "block" || entry.kind === "configuration");
   return (
     <div className="min-h-0 flex-1 overflow-y-auto p-3 text-sm">
-      {!history.current_block && <p className="mb-3 text-text-muted">현재 막힘이 해소됐어요.</p>}
+      {!history.current_block && hasBlockHistory && <p className="mb-3 text-text-muted">현재 막힘이 해소됐어요.</p>}
       {history.timeline.length ? (
         <ol aria-label="티켓 작업 기록" className="space-y-3">
           {history.timeline.map((entry) => (
