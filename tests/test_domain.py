@@ -44,7 +44,7 @@ class DomainTypesTest(unittest.TestCase):
         self.assertEqual({s.value for s in TicketSource}, {"asana", "github", "notion", "none"})
         self.assertEqual(
             {b.value for b in BlockReason},
-            {"blocked", "violation", "agent_exit", "agent_timeout", "agent_limit", "rework_cap", "check_fail"},
+            {"blocked", "paused", "violation", "agent_exit", "agent_timeout", "agent_limit", "rework_cap", "check_fail"},
         )
 
     def test_ticket_source_and_milestone_helpers(self):

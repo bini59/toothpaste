@@ -384,9 +384,10 @@ def agent_exits(con, *, run_ids=None) -> None:
                     cfg=cfg.get("stall"),
                     on_new_stall=_notify_stall,
                 )
+                con.commit()
                 continue
-            stall.clear_state(con, r["id"])
             R.stop(r["terminal"])
+            stall.clear_state(con, r["id"])
             stopped_at, code = _now_time(), None
         else:
             stall.clear_state(con, r["id"])
