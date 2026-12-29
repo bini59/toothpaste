@@ -13,6 +13,7 @@ from . import metrics_usage as MU
 from . import milestone_state as M
 from . import notifications as N
 from . import runner as R
+from . import stall
 from . import wake
 from .config_runtime import feature_base, repo_rules, settings
 from .effects import active_effects
@@ -95,6 +96,7 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
             continue
         if not w:
             con.execute("UPDATE runs SET state=?, updated_at=? WHERE id=?", (RunState.ABANDONED, now(), r["id"]))
+            stall.clear_state(con, r["id"])
             event(con, "abandoned", f"run {r['id']} worktree gone ({r['worktree_name']})", r["ticket_gid"],
                   run_id=r["id"], data={"reason": "worktree_gone", "repo": r["repo"], "worktree": r["worktree_name"]})
             continue
@@ -314,6 +316,7 @@ def refresh_prs(con, r, branch, *, prefetched=None) -> int:
             "UPDATE runs SET state=?, updated_at=? WHERE id=? AND state=?",
             (RunState.FINISHED, now(), r["id"], RunState.ACTIVE),
         )
+        stall.clear_state(con, r["id"])
         con.commit()
     return found_prs
 
@@ -351,9 +354,42 @@ def agent_exits(con, *, run_ids=None) -> None:
                 if max_tokens and usage_tokens is not None and usage_tokens > max_tokens:
                     exceeded.append(f"tokens {usage_tokens:,}/{max_tokens:,} (agent_max_tokens)")
             if not (timed_out or exceeded):
+                snap = R.run_activity_snapshot(r["terminal"])
+                if snap.get("started_at") is None and started is not None:
+                    snap["started_at"] = started
+
+                def _notify_stall(signal, _state, *, _run=r):
+                    N.agent_stalled(con, _run["ticket_gid"], _run["repo"], reason=signal.reason, detail=signal.detail)
+                    event(
+                        con,
+                        "agent_stalled",
+                        f"{_run['worktree_name']}: 정체 의심 · {signal.reason} ({signal.detail})",
+                        _run["ticket_gid"],
+                        run_id=_run["id"],
+                        data={
+                            "repo": _run["repo"],
+                            "kind": signal.kind,
+                            "reason": signal.reason,
+                            "detail": signal.detail,
+                            "terminal": _run["terminal"],
+                        },
+                    )
+
+                stall.check_and_record(
+                    con,
+                    run_id=r["id"],
+                    terminal=r["terminal"],
+                    snapshot=snap,
+                    now_ts=now_ts,
+                    cfg=cfg.get("stall"),
+                    on_new_stall=_notify_stall,
+                )
                 continue
+            stall.clear_state(con, r["id"])
             R.stop(r["terminal"])
             stopped_at, code = _now_time(), None
+        else:
+            stall.clear_state(con, r["id"])
         limit_exceeded = bool(exceeded)
         pr = run_pr(con, r["id"])
         log_path = r["terminal"].split(" ", 1)[-1]
@@ -466,6 +502,7 @@ def flag_violation(con, r, what: str, ref: str) -> bool:
         "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=?, updated_at=? WHERE id=?",
         (WorkspaceStatus.TODO, msg, BlockReason.VIOLATION, now(), r["id"]),
     )
+    stall.clear_state(con, r["id"])
     block_id = N.blocked(con, r["ticket_gid"], msg, r["repo"])
     event(con, "violation", f"{t['key'] if t else r['worktree_name']}: {what} ({ref})", r["ticket_gid"],
           block_id=block_id, run_id=r["id"], data={"repo": r["repo"], "ref": ref})
@@ -554,6 +591,7 @@ def ws_set(status: str, comment: str, path: str = ".", *, restage) -> None:
                 "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=?, updated_at=? WHERE id=?",
                 (status, comment, reason, now(), r["id"]),
             )
+            stall.clear_state(con, r["id"])
             MU.workspace_signal(con, r["terminal"])
             if reason is not None:
                 if changed or not N.matches_block(N.latest_block(con, r["ticket_gid"]), comment):

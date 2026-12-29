@@ -40,6 +40,7 @@ _TOPIC_QUERIES: dict[str, tuple[str, ...]] = {
         "FROM staging_diffs ORDER BY repo",
         "SELECT k, v FROM meta WHERE k IN ('last_sync', 'last_scan', 'release_hold', 'last_diff_scan', "
         "'update_check', 'automations', 'dev_servers') ORDER BY k",
+        "SELECT k, v FROM meta WHERE k LIKE 'stall_state:%' ORDER BY k",
         "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM settings_history",
         "SELECT ns, k, v FROM config_global ORDER BY ns, k",
         "SELECT name, updated_at FROM config_repos ORDER BY name",

@@ -6,6 +6,7 @@ import os
 import re
 import time
 from collections import OrderedDict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ LOG_LIMIT = 4000
 MAX_TOOLS = 100
 SEEN_TOOL_IDS_LIMIT = 2000
 SUMMARY_LIMIT = 140
+ERROR_LIMIT = 200
 INPUT_JSON_BUF_LIMIT = 4096
 
 _SUMMARY_KEYS = (
@@ -47,6 +49,27 @@ def _compact(text: object, limit: int = SUMMARY_LIMIT) -> str:
     if len(single) <= limit:
         return single
     return single[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _compact_tail(text: object, limit: int = ERROR_LIMIT) -> str:
+    if not isinstance(text, str):
+        return ""
+    single = " ".join(text.split())
+    if len(single) <= limit:
+        return single
+    return "…" + single[-(limit - 1) :].lstrip()
+
+
+def _parse_event_ts(ev: dict) -> float | None:
+    raw = ev.get("timestamp")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return datetime.fromisoformat(raw.strip().replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
 
 
 def _tool_summary(name: str, args: object) -> str:
@@ -211,8 +234,37 @@ class TurnStreamReader:
         self.text = _trim_tail(self.text + delta, TEXT_LIMIT)
         events.append({"type": "delta", "text": delta})
 
-    def _upsert_tool(self, tid: str, name: str, status: str, summary: str, events: list[dict]) -> None:
+    @staticmethod
+    def _error_text(val: object) -> str:
+        if isinstance(val, str):
+            return _compact_tail(val, ERROR_LIMIT)
+        if isinstance(val, dict):
+            msg = val.get("message") or val.get("error") or val.get("detail")
+            if isinstance(msg, str):
+                return _compact_tail(msg, ERROR_LIMIT)
+        if isinstance(val, list):
+            parts = []
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    parts.append(item.strip())
+                elif isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip():
+                    parts.append(item["text"].strip())
+            if parts:
+                return _compact_tail(" ".join(parts), ERROR_LIMIT)
+        return ""
+
+    def _upsert_tool(
+        self,
+        tid: str,
+        name: str,
+        status: str,
+        summary: str,
+        events: list[dict],
+        *,
+        error: str = "",
+    ) -> None:
         ts = self._event_ts if self._event_ts is not None else time.time()
+        compact_err = _compact(error, ERROR_LIMIT) if status == "failed" and error else ""
         idx = self._tool_index.get(tid)
         if idx is not None:
             existing = self.tools[idx]
@@ -229,16 +281,21 @@ class TurnStreamReader:
                 "started_at": existing.get("started_at"),
                 "finished_at": finished_at,
             }
+            if status == "failed":
+                err_val = compact_err or str(existing.get("error") or "")
+                if err_val:
+                    merged["error"] = err_val
             if (
                 merged["name"] == existing["name"]
                 and merged["status"] == existing["status"]
                 and merged["summary"] == existing["summary"]
+                and merged.get("error") == existing.get("error")
             ):
                 return
             self.tools[idx] = merged
             events.append({"type": "tool", **self._tool_payload(merged)})
             return
-        entry = {
+        entry: dict[str, Any] = {
             "id": tid,
             "name": name or "tool",
             "status": status,
@@ -246,6 +303,8 @@ class TurnStreamReader:
             "started_at": ts,
             "finished_at": ts if status in ("completed", "failed") else None,
         }
+        if compact_err:
+            entry["error"] = compact_err
         if len(self.tools) >= MAX_TOOLS:
             dropped = self.tools.pop(0)
             self._tool_index.pop(dropped["id"], None)
@@ -299,12 +358,18 @@ class TurnStreamReader:
         if not isinstance(ev, dict):
             return
         self._saw_json = True
-        if self.agent == "agy":
-            self._parse_agy(ev, events)
-        elif self.agent == "claude":
-            self._parse_claude(ev, events)
-        elif self.agent == "codex":
-            self._parse_codex_json(ev, events)
+        prev_ts = self._event_ts
+        if (ev_ts := _parse_event_ts(ev)) is not None:
+            self._event_ts = ev_ts
+        try:
+            if self.agent == "agy":
+                self._parse_agy(ev, events)
+            elif self.agent == "claude":
+                self._parse_claude(ev, events)
+            elif self.agent == "codex":
+                self._parse_codex_json(ev, events)
+        finally:
+            self._event_ts = prev_ts
 
     # ---- Antigravity (agy) ----
 
@@ -342,16 +407,26 @@ class TurnStreamReader:
                 call_args = tool_info.get("call") if "call" in tool_info else su.get("args")
                 summary = _tool_summary(str(name), call_args)
                 state = str(su.get("state") or "").upper()
+                err_text = ""
                 if state in ("DONE", "COMPLETED", "SUCCESS"):
                     res = tool_info.get("result") if isinstance(tool_info.get("result"), dict) else {}
                     exit_code = res.get("exit_code")
-                    has_err = bool(res.get("error") or su.get("error"))
-                    status = "failed" if has_err or (type(exit_code) is int and exit_code != 0) else "completed"
+                    raw_err = res.get("error") or su.get("error")
+                    has_err = bool(raw_err)
+                    if has_err or (type(exit_code) is int and exit_code != 0):
+                        status = "failed"
+                        err_text = self._error_text(raw_err) or (f"exit {exit_code}" if type(exit_code) is int else "")
+                    else:
+                        status = "completed"
                 elif state in ("ERROR", "FAILED", "CANCELED", "CANCELLED"):
+                    res = tool_info.get("result") if isinstance(tool_info.get("result"), dict) else {}
+                    raw_err = res.get("error") or su.get("error")
+                    exit_code = res.get("exit_code")
                     status = "failed"
+                    err_text = self._error_text(raw_err) or (f"exit {exit_code}" if type(exit_code) is int and exit_code != 0 else "")
                 else:
                     status = "running"
-                self._upsert_tool(tid, str(name), status, summary, events)
+                self._upsert_tool(tid, str(name), status, summary, events, error=err_text)
         elif kind == "result":
             res = ev.get("result")
             if not isinstance(res, dict):
@@ -481,8 +556,10 @@ class TurnStreamReader:
                     tid = block.get("tool_use_id")
                     if isinstance(tid, str) and tid in self._tool_index:
                         existing = self.tools[self._tool_index[tid]]
-                        status = "failed" if block.get("is_error") else "completed"
-                        self._upsert_tool(tid, existing["name"], status, existing["summary"], events)
+                        is_err = bool(block.get("is_error"))
+                        status = "failed" if is_err else "completed"
+                        err_text = self._error_text(block.get("content")) if is_err else ""
+                        self._upsert_tool(tid, existing["name"], status, existing["summary"], events, error=err_text)
         elif ev_type == "result":
             is_err = bool(ev.get("is_error"))
             self._finish_running_tools("failed" if is_err else "completed", events)
@@ -547,7 +624,12 @@ class TurnStreamReader:
             if tool_spec is not None:
                 self._codex_json_tools = True
                 name, status, summary = tool_spec
-                self._upsert_tool(iid, name, status, summary, events)
+                err_text = ""
+                if status == "failed":
+                    err_text = self._error_text(item.get("error")) or self._error_text(item.get("aggregated_output"))
+                    if not err_text and type(item.get("exit_code")) is int and item.get("exit_code") != 0:
+                        err_text = f"exit {item['exit_code']}"
+                self._upsert_tool(iid, name, status, summary, events, error=err_text)
             return
         if ev_type == "turn.completed":
             self._finish_running_tools("completed", events)
@@ -619,7 +701,12 @@ class TurnStreamReader:
             self._finish_last_stderr_tool("completed", events)
             return
         if m := _CODEX_EXITED_RE.match(stripped):
-            self._finish_last_stderr_tool("completed" if int(m.group(1)) == 0 else "failed", events)
+            code = int(m.group(1))
+            self._finish_last_stderr_tool(
+                "completed" if code == 0 else "failed",
+                events,
+                error=f"exit {code}" if code != 0 else "",
+            )
             return
         if m := _CODEX_MCP_RE.match(stripped):
             self._codex_stderr_seq += 1
@@ -631,10 +718,10 @@ class TurnStreamReader:
                 events,
             )
 
-    def _finish_last_stderr_tool(self, status: str, events: list[dict]) -> None:
+    def _finish_last_stderr_tool(self, status: str, events: list[dict], *, error: str = "") -> None:
         for t in reversed(self.tools):
             if t["id"].startswith("codex-err-") and t["status"] == "running":
-                self._upsert_tool(t["id"], t["name"], status, t["summary"], events)
+                self._upsert_tool(t["id"], t["name"], status, t["summary"], events, error=error)
                 return
 
 

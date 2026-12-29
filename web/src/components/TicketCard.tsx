@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { CheckCircle2, Loader2, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Loader2, XCircle } from "lucide-react";
 import { Badge, Button, Card } from "../ui";
 import { blockedTicketHref } from "../app/navigation";
 import {
@@ -227,6 +227,22 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
           {verdictInfo && <Badge status={verdictInfo[1]}>{verdictInfo[0]}</Badge>}
           {conflict && <Badge status="danger">{pr.base ?? "base"} 충돌</Badge>}
           <CheckBadges checks={pr.checks} />
+        </div>
+      )}
+      {isActiveRun && run?.stall && (
+        <div
+          data-testid="run-stall-warning"
+          className="mt-2 space-y-0.5 rounded-lg border border-warning-200 bg-warning-50 px-2.5 py-2 text-xs text-warning-800"
+        >
+          <Badge status="warning" className="gap-1">
+            <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
+            정체 의심 · {run.stall.reason}
+          </Badge>
+          {run.stall.detail && (
+            <p className="truncate text-[11px] leading-4 text-warning-800" title={run.stall.detail}>
+              {run.stall.detail}
+            </p>
+          )}
         </div>
       )}
       {isActiveRun && (activity || run) && (

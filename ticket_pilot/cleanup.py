@@ -39,7 +39,7 @@ import subprocess
 import tempfile
 
 from . import runner as R
-from . import devserver, worktree_dev
+from . import devserver, stall, worktree_dev
 from .config_runtime import project_map
 from .effects import active_effects
 from .integrations.github import gh_json
@@ -370,6 +370,8 @@ def _finish(con, path: str, runs: list, base: dict, note: str, label: str, metho
     if ids:
         con.execute(f"UPDATE runs SET removed_at=?, state=CASE WHEN state='active' THEN 'finished' ELSE state END, "
                     f"updated_at=? WHERE id IN ({','.join('?' * len(ids))})", (now(), now(), *ids))
+        for rid in ids:
+            stall.clear_state(con, rid)
     else:
         con.execute("DELETE FROM meta WHERE k=?", (f"dispatch_pending:{path}",))
     _upsert(con, path, status="removed", reason=note, removed_at=now(), **base)

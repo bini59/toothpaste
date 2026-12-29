@@ -36,6 +36,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import notifications as N
+from . import stall
 from . import wake
 from .config_runtime import project_map, settings
 from .domain import BlockReason, CheckStatus, WorkspaceStatus, run_block_reason
@@ -364,6 +365,7 @@ def _escalate_unchanged(con, p, log=print) -> bool:
         "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=?, updated_at=? WHERE id=?",
         (WorkspaceStatus.TODO, q, BlockReason.CHECK_FAIL, now(), p["run_id"]),
     )
+    stall.clear_state(con, p["run_id"])
     block_id = N.blocked(con, p["ticket_gid"], q, p["repo"])
     event(con, "check_fail", f"{p['key']}: PR #{p['number']} still fails tp checks without a new commit -> asked the owner",
           p["ticket_gid"], block_id=block_id)

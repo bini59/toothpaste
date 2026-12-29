@@ -24,6 +24,7 @@ from . import checks as K  # noqa: F401
 from . import contracts
 from . import milestone as M
 from . import notifications as N
+from . import stall
 from . import wake
 from .config_runtime import repo_rules, settings, train_repos
 from .domain import (
@@ -287,6 +288,7 @@ def _process_approvals_impl(log=print) -> int:
                 con.execute("UPDATE prs SET mergeable=NULL WHERE repo=? AND state='OPEN' AND base=?",
                             (pr["repo"], stg))
                 con.execute("UPDATE runs SET state=?, updated_at=? WHERE id=?", (RunState.FINISHED, now(), r["id"]))
+                stall.clear_state(con, r["id"])
                 con.execute("UPDATE tickets SET approve_requested_at=NULL, approve_error=NULL WHERE gid=?", (t["gid"],))
                 rr = repo_rules(pr["repo"])
                 nxt = ("ships with its milestone PR" if stg.startswith(M.PREFIX)

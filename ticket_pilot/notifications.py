@@ -8,6 +8,7 @@
     ms_ready         every subtask of a milestone is in: owner presses 마일스톤 작업 완료
     review_approved  tp review save approved an ordinary ticket PR
     gardener_proposal codebase gardener registered approval-pending proposals
+    agent_stalled    an active ticket agent appears stalled (idle, long tool, repeated cmd/error)
   info:
     deploy_done      a release row finished done, or a PR merged elsewhere is live (track)
     ms_status_skipped milestone Notion done status write skipped because another assignee has unfinished subtasks
@@ -43,7 +44,7 @@ resolve_priority = resolve_notification_priority
 
 def _resolve_push_href(con, kind: str, href: str, ticket_gid: str | None) -> str:
     try:
-        if (kind in REVIEW_KINDS or kind == "blocked") and ticket_gid:
+        if (kind in REVIEW_KINDS or kind in ("blocked", "agent_stalled")) and ticket_gid:
             t = con.execute("SELECT * FROM tickets WHERE gid=?", (ticket_gid,)).fetchone()
             if t:
                 layout = project_layout()
@@ -206,6 +207,33 @@ def routine(con, routine, run, *, has_no_alert: bool | None = None, ts=None) -> 
     return add(con, kind, title, body, href, ts=ts, priority=priority)
 
 
+def agent_stalled(
+    con,
+    ticket_gid: str,
+    repo: str | None,
+    *,
+    reason: str,
+    detail: str,
+    ts=None,
+) -> int | None:
+    """Create an action notification when an active ticket agent appears stalled."""
+    t = con.execute("SELECT * FROM tickets WHERE gid=?", (ticket_gid,)).fetchone()
+    if not t:
+        return None
+    try:
+        layout = project_layout()
+        project = project_for_ticket(con, t, layout)
+        if project:
+            href = f"#projects/{quote(project, safe='')}/blocked/{quote(t['gid'], safe='')}"
+        else:
+            href = review_href(con, t, repo, layout) or ticket_milestone_href(t) or t["url"] or "#board"
+    except Exception:  # noqa: BLE001
+        href = "#board"
+    title = f"{t['key']} 정체 의심: {reason}"
+    body = detail or reason
+    return add(con, "agent_stalled", title, body, href, ticket_gid, ts=ts, priority="action")
+
+
 def blocked_text(comment: str) -> str:
     return comment.partition(":")[2].strip() if comment.upper().startswith("BLOCKED:") else comment.strip()
 
@@ -338,7 +366,7 @@ def unread() -> list[dict]:
                FROM notifications n LEFT JOIN tickets t ON t.gid=n.ticket_gid WHERE n.read_at IS NULL ORDER BY n.id DESC"""):
         a = dict(r)
         a["priority"] = resolve_priority(a["kind"], a["title"], a.get("priority"))
-        if a["kind"] in REVIEW_KINDS or a["kind"] == "blocked":
+        if a["kind"] in REVIEW_KINDS or a["kind"] in ("blocked", "agent_stalled"):
             t = con.execute("SELECT * FROM tickets WHERE gid=?", (a["ticket_gid"],)).fetchone()
             if t:
                 layout = project_layout() if layout is None else layout

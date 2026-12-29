@@ -825,11 +825,10 @@ def stream_snapshot(handle: str | None) -> dict[str, Any]:
     return reader.snapshot()
 
 
-def run_activity_summary(handle: str | None) -> dict[str, Any]:
-    """Incrementally parse a run's stream/stderr log via a bounded LRU cache keyed by file stat."""
+def _poll_activity_reader(handle: str | None) -> tuple[dict, list[dict[str, Any]], int, float | None] | None:
     _, log = _parts(handle)
     if not log:
-        return _empty_activity()
+        return None
     meta = _read_meta(log)
     agent = str(meta.get("agent") or "")
     stream_path = Path(f"{log}.stream.jsonl") if agent == "agy" else log
@@ -869,6 +868,32 @@ def run_activity_summary(handle: str | None) -> dict[str, Any]:
         tools = [dict(t) for t in reader.tools]
         tool_count = reader.total_tool_calls
         last_event_at = reader.last_event_at
+    return meta, tools, tool_count, last_event_at
+
+
+def run_activity_snapshot(handle: str | None) -> dict[str, Any]:
+    """Return full cached tool list and timing metadata for stall evaluation."""
+    polled = _poll_activity_reader(handle)
+    if polled is None:
+        return {"started_at": None, "last_event_at": None, "total_tool_calls": 0, "tools": []}
+    meta, tools, tool_count, last_event_at = polled
+    return {
+        "agent": str(meta.get("agent") or ""),
+        "model": meta.get("model"),
+        "started_at": meta.get("started"),
+        "last_event_at": last_event_at,
+        "total_tool_calls": tool_count,
+        "tools": tools,
+    }
+
+
+def run_activity_summary(handle: str | None) -> dict[str, Any]:
+    """Incrementally parse a run's stream/stderr log via a bounded LRU cache keyed by file stat."""
+    polled = _poll_activity_reader(handle)
+    if polled is None:
+        return _empty_activity()
+    meta, tools, tool_count, last_event_at = polled
+    agent = str(meta.get("agent") or "")
     current_tool = next((t for t in reversed(tools) if t["status"] == "running"), None)
     recent_tools = [t for t in tools if t["status"] in ("completed", "failed")][-2:]
     return {
