@@ -1329,6 +1329,52 @@ pub enum ChatBtwStreamEvent {
     },
 }
 
+// ------------------------------------------------------------ Themes (GET /api/themes)
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeEntry {
+    pub id: String,
+    pub file: String,
+    pub name: String,
+    pub base: String,
+    pub builtin: bool,
+    #[serde(default)]
+    pub tokens: HashMap<String, String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub ok: bool,
+}
+
+impl ThemeEntry {
+    pub fn is_dark_base(&self) -> bool {
+        self.base.eq_ignore_ascii_case("dark")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeList {
+    #[serde(default)]
+    pub themes: Vec<ThemeEntry>,
+    pub selected: String,
+    pub user_dir: String,
+}
+
+impl ThemeList {
+    pub fn find_usable(&self, id: &str) -> Option<&ThemeEntry> {
+        self.themes.iter().find(|t| t.id == id && t.ok)
+    }
+
+    pub fn custom_themes(&self) -> impl Iterator<Item = &ThemeEntry> {
+        self.themes.iter().filter(|t| !t.builtin && t.ok)
+    }
+
+    pub fn warning_themes(&self) -> impl Iterator<Item = &ThemeEntry> {
+        self.themes.iter().filter(|t| !t.warnings.is_empty())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

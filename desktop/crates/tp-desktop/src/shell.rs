@@ -1092,7 +1092,7 @@ struct ProbeOutcome {
 pub struct DesktopShell {
     pub(crate) runtime: Arc<tokio::runtime::Runtime>,
     http: reqwest::Client,
-    store: Arc<ProfileStore>,
+    pub(crate) store: Arc<ProfileStore>,
     inbox_hub: Arc<MultiInboxHub>,
     active_session: Arc<ActiveProfileSession>,
     switch_tx: mpsc::UnboundedSender<Option<MultiInboxProfileInput>>,
@@ -1130,6 +1130,7 @@ pub struct DesktopShell {
     pub(crate) route: NavRoute,
     route_history: RouteHistory,
     pub(crate) theme_preference: ThemePreference,
+    pub(crate) selected_theme_id: Option<String>,
     pub(crate) ui_scale_percent: u16,
     pub(crate) minimize_to_tray: bool,
     pub(crate) always_show_tray_icon: bool,
@@ -1212,10 +1213,12 @@ impl DesktopShell {
         let store =
             Arc::new(ProfileStore::open_native().unwrap_or_else(|_| ProfileStore::in_memory()));
         let ui_scale_percent = store.ui_scale_percent();
+        let selected_theme_id = store.theme_id();
+        let theme_preference = ThemePreference::from_theme_id(selected_theme_id.as_deref());
         let minimize_to_tray = store.minimize_to_tray();
         let always_show_tray_icon = store.always_show_tray_icon();
         let native_notifications_enabled = store.native_notifications_enabled();
-        apply_tp_theme(ThemePreference::System, ui_scale_percent, Some(window), cx);
+        apply_tp_theme(theme_preference, ui_scale_percent, Some(window), cx);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let active_profile = store.active_profile();
@@ -1752,7 +1755,9 @@ impl DesktopShell {
             }));
         }
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
-            if this.theme_preference == ThemePreference::System {
+            if this.active_custom_theme().is_none()
+                && this.theme_preference == ThemePreference::System
+            {
                 apply_tp_theme(
                     ThemePreference::System,
                     this.ui_scale_percent,
@@ -1809,7 +1814,8 @@ impl DesktopShell {
             active_status_error: None,
             route: NavRoute::Inbox,
             route_history: RouteHistory::default(),
-            theme_preference: ThemePreference::System,
+            theme_preference,
+            selected_theme_id,
             ui_scale_percent,
             minimize_to_tray,
             always_show_tray_icon,
@@ -1871,6 +1877,7 @@ impl DesktopShell {
             shell.load_projects(None, None, false, cx);
             shell.load_agent_usage(cx);
             shell.fetch_gardener_overview_data(cx);
+            shell.load_server_themes(cx);
         }
         shell.check_for_app_update(cx);
         shell.sync_app_menus(cx);
@@ -5329,11 +5336,13 @@ impl DesktopShell {
             self.route_history.clear();
         }
         self.switch_active_session_to(profile_id, deleted_profile_id, window, cx);
+        self.reapply_active_theme(Some(window), cx);
         self.route = sanitize_route_for_profile_switch(&self.route, reset_scoped_route_params);
         self.sync_dev_server_poll();
         self.sync_tray_menu();
         if profile_id.is_some() {
             self.load_projects(None, None, false, cx);
+            self.load_server_themes(cx);
             if self.usage_state.should_refresh(profile_id) {
                 self.load_agent_usage(cx);
             }
@@ -5668,12 +5677,7 @@ impl DesktopShell {
         }
         self.ui_scale_percent = next;
         let _ = self.store.set_ui_scale_percent(next);
-        apply_tp_theme(
-            self.theme_preference,
-            self.ui_scale_percent,
-            Some(window),
-            cx,
-        );
+        self.reapply_active_theme(Some(window), cx);
         cx.notify();
     }
 

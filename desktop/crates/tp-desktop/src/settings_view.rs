@@ -1,6 +1,6 @@
 use crate::shell::{DesktopShell, display_app_version};
 use crate::start_update_view::render_server_update_card;
-use crate::theme::{ThemePreference, TpPalette, TpTheme};
+use crate::theme::{ThemePreference, TpPalette, TpTheme, palette_from_theme};
 use crate::ui::{
     PillTone, SegmentedOption, format_relative_time, pill_badge, segmented_control,
     server_color_badge, text_secondary_size, toggle_switch, toggle_switch_disabled,
@@ -22,7 +22,7 @@ use tp_core::{
     DEFAULT_AGENT_FALLBACK_ORDER, DesktopPlatform, DesktopUpdateRelease, DownloadProgress,
     GitHubDevice, GitHubStatus, GlobalConf, LanStatus, McpServerList, ModeInfo,
     ModePreviewResponse, NotionAccounts, NotificationPriority, ServerProfile, ServerUpdateInfo,
-    SkillDetail, SkillEntry, SkillsInventory, TunnelStatus, diff_json_object, format_config_value,
+    SkillDetail, SkillEntry, SkillsInventory, ThemeList, TunnelStatus, diff_json_object, format_config_value,
     format_timestamp_value, hideable_project_candidates, move_fallback_provider,
     role_supports_agent_pool, summarize_release_notes,
 };
@@ -597,6 +597,11 @@ pub struct GlobalSettingsState {
     pub start_name_saving: bool,
     pub start_name_error: Option<String>,
 
+    // Server themes (GET /api/themes)
+    pub themes: Option<ThemeList>,
+    pub themes_loading: bool,
+    pub themes_error: Option<String>,
+
     pub inputs: GlobalSettingsInputs,
 }
 
@@ -681,6 +686,9 @@ impl GlobalSettingsState {
             cors_error: None,
             start_name_saving: false,
             start_name_error: None,
+            themes: None,
+            themes_loading: false,
+            themes_error: None,
             inputs: GlobalSettingsInputs::new(window, cx),
         }
     }
@@ -737,6 +745,9 @@ impl GlobalSettingsState {
         self.mode_error = None;
         self.export_notice = None;
         self.cors_error = None;
+        self.themes = None;
+        self.themes_loading = false;
+        self.themes_error = None;
     }
 
     pub fn effective_draft(&self, cx: &App) -> GlobalConf {
@@ -3733,14 +3744,68 @@ pub fn render_settings_view(
         (_, GlobalSettingsSection::Theme) => {
             // App Theme works even before config loads
             let pref = shell.theme_preference;
+            let selected_theme_id = shell.selected_theme_id.clone();
+            let active_custom_id = selected_theme_id
+                .as_deref()
+                .filter(|id| !matches!(*id, "auto" | "light" | "dark"))
+                .map(str::to_string);
+            let custom_themes: Vec<tp_core::ThemeEntry> = st
+                .themes
+                .as_ref()
+                .map(|l| l.custom_themes().cloned().collect())
+                .unwrap_or_default();
+            let warning_items: Vec<String> = st
+                .themes
+                .as_ref()
+                .map(|l| {
+                    l.warning_themes()
+                        .flat_map(|t| t.warnings.iter().map(move |w| format!("{}: {}", t.file, w)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let user_dir = st
+                .themes
+                .as_ref()
+                .map(|l| l.user_dir.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "~/tp-work/themes".to_string());
+            let missing_selected_custom = active_custom_id.as_ref().filter(|id| {
+                st.themes
+                    .as_ref()
+                    .is_some_and(|l| l.find_usable(id).is_none())
+            });
+            let active_builtin_opt: Option<ThemePreference> = if active_custom_id.is_some() {
+                None
+            } else {
+                Some(pref)
+            };
+            let reload_btn = {
+                let shell_weak = cx.entity().downgrade();
+                Button::new("reload-server-themes")
+                    .label(if st.themes_loading {
+                        "불러오는 중..."
+                    } else {
+                        "다시 불러오기"
+                    })
+                    .icon(IconName::Redo)
+                    .small()
+                    .outline()
+                    .disabled(st.themes_loading)
+                    .on_click(move |_, _, cx| {
+                        let _ = shell_weak.update(cx, |this, cx| {
+                            this.load_server_themes(cx);
+                        });
+                    })
+                    .into_any_element()
+            };
             let server_theme = st.draft.theme.clone();
             v_flex()
                 .gap_4()
                 .child(
                     section_card(
                         "데스크톱 앱 테마",
-                        Some("이 데스크톱 앱의 색 테마를 즉시 바꿀 수 있어요.".to_string()),
-                        None,
+                        Some("이 데스크톱 앱의 색 테마를 즉시 바꾸고 로컬에 저장해요.".to_string()),
+                        Some(reload_btn),
                         palette,
                     )
                     .child(setting_row(
@@ -3751,28 +3816,243 @@ pub fn render_settings_view(
                             segmented_control(
                                 "app-theme",
                                 &[
-                                    SegmentedOption::new(ThemePreference::System, "시스템"),
-                                    SegmentedOption::new(ThemePreference::Light, "라이트"),
-                                    SegmentedOption::new(ThemePreference::Dark, "다크"),
+                                    SegmentedOption::new(Some(ThemePreference::System), "시스템"),
+                                    SegmentedOption::new(Some(ThemePreference::Light), "라이트"),
+                                    SegmentedOption::new(Some(ThemePreference::Dark), "다크"),
                                 ],
-                                &pref,
+                                &active_builtin_opt,
                                 palette,
                                 move |tp, _, window, cx| {
-                                    let _ = shell_weak.update(cx, |this, cx| {
-                                        this.set_theme_preference(tp, window, cx);
-                                    });
+                                    if let Some(pref) = tp {
+                                        let _ = shell_weak.update(cx, |this, cx| {
+                                            this.set_theme_preference(pref, window, cx);
+                                        });
+                                    }
                                 },
                             )
                         },
                         palette,
-                    )),
+                    ))
+                    .when_some(missing_selected_custom, |card, missing_id| {
+                        card.child(
+                            div()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(palette.warning.s200)
+                                .bg(palette.warning.s50)
+                                .px_3()
+                                .py_2()
+                                .text_xs()
+                                .text_color(palette.warning.s800)
+                                .child(format!(
+                                    "선택한 커스텀 테마('{missing_id}')를 이 서버에서 찾을 수 없어 기본 테마로 표시하고 있어요."
+                                )),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .border_t_1()
+                            .border_color(palette.border)
+                            .pt_3()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(palette.text_main)
+                                            .child("서버 커스텀 테마"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child(user_dir),
+                                    ),
+                            )
+                            .when(st.themes_loading && st.themes.is_none(), |col| {
+                                col.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child("서버 테마 목록을 불러오는 중이에요..."),
+                                )
+                            })
+                            .when(
+                                !st.themes_loading && custom_themes.is_empty(),
+                                |col| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child("서버에 등록된 커스텀 테마가 없어요. 위 폴더에 JSON 파일을 추가한 뒤 다시 불러와 보세요."),
+                                    )
+                                },
+                            )
+                            .when(!custom_themes.is_empty(), |col| {
+                                col.child(
+                                    h_flex().flex_wrap().gap_2().children(
+                                        custom_themes.iter().enumerate().map(|(idx, entry)| {
+                                            let preview = palette_from_theme(entry);
+                                            let is_selected =
+                                                active_custom_id.as_deref() == Some(entry.id.as_str());
+                                            let theme_id = entry.id.clone();
+                                            let display_name = if entry.name.trim().is_empty() {
+                                                entry.id.clone()
+                                            } else {
+                                                entry.name.clone()
+                                            };
+                                            let base_label = if entry.is_dark_base() {
+                                                "다크 기반"
+                                            } else {
+                                                "라이트 기반"
+                                            };
+                                            let shell_weak = cx.entity().downgrade();
+                                            v_flex()
+                                                .id(("app-custom-theme", idx))
+                                                .w(px(210.0))
+                                                .gap_2()
+                                                .rounded_lg()
+                                                .border_1()
+                                                .border_color(if is_selected {
+                                                    palette.primary
+                                                } else {
+                                                    palette.border
+                                                })
+                                                .bg(if is_selected {
+                                                    palette.primary_scale.s50
+                                                } else {
+                                                    palette.grey.s50
+                                                })
+                                                .p_3()
+                                                .cursor_pointer()
+                                                .on_click(move |_, window, cx| {
+                                                    let tid = theme_id.clone();
+                                                    let _ = shell_weak.update(cx, |this, cx| {
+                                                        this.set_custom_theme(&tid, window, cx);
+                                                    });
+                                                })
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .rounded_md()
+                                                        .border_1()
+                                                        .border_color(preview.border)
+                                                        .bg(preview.background)
+                                                        .p_2()
+                                                        .child(
+                                                            div()
+                                                                .h(px(14.0))
+                                                                .w(px(26.0))
+                                                                .rounded_sm()
+                                                                .bg(preview.surface)
+                                                                .border_1()
+                                                                .border_color(preview.border),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .h(px(14.0))
+                                                                .w(px(14.0))
+                                                                .rounded_full()
+                                                                .bg(preview.primary),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .h(px(14.0))
+                                                                .w(px(14.0))
+                                                                .rounded_full()
+                                                                .bg(preview.accent),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .h(px(14.0))
+                                                                .w(px(14.0))
+                                                                .rounded_full()
+                                                                .bg(preview.text_main),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .flex_1()
+                                                                .truncate()
+                                                                .text_sm()
+                                                                .font_medium()
+                                                                .text_color(palette.text_main)
+                                                                .child(display_name),
+                                                        )
+                                                        .when(is_selected, |r| {
+                                                            r.child(pill_badge(
+                                                                "적용 중",
+                                                                PillTone::Primary,
+                                                                palette,
+                                                                None,
+                                                            ))
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(palette.text_muted)
+                                                        .truncate()
+                                                        .child(format!("{base_label} · {}", entry.file)),
+                                                )
+                                        }),
+                                    ),
+                                )
+                            })
+                            .when_some(st.themes_error.as_ref(), |col, err| {
+                                col.child(
+                                    div()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(palette.warning.s200)
+                                        .bg(palette.warning.s50)
+                                        .px_3()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(palette.warning.s800)
+                                        .child(format!("테마 목록을 불러오지 못했어요: {err}")),
+                                )
+                            })
+                            .when(!warning_items.is_empty(), |col| {
+                                col.child(
+                                    v_flex()
+                                        .gap_1()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(palette.warning.s200)
+                                        .bg(palette.warning.s50)
+                                        .px_3()
+                                        .py_2()
+                                        .children(warning_items.iter().map(|w| {
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.warning.s800)
+                                                .child(format!("• {w}"))
+                                        })),
+                                )
+                            }),
+                    ),
                 )
                 .when(st.config.is_some(), |col| {
-                    let server_theme_key = match server_theme.as_str() {
-                        "light" => "light",
-                        "dark" => "dark",
-                        _ => "auto",
+                    let server_theme_builtin: Option<&str> = match server_theme.as_str() {
+                        "light" => Some("light"),
+                        "dark" => Some("dark"),
+                        "" | "auto" => Some("auto"),
+                        _ => None,
                     };
+                    let custom_for_srv = custom_themes.clone();
                     col.child(
                         section_card(
                             "서버 웹 대시보드 테마",
@@ -3788,23 +4068,77 @@ pub fn render_settings_view(
                                 segmented_control(
                                     "srv-theme",
                                     &[
-                                        SegmentedOption::new("auto", "auto (시스템)"),
-                                        SegmentedOption::new("light", "light"),
-                                        SegmentedOption::new("dark", "dark"),
+                                        SegmentedOption::new(Some("auto"), "auto (시스템)"),
+                                        SegmentedOption::new(Some("light"), "light"),
+                                        SegmentedOption::new(Some("dark"), "dark"),
                                     ],
-                                    &server_theme_key,
+                                    &server_theme_builtin,
                                     palette,
                                     move |id, _, _, cx| {
-                                        let _ = shell_weak.update(cx, |this, cx| {
-                                            this.global_settings_state.draft.theme =
-                                                id.to_string();
-                                            cx.notify();
-                                        });
+                                        if let Some(theme_id) = id {
+                                            let _ = shell_weak.update(cx, |this, cx| {
+                                                this.global_settings_state.draft.theme =
+                                                    theme_id.to_string();
+                                                cx.notify();
+                                            });
+                                        }
                                     },
                                 )
                             },
                             palette,
-                        )),
+                        ))
+                        .when(!custom_for_srv.is_empty(), |card| {
+                            card.child(setting_row(
+                                "커스텀 테마",
+                                Some("서버에서 제공하는 테마를 기본값으로 지정할 수 있어요.".to_string()),
+                                h_flex().flex_wrap().gap_1p5().children(
+                                    custom_for_srv.iter().enumerate().map(|(idx, entry)| {
+                                        let is_active = server_theme == entry.id;
+                                        let tid = entry.id.clone();
+                                        let label = if entry.name.trim().is_empty() {
+                                            entry.id.clone()
+                                        } else {
+                                            entry.name.clone()
+                                        };
+                                        let shell_weak = cx.entity().downgrade();
+                                        div()
+                                            .id(("srv-custom-theme", idx))
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(if is_active {
+                                                palette.primary
+                                            } else {
+                                                palette.border
+                                            })
+                                            .bg(if is_active {
+                                                palette.primary_scale.s50
+                                            } else {
+                                                palette.surface
+                                            })
+                                            .px_2p5()
+                                            .py_1()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(if is_active {
+                                                palette.primary_scale.s800
+                                            } else {
+                                                palette.text_main
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, cx| {
+                                                let next = tid.clone();
+                                                let _ = shell_weak.update(cx, |this, cx| {
+                                                    this.global_settings_state.draft.theme = next;
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(label)
+                                    }),
+                                )
+                                .into_any_element(),
+                                palette,
+                            ))
+                        }),
                     )
                 })
                 .into_any_element()

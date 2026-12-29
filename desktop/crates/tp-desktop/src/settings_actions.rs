@@ -3,13 +3,13 @@ use crate::settings_view::GlobalSettingsSection;
 use crate::shell::{
     DesktopShell, DirectNavRoute, ProjectTab, SettingsCallback, ShellAsyncEvent,
 };
-use crate::theme::{ThemePreference, apply_tp_theme};
-use gpui_kit::{ClipboardItem, Context, Window};
+use crate::theme::{ThemePreference, apply_tp_theme_with_custom};
+use gpui_kit::{App, ClipboardItem, Context, Window};
 use std::time::Duration;
 use tp_core::{
-    CoreError, McpMutationRequest, NotionFilters, SkillActionRequest, SkillEntry, UpdateLogEnd,
-    diff_json_object, parse_mode_log_end, parse_update_log_end, profile_web_url,
-    serialize_repo_draft, validate_notion_filters,
+    CoreError, McpMutationRequest, NotionFilters, SkillActionRequest, SkillEntry, ThemeEntry,
+    UpdateLogEnd, diff_json_object, normalize_theme_id, parse_mode_log_end, parse_update_log_end,
+    profile_web_url, serialize_repo_draft, validate_notion_filters,
 };
 
 impl DesktopShell {
@@ -78,6 +78,24 @@ impl DesktopShell {
         }
     }
 
+    pub(crate) fn active_custom_theme(&self) -> Option<&ThemeEntry> {
+        let id = self.selected_theme_id.as_deref()?;
+        if id == "light" || id == "dark" || id == "auto" {
+            return None;
+        }
+        self.global_settings_state.themes.as_ref()?.find_usable(id)
+    }
+
+    pub(crate) fn reapply_active_theme(&self, window: Option<&mut Window>, cx: &mut App) {
+        apply_tp_theme_with_custom(
+            self.theme_preference,
+            self.active_custom_theme(),
+            self.ui_scale_percent,
+            window,
+            cx,
+        );
+    }
+
     pub(crate) fn set_theme_preference(
         &mut self,
         pref: ThemePreference,
@@ -85,13 +103,57 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) {
         self.theme_preference = pref;
-        apply_tp_theme(
-            self.theme_preference,
-            self.ui_scale_percent,
-            Some(window),
-            cx,
-        );
+        self.selected_theme_id = pref.as_theme_id().map(str::to_string);
+        let _ = self.store.set_theme_id(self.selected_theme_id.as_deref());
+        self.reapply_active_theme(Some(window), cx);
         self.sync_app_menus(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_custom_theme(
+        &mut self,
+        theme_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = normalize_theme_id(Some(theme_id));
+        self.selected_theme_id = normalized.clone();
+        self.theme_preference = ThemePreference::from_theme_id(normalized.as_deref());
+        let _ = self.store.set_theme_id(self.selected_theme_id.as_deref());
+        self.reapply_active_theme(Some(window), cx);
+        self.sync_app_menus(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn load_server_themes(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.global_settings_state.themes_loading = true;
+        self.global_settings_state.themes_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.get_themes().await;
+            let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(Box::new(
+                move |this, cx| {
+                    if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                        return;
+                    }
+                    this.global_settings_state.themes_loading = false;
+                    match res {
+                        Ok(list) => {
+                            this.global_settings_state.themes = Some(list);
+                            this.global_settings_state.themes_error = None;
+                            this.reapply_active_theme(None, cx);
+                        }
+                        Err(e) => {
+                            this.global_settings_state.themes_error = Some(e.to_string());
+                        }
+                    }
+                    cx.notify();
+                },
+            ))));
+        });
         cx.notify();
     }
 
@@ -142,6 +204,13 @@ impl DesktopShell {
             GlobalSettingsSection::Notion => {
                 if self.global_settings_state.notion_accounts.is_none() {
                     self.load_notion_accounts(cx);
+                }
+            }
+            GlobalSettingsSection::Theme => {
+                if self.global_settings_state.themes.is_none()
+                    && !self.global_settings_state.themes_loading
+                {
+                    self.load_server_themes(cx);
                 }
             }
             GlobalSettingsSection::Advanced => {
