@@ -16,7 +16,7 @@ test("runActivity helpers, SSE reducer, TicketCard activity block, and TicketDet
       liveRunStreamKey,
       runStreamUrl,
     } = await vite.ssrLoadModule("/src/app/runActivity.ts");
-    const { TicketCard } = await vite.ssrLoadModule("/src/components/TicketCard.tsx");
+    const { TicketCard, createNoopBoardActions } = await vite.ssrLoadModule("/src/components/TicketCard.tsx");
     const { TicketDetail } = await vite.ssrLoadModule("/src/views/BlockedTickets.tsx");
     const { indexState } = await vite.ssrLoadModule("/src/lib.ts");
     const { blockedTicketHref } = await vite.ssrLoadModule("/src/app/navigation.ts");
@@ -117,19 +117,14 @@ test("runActivity helpers, SSE reducer, TicketCard activity block, and TicketDet
         { id: "t2", name: "Edit", status: "failed", summary: "/b.ts" },
       ],
     };
-    const noop = () => {};
+    const actions = createNoopBoardActions();
     const html = renderToStaticMarkup(createElement(TicketCard, {
       t: ticket,
       s,
       I,
       projects: [demo],
       activity,
-      onAssign: noop,
-      onSkip: noop,
-      onApprove: noop,
-      onOverride: noop,
-      onReply: noop,
-      onDrop: noop,
+      actions,
     }));
     assert.match(html, /data-testid="run-activity-block"/);
     assert.match(html, /claude · sonnet/);
@@ -139,6 +134,7 @@ test("runActivity helpers, SSE reducer, TicketCard activity block, and TicketDet
     assert.match(html, /npm run check/);
     assert.match(html, /14 tool calls/);
     assert.match(html, /상세\/개입 열기/);
+    assert.match(html, /일시정지/);
     assert(html.includes(`href="${blockedTicketHref(demo.id, ticket.gid)}"`));
 
     // Non-active card does not render run activity block.
@@ -148,12 +144,7 @@ test("runActivity helpers, SSE reducer, TicketCard activity block, and TicketDet
       I,
       projects: [demo],
       activity,
-      onAssign: noop,
-      onSkip: noop,
-      onApprove: noop,
-      onOverride: noop,
-      onReply: noop,
-      onDrop: noop,
+      actions,
     }));
     assert.doesNotMatch(queuedHtml, /data-testid="run-activity-block"/);
     assert.doesNotMatch(queuedHtml, /상세\/개입 열기/);

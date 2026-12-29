@@ -6,7 +6,7 @@ import { Badge, Button, Card } from "../ui";
 import { ConfirmButton } from "../components/ConfirmButton";
 import { DevServerPanel } from "../components/DevServer";
 import { StageBadge } from "../components/StageBadge";
-import { TicketCard } from "../components/TicketCard";
+import { TicketCard, type BoardActions } from "../components/TicketCard";
 import { MILESTONE_COLS, ago, busySubtasks, byDue, inProject, milestoneRepo, milestones, type Index, type Milestone } from "../lib";
 import type { Project, Stage, State } from "../types";
 
@@ -16,14 +16,7 @@ interface Props {
   projects: Project[] | null;
   sub: string;
   canGoBack?: boolean;
-  onAssign: (gid: string, repo: string) => void;
-  onSkip: (gid: string, skip: boolean) => void;
-  onApprove: (gid: string, cancel: boolean, override?: string, overrideReview?: string) => void;
-  onOverride: (gid: string, reason: string) => void;
-  onReply: (gid: string, text: string) => void;
-  onDrop: (gid: string) => void;
-  onPause?: (gid: string) => void;
-  onResume?: (gid: string) => void;
+  actions: BoardActions;
   onMilestoneDone: (parent: string, cancel: boolean, force?: boolean) => Promise<OtherSubtasksConflict | null> | undefined;
   onReload: () => void;
 }
@@ -308,14 +301,7 @@ function Detail({ m, ...p }: Props & { m: Milestone }) {
         s={s}
         I={I}
         projects={p.projects}
-        onAssign={p.onAssign}
-        onSkip={p.onSkip}
-        onApprove={p.onApprove}
-        onOverride={p.onOverride}
-        onReply={p.onReply}
-        onDrop={p.onDrop}
-        onPause={p.onPause}
-        onResume={p.onResume}
+        actions={p.actions}
         inMilestoneView
         activity={r ? (runActivities?.[String(r.id)] ?? null) : null}
       />

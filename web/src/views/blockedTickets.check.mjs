@@ -12,7 +12,7 @@ test("project blocked tab follows the board and keeps resolved ticket links", as
     const { Projects } = await vite.ssrLoadModule("/src/views/Projects.tsx");
     const { createQueryClient } = await vite.ssrLoadModule("/src/app/query.ts");
     const { TicketDetail } = await vite.ssrLoadModule("/src/views/BlockedTickets.tsx");
-    const { TicketCard } = await vite.ssrLoadModule("/src/components/TicketCard.tsx");
+    const { TicketCard, createNoopBoardActions } = await vite.ssrLoadModule("/src/components/TicketCard.tsx");
     const { blockedTicketHref, parseHash } = await vite.ssrLoadModule("/src/app/navigation.ts");
     const { blockedTickets, indexState } = await vite.ssrLoadModule("/src/lib.ts");
     const demo = { id: "demo", name: "Demo", repos: [{ name: "shared" }], repo: "shared", path_ok: true };
@@ -32,13 +32,14 @@ test("project blocked tab follows the board and keeps resolved ticket links", as
     const I = indexState(s);
     const questionHref = blockedTicketHref(demo.id, question.gid);
     const setupHref = blockedTicketHref(demo.id, setup.gid);
+    const actions = createNoopBoardActions();
     const render = (hash) => {
       const client = createQueryClient();
       clients.push(client);
       return renderToStaticMarkup(createElement(
         QueryClientProvider,
         { client },
-        createElement(Projects, { s, I, sub: parseHash(hash).sub, list: [demo, other], starred: [] }),
+        createElement(Projects, { s, I, sub: parseHash(hash).sub, list: [demo, other], starred: [], actions }),
       ));
     };
 
@@ -51,7 +52,7 @@ test("project blocked tab follows the board and keeps resolved ticket links", as
     assert.match(render(questionHref), /작업 기록을 불러오는 중/);
 
     const card = (t, projects = [demo, other]) =>
-      renderToStaticMarkup(createElement(TicketCard, { t, s, I, projects }));
+      renderToStaticMarkup(createElement(TicketCard, { t, s, I, projects, actions }));
     const blockedCard = card(question);
     assert(blockedCard.includes(`href="${questionHref}"`));
     assert.match(blockedCard, /막힘 채팅 열기.*그만두기/s);
@@ -121,14 +122,14 @@ test("project blocked tab follows the board and keeps resolved ticket links", as
 test("ticket card uses minimal layout, uniform height, and full-width actions", async () => {
   const vite = await createServer({ appType: "custom", server: { middlewareMode: true, ws: false, watch: null } });
   try {
-    const { TicketCard } = await vite.ssrLoadModule("/src/components/TicketCard.tsx");
+    const { TicketCard, createNoopBoardActions } = await vite.ssrLoadModule("/src/components/TicketCard.tsx");
     const { ConfirmButton } = await vite.ssrLoadModule("/src/components/ConfirmButton.tsx");
     const { Milestones } = await vite.ssrLoadModule("/src/views/Milestones.tsx");
     const { indexState } = await vite.ssrLoadModule("/src/lib.ts");
 
     const demo = { id: "demo", name: "Demo", repos: [{ name: "shared" }], repo: "shared", path_ok: true };
     const noop = () => {};
-    const actions = { onAssign: noop, onSkip: noop, onApprove: noop, onOverride: noop, onReply: noop, onDrop: noop };
+    const actions = createNoopBoardActions();
     const baseRule = {
       modes: ["staging", "direct", "promote"],
       staging: { branch: "staging" },
@@ -259,7 +260,7 @@ test("ticket card uses minimal layout, uniform height, and full-width actions", 
           I,
           projects,
           repoBadge: true,
-          ...actions,
+          actions,
           ...extra,
         }),
       );
@@ -386,7 +387,7 @@ test("ticket card uses minimal layout, uniform height, and full-width actions", 
     assert.doesNotMatch(renderCard("t-ms-hold"), /마일스톤 열기/);
 
     const milestoneViewHtml = renderToStaticMarkup(
-      createElement(Milestones, { s, I, projects: [demo], sub: "ms-1", ...actions, onMilestoneDone: noop, onReload: noop }),
+      createElement(Milestones, { s, I, projects: [demo], sub: "ms-1", actions, onMilestoneDone: noop, onReload: noop }),
     );
     assert.match(milestoneViewHtml, /MS-2.*TP-1/s);
     assert.doesNotMatch(milestoneViewHtml, /마일스톤 열기/);
@@ -400,9 +401,10 @@ test("board consolidates multi-repo collecting and ms_hold milestone cards and c
   const prevStorage = globalThis.localStorage;
   try {
     const { Board } = await vite.ssrLoadModule("/src/views/Board.tsx");
+    const { createNoopBoardActions } = await vite.ssrLoadModule("/src/components/TicketCard.tsx");
     const { indexState } = await vite.ssrLoadModule("/src/lib.ts");
     const noop = () => {};
-    const actions = { onAssign: noop, onSkip: noop, onApprove: noop, onOverride: noop, onReply: noop, onDrop: noop };
+    const actions = createNoopBoardActions();
     const project = {
       id: "chatbot",
       name: "Chatbot",
@@ -480,7 +482,7 @@ test("board consolidates multi-repo collecting and ms_hold milestone cards and c
         },
       };
       return renderToStaticMarkup(
-        createElement(Board, { s, I: indexState(s), projects: [project], ...actions, ...extra }),
+        createElement(Board, { s, I: indexState(s), projects: [project], actions, ...extra }),
       );
     };
 

@@ -4,24 +4,17 @@ import { getActiveProfile, profileScopeKey } from "../app/profiles";
 import { ACTIVE_RUN_STAGES, useRunsActivity } from "../app/runActivity";
 import { Button, Card } from "../ui";
 import { Select } from "../components/Select";
-import { TicketCard, MilestoneCard } from "../components/TicketCard";
+import { TicketCard, MilestoneCard, type BoardActions } from "../components/TicketCard";
 import { BOARD, DONE_KEEP_DAYS, byDue, groupBoardTickets, inProject, isOverdue, onBoard, openTickets, staleDone, type BoardItem, type Index } from "../lib";
 import type { Project, Stage, State, Ticket } from "../types";
 
-export interface BoardActions {
-  onAssign: (gid: string, repo: string) => void;
-  onSkip: (gid: string, skip: boolean) => void;
-  onApprove: (gid: string, cancel: boolean, override?: string, overrideReview?: string) => void;
-  onOverride: (gid: string, reason: string) => void;
-  onReply: (gid: string, text: string) => void;
-  onDrop: (gid: string) => void;
-  onPause?: (gid: string) => void;
-  onResume?: (gid: string) => void;
-}
-interface Props extends BoardActions {
+export type { BoardActions };
+
+interface Props {
   s: State;
   I: Index;
   projects: Project[] | null;
+  actions: BoardActions;
   /** 프로젝트 page: only this project's tickets (inProject), no project filter; cards show their repo */
   project?: Project;
 }
@@ -30,7 +23,7 @@ interface Props extends BoardActions {
 const first = (t: { stage: Stage }) => (t.stage === "conflict" ? 2 : t.stage === "rework" ? 1 : 0);
 const projOf = (t: { project_name: string | null }) => t.project_name || "(없음)";
 
-export function Board({ s, I, project, projects, ...actions }: Props) {
+export function Board({ s, I, project, projects, actions }: Props) {
   const projStorageKey = profileScopeKey(getActiveProfile().id, "tp.board.proj");
   const [proj, setProj] = useState(() => (typeof localStorage !== "undefined" ? localStorage.getItem(projStorageKey) || "" : ""));
   const splitKey = profileScopeKey(getActiveProfile().id, project ? "tp.repoboard.split" : "tp.board.split"); // the project boards keep #board's toggle untouched
@@ -84,7 +77,7 @@ export function Board({ s, I, project, projects, ...actions }: Props) {
                         const r = (I.runBy[it.ticket.gid] || []).at(-1);
                         return r ? (runActivities?.[String(r.id)] ?? null) : null;
                       })()}
-                      {...actions}
+                      actions={actions}
                     />
                   ),
                 )
