@@ -17,12 +17,13 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, relative, rems,
 };
 use tp_core::{
-    AGENT_MODE_POOL, AGENT_MODE_SINGLE, AgentAccounts, AgentConf, AgentLoginState,
-    AgentModelsState, AgentPoolEntry, AsanaStatus, ConfigChange, ConfigSaveFlow, ConfigState,
-    DEFAULT_AGENT_FALLBACK_ORDER, DesktopPlatform, DesktopUpdateRelease, DownloadProgress,
-    GitHubDevice, GitHubStatus, GlobalConf, LanStatus, McpServerList, ModeInfo,
-    ModePreviewResponse, NotionAccounts, NotificationPriority, ServerProfile, ServerUpdateInfo,
-    SkillDetail, SkillEntry, SkillsInventory, TunnelStatus, diff_json_object, format_config_value,
+    AGENT_MODE_POOL, AGENT_MODE_SINGLE, AGENT_ROLES, AgentAccounts, AgentConf, AgentLoginState,
+    AgentModelsState, AgentPoolEntry, AgentPreviewResponse, AgentPreviewSource, AsanaStatus,
+    ConfigChange, ConfigSaveFlow, ConfigState, DEFAULT_AGENT_FALLBACK_ORDER, DesktopPlatform,
+    DesktopUpdateRelease, DownloadProgress, GitHubDevice, GitHubStatus, GlobalConf, LanStatus,
+    McpServerList, ModeInfo, ModePreviewResponse, NotionAccounts, NotificationPriority,
+    RequestSlot, RequestToken, ServerProfile, ServerUpdateInfo, SkillDetail, SkillEntry,
+    SkillsInventory, TunnelStatus, agent_role_label, diff_json_object, format_config_value,
     format_timestamp_value, hideable_project_candidates, move_fallback_provider,
     role_supports_agent_pool, summarize_release_notes,
 };
@@ -501,6 +502,48 @@ impl GlobalSettingsInputs {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AgentPreviewState {
+    pub slot: RequestSlot<()>,
+    pub loading: bool,
+    pub response: Option<AgentPreviewResponse>,
+    pub error: Option<String>,
+    pub selected_role: Option<String>,
+}
+
+impl AgentPreviewState {
+    pub fn reset(&mut self) {
+        self.slot.reset();
+        self.loading = false;
+        self.response = None;
+        self.error = None;
+        self.selected_role = None;
+    }
+
+    pub fn begin(&mut self) -> RequestToken {
+        self.loading = true;
+        self.error = None;
+        self.slot.begin_with(())
+    }
+
+    pub fn finish(&mut self, token: RequestToken, res: Result<AgentPreviewResponse, String>) -> bool {
+        if self.slot.finish(token).is_none() {
+            return false;
+        }
+        self.loading = false;
+        match res {
+            Ok(data) => {
+                self.response = Some(data);
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+        true
+    }
+}
+
 pub struct GlobalSettingsState {
     pub section: GlobalSettingsSection,
     pub config: Option<ConfigState>,
@@ -509,6 +552,7 @@ pub struct GlobalSettingsState {
     pub draft: GlobalConf,
     pub inputs_synced: bool,
     pub save_flow: ConfigSaveFlow,
+    pub agent_preview: AgentPreviewState,
 
     // Agent accounts & models
     pub accounts: Option<AgentAccounts>,
@@ -610,6 +654,7 @@ impl GlobalSettingsState {
             draft: GlobalConf::default(),
             inputs_synced: false,
             save_flow: ConfigSaveFlow::default(),
+            agent_preview: AgentPreviewState::default(),
             accounts: None,
             accounts_loading: false,
             accounts_error: None,
@@ -692,6 +737,7 @@ impl GlobalSettingsState {
         self.draft = GlobalConf::default();
         self.inputs_synced = false;
         self.save_flow.reset();
+        self.agent_preview.reset();
         self.accounts = None;
         self.accounts_loading = false;
         self.accounts_error = None;
@@ -3307,6 +3353,275 @@ fn apply_role_agent_mode_change(
     }
 }
 
+pub fn render_agent_preview_card(
+    id_prefix: &'static str,
+    state: &AgentPreviewState,
+    is_repo: bool,
+    global_work_pool_len: usize,
+    has_repo_override: bool,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let desc = if is_repo {
+        "이 레포의 티켓 작업에 적용돼요."
+    } else {
+        "투입은 레포별 설정이 비어 있을 때, 대화는 대화별 설정이 비어 있을 때 적용돼요."
+    };
+    let action_label = if state.response.is_some() {
+        "미리보기 갱신"
+    } else {
+        "미리보기 실행"
+    };
+    let mut card = section_card(
+        "적용 설정 미리보기",
+        Some(desc.to_string()),
+        Some(
+            Button::new(format!("{id_prefix}-run"))
+                .secondary()
+                .icon(IconName::RefreshCw)
+                .loading(state.loading)
+                .label(action_label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if is_repo {
+                        this.preview_repo_agents(cx);
+                    } else {
+                        this.preview_global_agents(cx);
+                    }
+                }))
+                .into_any_element(),
+        ),
+        palette,
+    );
+
+    if !is_repo {
+        let selected = state.selected_role.as_deref();
+        let all_btn = Button::new(format!("{id_prefix}-role-all")).small().label("전체");
+        let all_btn = if selected.is_none() {
+            all_btn.primary()
+        } else {
+            all_btn.secondary()
+        };
+        let role_buttons = h_flex()
+            .gap_1p5()
+            .flex_wrap()
+            .child(all_btn.on_click(cx.listener(|this, _, _, cx| {
+                this.global_settings_state.agent_preview.selected_role = None;
+                cx.notify();
+            })))
+            .children(AGENT_ROLES.iter().map(|role| {
+                let is_sel = selected == Some(*role);
+                let role_key = (*role).to_string();
+                let btn = Button::new(format!("{id_prefix}-role-{role}"))
+                    .small()
+                    .label(agent_role_label(role));
+                let btn = if is_sel { btn.primary() } else { btn.secondary() };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.global_settings_state.agent_preview.selected_role = Some(role_key.clone());
+                    cx.notify();
+                }))
+            }));
+        card = card.child(role_buttons);
+    }
+
+    if let Some(err) = &state.error {
+        card = card.child(
+            div()
+                .rounded_md()
+                .border_1()
+                .border_color(palette.danger.s200)
+                .bg(palette.danger.s50)
+                .px_3()
+                .py_2()
+                .text_size(text_secondary_size())
+                .text_color(palette.danger.s700)
+                .child(err.clone()),
+        );
+    }
+
+    match &state.response {
+        None if state.loading => {
+            card = card.child(
+                div()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.text_muted)
+                    .child("미리보기 불러오는 중…"),
+            );
+        }
+        None if state.error.is_none() => {
+            card = card.child(
+                div()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.text_muted)
+                    .child("미리보기 실행을 누르면 현재 초안 기준으로 적용될 도구·모델·추론 강도를 확인해요."),
+            );
+        }
+        None => {}
+        Some(preview) => {
+            let roles_to_show: Vec<&'static str> = if is_repo {
+                vec!["work"]
+            } else if let Some(sel) = state.selected_role.as_deref() {
+                AGENT_ROLES.iter().copied().filter(|r| *r == sel).collect()
+            } else {
+                AGENT_ROLES.to_vec()
+            };
+            let mut grid = h_flex().flex_wrap().gap_3().items_stretch();
+            for role in roles_to_show {
+                let Some(row) = preview.role(role) else {
+                    continue;
+                };
+                let is_pool = row.is_pool();
+                let overridden_work_pool =
+                    is_repo && role == "work" && !is_pool && global_work_pool_len > 0 && has_repo_override;
+                let mut box_el = v_flex()
+                    .flex_1()
+                    .min_w(px(210.0))
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.grey.s50)
+                    .p_3();
+
+                if !is_repo || is_pool {
+                    let mut header = h_flex().gap_2().items_center().flex_wrap();
+                    if !is_repo {
+                        header = header.child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child(agent_role_label(role)),
+                        );
+                    }
+                    if is_repo && is_pool {
+                        header = header.child(pill_badge("전역 투입 카드 따름", PillTone::Info, palette, None));
+                    }
+                    if is_pool {
+                        header = header.child(pill_badge(
+                            format!("랜덤 풀 · {}개", row.pool.len()),
+                            if is_repo { PillTone::Neutral } else { PillTone::Info },
+                            palette,
+                            None,
+                        ));
+                    }
+                    box_el = box_el.child(header);
+                }
+
+                if is_pool {
+                    let hint = if role == "review" {
+                        "리뷰마다 균등 랜덤 선택"
+                    } else {
+                        "작업마다 균등 랜덤 선택"
+                    };
+                    box_el = box_el
+                        .child(div().text_xs().text_color(palette.text_muted).child(hint))
+                        .child(v_flex().gap_1p5().children(row.pool.iter().map(|item| {
+                            v_flex()
+                                .gap_0p5()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.surface)
+                                .px_2p5()
+                                .py_1p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(palette.text_main)
+                                        .child(item.label.clone()),
+                                )
+                                .when_some(item.effort_source.and_then(|s| s.hint()), |col, h| {
+                                    col.child(div().text_xs().text_color(palette.text_muted).child(h))
+                                })
+                        })));
+                } else {
+                    if overridden_work_pool {
+                        box_el = box_el.child(
+                            div()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(palette.warning.s200)
+                                .bg(palette.warning.s50)
+                                .px_2p5()
+                                .py_1p5()
+                                .text_xs()
+                                .text_color(palette.warning.s800)
+                                .child(format!(
+                                    "레포 설정 우선 · 전역 투입 랜덤 풀({global_work_pool_len}개)을 덮어써요"
+                                )),
+                        );
+                    }
+                    let mut fields: Vec<(&'static str, AgentPreviewSource, String)> = vec![
+                        ("도구", row.sources.tool, row.values.tool.clone()),
+                        (
+                            "모델",
+                            row.sources.model,
+                            row.values.model.clone().unwrap_or_default(),
+                        ),
+                        (
+                            "추론 강도",
+                            row.sources.effort,
+                            row.values.effort.clone().unwrap_or_default(),
+                        ),
+                    ];
+                    if row.values.tool == "claude" {
+                        fields.push((
+                            "ultracode",
+                            row.sources.ultracode,
+                            if row.values.ultracode { "켬" } else { "끔" }.to_string(),
+                        ));
+                    }
+                    box_el = box_el.child(v_flex().gap_1p5().children(fields.into_iter().map(
+                        |(label, source, value)| {
+                            h_flex()
+                                .justify_between()
+                                .items_start()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .flex_shrink_0()
+                                        .child(label),
+                                )
+                                .child(if source == AgentPreviewSource::Cli {
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_main)
+                                        .child("CLI 설정 따름")
+                                        .into_any_element()
+                                } else {
+                                    v_flex()
+                                        .items_end()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(palette.text_main)
+                                                .child(value),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .child(source.label_for_role(role)),
+                                        )
+                                        .into_any_element()
+                                })
+                        },
+                    )));
+                }
+                grid = grid.child(box_el);
+            }
+            card = card.child(grid);
+        }
+    }
+
+    card.into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_role_agent_picker(
     role: &'static str,
@@ -4095,6 +4410,15 @@ pub fn render_settings_view(
                     cfg,
                     palette,
                     Vec::new(),
+                    cx,
+                ))
+                .child(render_agent_preview_card(
+                    "global-agent-preview",
+                    &st.agent_preview,
+                    false,
+                    0,
+                    false,
+                    palette,
                     cx,
                 ))
                 .into_any_element()
@@ -5568,5 +5892,35 @@ mod tests {
         assert_eq!(entry.ultracode, Some(true));
         toggle_pool_entry_ultracode(&mut entry);
         assert_eq!(entry.ultracode, None);
+    }
+
+    #[test]
+    fn agent_preview_state_ignores_stale_responses_and_resets() {
+        let mut st = AgentPreviewState::default();
+        let t1 = st.begin();
+        assert!(st.loading);
+        let t2 = st.begin();
+
+        // Stale response for t1 is ignored.
+        assert!(!st.finish(t1, Err("stale".to_string())));
+        assert!(st.loading);
+        assert!(st.error.is_none());
+
+        // Latest response for t2 succeeds and clears loading.
+        let resp = AgentPreviewResponse::default();
+        assert!(st.finish(t2, Ok(resp.clone())));
+        assert!(!st.loading);
+        assert_eq!(st.response, Some(resp));
+        assert!(st.error.is_none());
+
+        // Reset (e.g. profile switch) clears response, error, selected role, and in-flight slot.
+        st.selected_role = Some("work".to_string());
+        let t3 = st.begin();
+        st.reset();
+        assert!(!st.loading);
+        assert!(st.response.is_none());
+        assert!(st.error.is_none());
+        assert!(st.selected_role.is_none());
+        assert!(!st.finish(t3, Ok(AgentPreviewResponse::default())));
     }
 }

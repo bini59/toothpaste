@@ -171,6 +171,7 @@ impl DesktopShell {
             self.project_settings_state.confirm_delete = false;
             self.project_settings_state.delete_error = None;
             self.project_settings_state.notion_preview = None;
+            self.project_settings_state.agent_preview.reset();
             if let Some(proj) = self.chat_state.projects.iter().find(|p| p.id == project_id) {
                 self.project_settings_state.selected_repo = proj
                     .repos
@@ -250,6 +251,7 @@ impl DesktopShell {
             self.project_settings_state.prefer_local_checks = false;
             self.project_settings_state.repo_info = None;
             self.project_settings_state.save_flow.reset();
+            self.project_settings_state.agent_preview.reset();
             self.project_settings_state
                 .inputs
                 .repo_dep_filter
@@ -866,6 +868,75 @@ impl DesktopShell {
         if refresh {
             self.load_agent_models(true, cx);
         }
+        cx.notify();
+    }
+
+    pub(crate) fn preview_global_agents(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let draft = self.global_settings_state.effective_draft(cx);
+        let req = tp_core::AgentPreviewRequest::global(&draft);
+        let token = self.global_settings_state.agent_preview.begin();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.preview_agents(&req).await.map_err(|e| match e {
+                CoreError::ConfigValidation { errors, .. } if !errors.is_empty() => {
+                    errors.join(" · ")
+                }
+                other => other.to_string(),
+            });
+            let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(Box::new(
+                move |this, cx| {
+                    if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                        return;
+                    }
+                    if this.global_settings_state.agent_preview.finish(token, res) {
+                        cx.notify();
+                    }
+                },
+            ))));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn preview_repo_agents(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let Some(global) = self
+            .global_settings_state
+            .config
+            .as_ref()
+            .map(|c| c.config.global.clone())
+        else {
+            return;
+        };
+        let repo_draft = self.project_settings_state.effective_repo_draft(cx);
+        let req = tp_core::AgentPreviewRequest::repo(&global, repo_draft.agent.as_ref());
+        let repo_name = self.project_settings_state.selected_repo.clone();
+        let token = self.project_settings_state.agent_preview.begin();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.preview_agents(&req).await.map_err(|e| match e {
+                CoreError::ConfigValidation { errors, .. } if !errors.is_empty() => {
+                    errors.join(" · ")
+                }
+                other => other.to_string(),
+            });
+            let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(Box::new(
+                move |this, cx| {
+                    if this.active_profile_id.as_deref() != Some(profile_id.as_str())
+                        || this.project_settings_state.selected_repo != repo_name
+                    {
+                        return;
+                    }
+                    if this.project_settings_state.agent_preview.finish(token, res) {
+                        cx.notify();
+                    }
+                },
+            ))));
+        });
         cx.notify();
     }
 
