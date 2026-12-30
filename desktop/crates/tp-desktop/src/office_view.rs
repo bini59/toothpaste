@@ -1,6 +1,6 @@
 use crate::board_view::tone_to_pill;
 use crate::shell::{DesktopShell, DirectNavRoute};
-use crate::theme::{ColorScale, TpPalette, TpTheme};
+use crate::theme::{ColorScale, TpPalette, TpPaletteFingerprint, TpTheme};
 use crate::ui::{
     HorizontalScrollRow, PillTone, format_relative_time, pill_badge, text_badge_size,
     text_secondary_size,
@@ -29,9 +29,19 @@ const FACTORY_PIXEL_SCALE: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OfficeCanvasCacheKey {
-    is_dark: bool,
+    palette: TpPaletteFingerprint,
     repo_filter: String,
     scene: FactoryScene,
+}
+
+impl OfficeCanvasCacheKey {
+    fn new(palette: &TpPalette, repo_filter: &str, scene: &FactoryScene) -> Self {
+        Self {
+            palette: palette.fingerprint(),
+            repo_filter: repo_filter.to_string(),
+            scene: scene.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -86,58 +96,73 @@ impl OfficeViewState {
         }
     }
 
-    fn get_or_build_canvas_cache(
+    fn get_or_build_canvas_cache_with_drop(
         &self,
         scene: &FactoryScene,
         palette: &TpPalette,
-        cx: &mut Context<DesktopShell>,
+        mut drop_old: impl FnMut(Arc<RenderImage>),
     ) -> OfficeCanvasCache {
-        let key = OfficeCanvasCacheKey {
-            is_dark: palette.is_dark,
-            repo_filter: self.repo_filter.clone(),
-            scene: scene.clone(),
-        };
+        let key = OfficeCanvasCacheKey::new(palette, &self.repo_filter, scene);
         if let Some(existing) = self.canvas_cache.borrow().as_ref()
             && existing.key == key
         {
             return existing.clone();
         }
 
-        let layout: FactoryLayout = compute_factory_layout(scene);
-        let proj = compute_factory_projection(&layout);
-        let scale = FACTORY_PIXEL_SCALE;
-
-        let mut frames = Vec::with_capacity(FACTORY_ANIM_FRAMES);
-        let mut labels = Vec::new();
-        let mut hits = Vec::new();
-
-        for frame_idx in 0..FACTORY_ANIM_FRAMES {
-            let raster = rasterize_factory_frame(scene, &layout, &proj, frame_idx);
-            let (bw, bh, bgra) =
-                raster.to_bgra_scaled(scale, |tok| hsla_to_bgra(resolve_pixel_color(tok, palette)));
-            if frame_idx == 0 {
-                labels = raster.labels;
-                hits = raster.hits;
-            }
-            let img = image::RgbaImage::from_raw(bw, bh, bgra)
-                .unwrap_or_else(|| image::RgbaImage::new(bw.max(1), bh.max(1)));
-            frames.push(image::Frame::new(img));
-        }
-
-        let built = OfficeCanvasCache {
-            key,
-            image: Arc::new(RenderImage::new(frames)),
-            art_width: proj.width,
-            art_height: proj.height,
-            scale,
-            projection: proj,
-            labels,
-            hits,
-        };
+        let built = build_office_canvas_cache(key, scene, palette);
         if let Some(old) = self.canvas_cache.borrow_mut().replace(built.clone()) {
-            cx.drop_image(old.image, None);
+            drop_old(old.image);
         }
         built
+    }
+
+    fn get_or_build_canvas_cache(
+        &self,
+        scene: &FactoryScene,
+        palette: &TpPalette,
+        cx: &mut Context<DesktopShell>,
+    ) -> OfficeCanvasCache {
+        self.get_or_build_canvas_cache_with_drop(scene, palette, |old_image| {
+            cx.drop_image(old_image, None);
+        })
+    }
+}
+
+fn build_office_canvas_cache(
+    key: OfficeCanvasCacheKey,
+    scene: &FactoryScene,
+    palette: &TpPalette,
+) -> OfficeCanvasCache {
+    let layout: FactoryLayout = compute_factory_layout(scene);
+    let proj = compute_factory_projection(&layout);
+    let scale = FACTORY_PIXEL_SCALE;
+
+    let mut frames = Vec::with_capacity(FACTORY_ANIM_FRAMES);
+    let mut labels = Vec::new();
+    let mut hits = Vec::new();
+
+    for frame_idx in 0..FACTORY_ANIM_FRAMES {
+        let raster = rasterize_factory_frame(scene, &layout, &proj, frame_idx);
+        let (bw, bh, bgra) =
+            raster.to_bgra_scaled(scale, |tok| hsla_to_bgra(resolve_pixel_color(tok, palette)));
+        if frame_idx == 0 {
+            labels = raster.labels;
+            hits = raster.hits;
+        }
+        let img = image::RgbaImage::from_raw(bw, bh, bgra)
+            .unwrap_or_else(|| image::RgbaImage::new(bw.max(1), bh.max(1)));
+        frames.push(image::Frame::new(img));
+    }
+
+    OfficeCanvasCache {
+        key,
+        image: Arc::new(RenderImage::new(frames)),
+        art_width: proj.width,
+        art_height: proj.height,
+        scale,
+        projection: proj,
+        labels,
+        hits,
     }
 }
 
@@ -1704,5 +1729,65 @@ mod tests {
         st.leave_view();
         assert!(st.hovered_hit_id.is_none());
         assert!(st.anim_abort.is_none());
+    }
+
+    #[test]
+    fn canvas_cache_invalidates_when_palette_scales_differ_under_same_is_dark() {
+        use crate::theme::palette_from_theme;
+        use std::collections::HashMap;
+        use tp_core::ThemeEntry;
+
+        let make_theme = |id: &str, base: &str, primary_500: &str, grey_500: &str| {
+            let mut tokens = HashMap::new();
+            tokens.insert("color-primary-500".to_string(), primary_500.to_string());
+            tokens.insert("color-grey-500".to_string(), grey_500.to_string());
+            palette_from_theme(&ThemeEntry {
+                id: id.to_string(),
+                base: base.to_string(),
+                tokens,
+                ok: true,
+                ..ThemeEntry::default()
+            })
+        };
+
+        let scene = FactoryScene::default();
+        for base in ["dark", "light"] {
+            let theme_a = make_theme("custom-a", base, "#11aa22", "#334455");
+            let theme_b = make_theme("custom-b", base, "#dd3355", "#778899");
+            assert_eq!(theme_a.is_dark, theme_b.is_dark);
+
+            let key_a = OfficeCanvasCacheKey::new(&theme_a, "", &scene);
+            let key_b = OfficeCanvasCacheKey::new(&theme_b, "", &scene);
+            assert_ne!(
+                key_a, key_b,
+                "cache key must differ for {base} themes with different color scales"
+            );
+
+            let st = OfficeViewState::default();
+            let mut dropped: Vec<Arc<RenderImage>> = Vec::new();
+
+            let first = st.get_or_build_canvas_cache_with_drop(&scene, &theme_a, |img| {
+                dropped.push(img);
+            });
+            let second = st.get_or_build_canvas_cache_with_drop(&scene, &theme_a, |img| {
+                dropped.push(img);
+            });
+            assert!(
+                Arc::ptr_eq(&first.image, &second.image),
+                "identical palette fingerprint must reuse cached RenderImage"
+            );
+            assert!(dropped.is_empty());
+
+            let third = st.get_or_build_canvas_cache_with_drop(&scene, &theme_b, |img| {
+                dropped.push(img);
+            });
+            assert!(
+                !Arc::ptr_eq(&first.image, &third.image),
+                "different color scales under same is_dark must rebuild RenderImage cache"
+            );
+            assert_eq!(dropped.len(), 1);
+            assert!(Arc::ptr_eq(&dropped[0], &first.image));
+            assert_ne!(first.key, third.key);
+        }
     }
 }
