@@ -17,7 +17,7 @@ pub struct RasterizedSvg {
     pub height: u32,
 }
 
-fn system_font_db() -> Arc<resvg::usvg::fontdb::Database> {
+pub(crate) fn system_font_db() -> Arc<resvg::usvg::fontdb::Database> {
     static FONT_DB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
     FONT_DB
         .get_or_init(|| {

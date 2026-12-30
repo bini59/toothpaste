@@ -320,11 +320,17 @@ pub fn register_global_menu_actions(
     }
 
     // App menu
-    on_shell_action!(CheckForUpdates, activate: true, |this, cx| {
+    on_shell_window_action!(CheckForUpdates, activate: true, |this, window, cx| {
+        if this.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         this.open_global_settings_section(GlobalSettingsSection::Advanced, cx);
         this.check_for_app_update(cx);
     });
-    on_shell_action!(OpenSettings, activate: true, |this, cx| {
+    on_shell_window_action!(OpenSettings, activate: true, |this, window, cx| {
+        if this.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         this.open_settings(cx);
     });
     cx.on_action(|_: &HideApp, cx| {
@@ -390,23 +396,22 @@ pub fn register_global_menu_actions(
     });
 
     // Go menu
-    {
-        let s = shell.downgrade();
-        cx.on_action(move |_: &NavigateBack, cx| {
-            let _ = s.update(cx, |this, cx| {
-                this.navigate_back_from_global_action(cx);
-            });
-        });
-    }
-    {
-        let s = shell.downgrade();
-        cx.on_action(move |_: &NavigateForward, cx| {
-            let _ = s.update(cx, |this, cx| {
-                this.navigate_forward_from_global_action(cx);
-            });
-        });
-    }
-    on_shell_action!(NavigateToGlobalChat, activate: true, |this, cx| {
+    on_shell_window_action!(NavigateBack, activate: false, |this, window, cx| {
+        if this.can_navigate_back() && this.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
+        this.navigate_back_from_global_action(cx);
+    });
+    on_shell_window_action!(NavigateForward, activate: false, |this, window, cx| {
+        if this.can_navigate_forward() && this.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
+        this.navigate_forward_from_global_action(cx);
+    });
+    on_shell_window_action!(NavigateToGlobalChat, activate: true, |this, window, cx| {
+        if this.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         this.set_route(
             DirectNavRoute::GlobalChat {
                 conversation_id: None,
@@ -414,10 +419,16 @@ pub fn register_global_menu_actions(
             cx,
         );
     });
-    on_shell_action!(NavigateToInbox, activate: true, |this, cx| {
+    on_shell_window_action!(NavigateToInbox, activate: true, |this, window, cx| {
+        if this.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         this.set_route(DirectNavRoute::Inbox, cx);
     });
-    on_shell_action!(NavigateToBoard, activate: true, |this, cx| {
+    on_shell_window_action!(NavigateToBoard, activate: true, |this, window, cx| {
+        if this.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         this.set_route(
             DirectNavRoute::Board {
                 ticket_key: None,
@@ -427,13 +438,22 @@ pub fn register_global_menu_actions(
             cx,
         );
     });
-    on_shell_action!(NavigateToTickets, activate: true, |this, cx| {
+    on_shell_window_action!(NavigateToTickets, activate: true, |this, window, cx| {
+        if this.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         this.set_route(DirectNavRoute::Tickets, cx);
     });
-    on_shell_action!(NavigateToBlocked, activate: true, |this, cx| {
+    on_shell_window_action!(NavigateToBlocked, activate: true, |this, window, cx| {
+        if this.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         this.open_blocked_ticket(None, None, cx);
     });
-    on_shell_action!(NavigateToMilestones, activate: true, |this, cx| {
+    on_shell_window_action!(NavigateToMilestones, activate: true, |this, window, cx| {
+        if this.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         this.set_route(
             DirectNavRoute::Milestones {
                 milestone_gid: None,
@@ -441,16 +461,28 @@ pub fn register_global_menu_actions(
             cx,
         );
     });
-    on_shell_action!(NavigateToRelease, activate: true, |this, cx| {
+    on_shell_window_action!(NavigateToRelease, activate: true, |this, window, cx| {
+        if this.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         this.set_route(DirectNavRoute::Release, cx);
     });
-    on_shell_action!(NavigateToOffice, activate: true, |this, cx| {
+    on_shell_window_action!(NavigateToOffice, activate: true, |this, window, cx| {
+        if this.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         this.open_office(cx);
     });
-    on_shell_action!(NavigateToMonitoring, activate: true, |this, cx| {
+    on_shell_window_action!(NavigateToMonitoring, activate: true, |this, window, cx| {
+        if this.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         this.open_monitoring(MonitoringSection::Hub, cx);
     });
-    on_shell_action!(NavigateToHelp, activate: true, |this, cx| {
+    on_shell_window_action!(NavigateToHelp, activate: true, |this, window, cx| {
+        if this.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         this.open_help(cx);
     });
 

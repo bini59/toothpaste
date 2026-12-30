@@ -22,10 +22,11 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, relative, rems,
 };
 use tp_core::{
-    BoardColumnData, BoardColumnId, BoardItem, BoardMilestoneGroup, DONE_KEEP_DAYS, DashboardState,
-    Project, Review, ServerProfile, StageTone, Ticket, board_hidden_done_link,
-    build_board_project_lanes, build_board_snapshot, build_project_board_snapshot,
-    compute_ticket_card_context, is_overdue, project_label,
+    ACTIVE_RUN_STAGES, BoardColumnData, BoardColumnId, BoardItem, BoardMilestoneGroup,
+    DONE_KEEP_DAYS, DashboardState, Project, Review, RunActivitySummary, RunStall, RunsActivityMap,
+    ServerProfile, StageTone, Ticket, board_hidden_done_link, build_board_project_lanes,
+    build_board_snapshot, build_project_board_snapshot, compute_ticket_card_context,
+    format_agent_label, format_elapsed_secs, format_relative_seconds, is_overdue, project_label,
     resolve_ticket_project_id, stage_meta, ticket_filter_for_project_all_tickets, verdict_meta,
 };
 
@@ -78,6 +79,7 @@ pub struct BoardViewState {
     pub project_filter: Option<String>,
     pub split_by_project: bool,
     pub busy_ticket_gid: Option<String>,
+    pub busy_ticket_gids: std::collections::HashSet<String>,
     pub refreshing: bool,
     pub action_error: Option<String>,
     pub action_notice: Option<String>,
@@ -86,13 +88,19 @@ pub struct BoardViewState {
     pub repo_picker_ticket_gid: Option<String>,
     pub override_modal: Option<BoardOverrideModal>,
     pub review_modal: Option<BoardReviewModal>,
+    pub run_activities: RunsActivityMap,
 }
 
 impl BoardViewState {
+    pub fn is_ticket_busy(&self, gid: &str) -> bool {
+        self.busy_ticket_gid.as_deref() == Some(gid) || self.busy_ticket_gids.contains(gid)
+    }
+
     pub fn reset_for_profile_switch(&mut self) {
         self.project_filter = None;
         self.split_by_project = false;
         self.busy_ticket_gid = None;
+        self.busy_ticket_gids.clear();
         self.refreshing = false;
         self.action_error = None;
         self.action_notice = None;
@@ -101,6 +109,7 @@ impl BoardViewState {
         self.repo_picker_ticket_gid = None;
         self.override_modal = None;
         self.review_modal = None;
+        self.run_activities.clear();
     }
 }
 
@@ -973,7 +982,7 @@ pub(crate) fn render_ticket_card(
     let ctx = compute_ticket_card_context(dashboard, ticket);
     let (stage_label, stage_tone) = stage_meta(&ticket.stage);
     let overdue = is_overdue(ticket.due_on.as_deref(), now);
-    let is_busy = state.busy_ticket_gid.as_deref() == Some(ticket.gid.as_str());
+    let is_busy = state.is_ticket_busy(&ticket.gid);
 
     let mut top_row = h_flex().w_full().min_w_0().flex_wrap().items_center().gap_1p5();
     let key_tooltip = ticket.key.clone();
@@ -1015,6 +1024,9 @@ pub(crate) fn render_ticket_card(
         &palette,
         None,
     ));
+    if ctx.is_paused {
+        top_row = top_row.child(pill_badge("일시정지됨", PillTone::Warning, &palette, None));
+    }
     if let Some(due) = &ticket.due_on {
         top_row = top_row.child(
             div()
@@ -1157,16 +1169,117 @@ pub(crate) fn render_ticket_card(
             })
     });
 
+    let is_active_run = ACTIVE_RUN_STAGES.contains(&ticket.stage.as_str());
+    let latest_run = dashboard
+        .runs
+        .iter()
+        .filter(|r| r.ticket_gid == ticket.gid)
+        .max_by_key(|r| r.id);
+    let stall_warning_box = is_active_run
+        .then(|| latest_run.and_then(|r| r.stall.as_ref()))
+        .flatten()
+        .map(|stall: &RunStall| {
+            let label = if stall.reason.trim().is_empty() {
+                "정체 의심".to_string()
+            } else {
+                format!("정체 의심 · {}", stall.reason)
+            };
+            v_flex()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.warning.s200)
+                .bg(palette.warning.s50)
+                .px_2p5()
+                .py_2()
+                .gap_1()
+                .child(pill_badge(label, PillTone::Warning, &palette, None))
+                .when(!stall.detail.trim().is_empty(), |col| {
+                    col.child(
+                        div()
+                            .truncate()
+                            .text_size(rems(0.7))
+                            .text_color(palette.warning.s800)
+                            .child(stall.detail.clone()),
+                    )
+                })
+        });
+    let activity_summary: Option<&RunActivitySummary> = is_active_run
+        .then(|| latest_run.and_then(|r| state.run_activities.get(&r.id.to_string())))
+        .flatten();
+    let active_run_box = is_active_run.then(|| {
+        let now_sec = now.timestamp() as f64;
+        let agent_label = activity_summary.map(|a| {
+            format_agent_label(
+                Some(a.agent.as_str()).filter(|s| !s.is_empty()),
+                a.model.as_deref(),
+            )
+        });
+        let elapsed = activity_summary
+            .and_then(|a| a.started_at)
+            .map(|s| format_elapsed_secs(Some(s), now_sec))
+            .filter(|s| !s.is_empty());
+        let last_activity =
+            activity_summary.map(|a| format_relative_seconds(a.last_event_at, now_sec));
+        let tool_count = activity_summary.map(|a| a.tool_count).unwrap_or(0);
+        let current_tool = activity_summary.and_then(|a| a.current_tool.as_ref());
+
+        v_flex()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette.info.s200)
+            .bg(palette.info.s50)
+            .px_2p5()
+            .py_2()
+            .gap_1()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(rems(0.7))
+                    .text_color(palette.info.s800)
+                    .child(
+                        div()
+                            .font_semibold()
+                            .child(agent_label.unwrap_or_else(|| "에이전트 실행 중".to_string())),
+                    )
+                    .when_some(elapsed, |row, e| row.child(format!("· {e}")))
+                    .when_some(last_activity, |row, l| row.child(format!("· 최근 {l}")))
+                    .when(activity_summary.is_some(), |row| {
+                        row.child(format!("· {tool_count} tool calls"))
+                    }),
+            )
+            .when_some(current_tool, |col, tool| {
+                let text = if tool.summary.trim().is_empty() {
+                    format!("실행 중: {}", tool.name)
+                } else {
+                    format!("실행 중: {} — {}", tool.name, tool.summary)
+                };
+                col.child(
+                    div()
+                        .truncate()
+                        .text_size(rems(0.7))
+                        .text_color(palette.text_muted)
+                        .child(text),
+                )
+            })
+    });
+
     let block_reason_box = (ctx.is_blocked && ctx.block_reason.is_some()).then(|| {
+        let (border_c, bg_c, text_c) = if ctx.is_paused {
+            (palette.warning.s200, palette.warning.s50, palette.warning.s800)
+        } else {
+            (palette.danger.s200, palette.danger.s50, palette.danger.s800)
+        };
         div()
             .rounded_lg()
             .border_1()
-            .border_color(palette.danger.s200)
-            .bg(palette.danger.s50)
+            .border_color(border_c)
+            .bg(bg_c)
             .px_3()
             .py_2()
             .text_size(text_secondary_size())
-            .text_color(palette.danger.s800)
+            .text_color(text_c)
             .child(ctx.block_reason.clone().unwrap_or_default())
     });
 
@@ -1407,24 +1520,63 @@ pub(crate) fn render_ticket_card(
         );
     }
 
-    // 2d. Open blocked history timeline directly for blocked tickets that map to a project
-    if ctx.is_blocked
-        && let Some(pid_hist) = resolve_ticket_project_id(dashboard, projects, ticket)
-    {
-        let gid_hist = ticket.gid.clone();
+    // 2d. Quick intervention actions (resume paused / pause active) + detail/intervention link
+    if ctx.can_resume {
+        let gid_resume = ticket.gid.clone();
         actions = actions.child(
-            Button::new(("ticket-open-blocked-timeline", card_id))
+            Button::new(("ticket-resume", card_id))
                 .primary()
                 .w_full()
-                .label("막힘 이력 · 답장 열기")
+                .loading(is_busy)
+                .disabled(is_busy)
+                .label("이어서 실행")
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_blocked_ticket(Some(pid_hist.clone()), gid_hist.clone(), cx);
+                    this.resume_board_ticket(&gid_resume, cx);
                 })),
         );
     }
 
-    // 3. Blocked reply input / cancel reply
-    if ctx.can_reply {
+    if ctx.can_pause {
+        let gid_pause = ticket.gid.clone();
+        let has_stall = latest_run.and_then(|r| r.stall.as_ref()).is_some();
+        let btn = if has_stall {
+            Button::new(("ticket-pause", card_id)).primary()
+        } else {
+            Button::new(("ticket-pause", card_id)).secondary()
+        };
+        actions = actions.child(
+            btn.w_full()
+                .loading(is_busy)
+                .disabled(is_busy)
+                .label("일시정지")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.pause_board_ticket(&gid_pause, cx);
+                })),
+        );
+    }
+
+    if ctx.is_blocked || is_active_run {
+        let pid_hist = resolve_ticket_project_id(dashboard, projects, ticket);
+        let gid_hist = ticket.gid.clone();
+        let label = if is_active_run || ctx.is_paused {
+            "상세 / 개입 열기"
+        } else {
+            "막힘 이력 · 답장 열기"
+        };
+        let btn = if is_active_run || ctx.is_paused {
+            Button::new(("ticket-open-blocked-timeline", card_id)).secondary()
+        } else {
+            Button::new(("ticket-open-blocked-timeline", card_id)).primary()
+        };
+        actions = actions.child(btn.w_full().label(label).on_click(cx.listener(
+            move |this, _, _, cx| {
+                this.open_blocked_ticket(pid_hist.clone(), gid_hist.clone(), cx);
+            },
+        )));
+    }
+
+    // 3. Blocked reply input / cancel reply (paused tickets use 이어서 실행 / 상세·개입 열기)
+    if ctx.can_reply && !ctx.is_paused {
         let replying = state.replying_ticket_gid.as_deref() == Some(ticket.gid.as_str());
         if replying {
             let gid_send = ticket.gid.clone();
@@ -1655,6 +1807,8 @@ pub(crate) fn render_ticket_card(
                 .child(ticket.name.clone()),
         )
         .when_some(pr_row, |col, row| col.child(row))
+        .when_some(stall_warning_box, |col, b| col.child(b))
+        .when_some(active_run_box, |col, b| col.child(b))
         .when_some(block_reason_box, |col, b| col.child(b))
         .child(actions)
         .into_any_element()

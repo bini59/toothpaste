@@ -662,6 +662,42 @@ impl ChatViewState {
         true
     }
 
+    pub fn image_attach_disabled_reason(&self) -> Option<&'static str> {
+        if self.selected_project_id.is_none() {
+            return Some("선택된 프로젝트가 없어 첨부할 수 없어요");
+        }
+        if self.is_viewing_archive() {
+            return Some("이전 대화 아카이브는 읽기 전용이에요");
+        }
+        if self.resetting {
+            return Some("새 주제로 전환하는 중에는 첨부할 수 없어요");
+        }
+        if self.agent_updating {
+            return Some("에이전트 설정을 변경하는 중에는 첨부할 수 없어요");
+        }
+        if self.is_active_sending()
+            || self.live_turn.is_some()
+            || self.stopping
+            || self.thread.as_ref().is_some_and(|t| t.busy.is_some())
+        {
+            return Some("에이전트가 응답하는 중에는 첨부할 수 없어요");
+        }
+        if self.selected_conversation_id.is_none()
+            && let Some(project) = self.selected_project()
+            && project_supports_new_chat_repo_picker(project)
+        {
+            return if new_chat_repo_path_ok(project, self.active_new_draft_repo().as_deref()) {
+                None
+            } else {
+                Some("레포 경로를 확인할 수 없어 첨부할 수 없어요")
+            };
+        }
+        if self.selected_project().is_some_and(|p| !p.path_ok) {
+            return Some("레포 경로를 확인할 수 없어 첨부할 수 없어요");
+        }
+        None
+    }
+
     pub fn can_accept_file_drop(&self) -> bool {
         self.can_send()
             && self.image_viewer.is_none()
@@ -2983,11 +3019,21 @@ fn render_thread_pane(
                     .py_1()
                     .when_some(thumb, |chip, image| {
                         chip.child(
-                            img(image)
-                                .w(px(36.0))
-                                .h(px(36.0))
+                            div()
+                                .id(("chat-draft-thumb", idx))
+                                .cursor_pointer()
                                 .rounded_md()
-                                .object_fit(ObjectFit::Cover),
+                                .overflow_hidden()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_chat_draft_image_viewer(idx, window, cx);
+                                }))
+                                .child(
+                                    img(image)
+                                        .w(px(36.0))
+                                        .h(px(36.0))
+                                        .rounded_md()
+                                        .object_fit(ObjectFit::Cover),
+                                ),
                         )
                     })
                     .child(
@@ -5905,5 +5951,111 @@ mod tests {
             ..ChatMessage::default()
         });
         assert!(!state.is_active_clarify_card_key("project:c-1:2:0"));
+    }
+
+    #[test]
+    fn project_image_attach_disabled_reason_covers_locked_and_readonly_states() {
+        let mut state = ChatViewState::default();
+        assert_eq!(
+            state.image_attach_disabled_reason(),
+            Some("선택된 프로젝트가 없어 첨부할 수 없어요")
+        );
+
+        state.selected_project_id = Some("proj-1".to_string());
+        state.selected_conversation_id = Some("c-1".to_string());
+        state.main_conversation_id = Some("c-1".to_string());
+        state.projects = vec![Project {
+            id: "proj-1".to_string(),
+            name: "Demo".to_string(),
+            path_ok: true,
+            ..Project::default()
+        }];
+        state.thread = Some(ChatMessagesResponse {
+            conversation: Conversation {
+                id: "c-1".to_string(),
+                is_main: true,
+                ..Conversation::default()
+            },
+            messages: Vec::new(),
+            busy: None,
+            ..ChatMessagesResponse::default()
+        });
+        assert_eq!(state.image_attach_disabled_reason(), None);
+
+        // Archive read-only
+        state.thread.as_mut().unwrap().conversation.is_main = false;
+        assert_eq!(
+            state.image_attach_disabled_reason(),
+            Some("이전 대화 아카이브는 읽기 전용이에요")
+        );
+        state.thread.as_mut().unwrap().conversation.is_main = true;
+
+        // Busy / streaming / sending
+        state.thread.as_mut().unwrap().busy = Some(tp_core::ChatBusyProgress::default());
+        assert_eq!(
+            state.image_attach_disabled_reason(),
+            Some("에이전트가 응답하는 중에는 첨부할 수 없어요")
+        );
+        state.thread.as_mut().unwrap().busy = None;
+
+        // Resetting
+        state.resetting = true;
+        assert_eq!(
+            state.image_attach_disabled_reason(),
+            Some("새 주제로 전환하는 중에는 첨부할 수 없어요")
+        );
+        state.resetting = false;
+
+        // Stopping
+        state.stopping = true;
+        assert_eq!(
+            state.image_attach_disabled_reason(),
+            Some("에이전트가 응답하는 중에는 첨부할 수 없어요")
+        );
+        state.stopping = false;
+
+        // Invalid repo path on single-repo project
+        state.projects[0].path_ok = false;
+        assert_eq!(
+            state.image_attach_disabled_reason(),
+            Some("레포 경로를 확인할 수 없어 첨부할 수 없어요")
+        );
+
+        // Multi-repo unsorted NewDraft project with top-level path_ok=false still allows
+        // attachment when the selected repo has path_ok=true.
+        use tp_core::ProjectRepo;
+        state.projects = vec![Project {
+            id: "unsorted".to_string(),
+            name: "미분류".to_string(),
+            unsorted: true,
+            repo: Some("repo-ok".to_string()),
+            path_ok: false,
+            repos: vec![
+                ProjectRepo {
+                    name: "repo-ok".to_string(),
+                    path_ok: true,
+                    ..ProjectRepo::default()
+                },
+                ProjectRepo {
+                    name: "repo-bad".to_string(),
+                    path_ok: false,
+                    ..ProjectRepo::default()
+                },
+            ],
+            ..Project::default()
+        }];
+        state.selected_project_id = Some("unsorted".to_string());
+        state.selected_conversation_id = None;
+        state.thread = None;
+        assert_eq!(state.image_attach_disabled_reason(), None);
+        let key_new = ChatDraftKey::new_draft("prof-1", "unsorted");
+        state.active_draft_key = Some(key_new.clone());
+        state
+            .drafts
+            .set_selected_repo(key_new, Some("repo-bad".to_string()));
+        assert_eq!(
+            state.image_attach_disabled_reason(),
+            Some("레포 경로를 확인할 수 없어 첨부할 수 없어요")
+        );
     }
 }

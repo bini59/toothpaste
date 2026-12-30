@@ -14,6 +14,16 @@ pub const DEFAULT_UI_SCALE_PERCENT: u16 = 100;
 pub const MIN_UI_SCALE_PERCENT: u16 = 90;
 pub const MAX_UI_SCALE_PERCENT: u16 = 140;
 pub const UI_SCALE_STEP_PERCENT: u16 = 10;
+pub const DEFAULT_THEME_ID: &str = "auto";
+
+pub fn normalize_theme_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_THEME_ID) {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
 pub const DEFAULT_MINIMIZE_TO_TRAY: bool = true;
 pub const DEFAULT_ALWAYS_SHOW_TRAY_ICON: bool = true;
 pub const DEFAULT_NATIVE_NOTIFICATIONS_ENABLED: bool = true;
@@ -472,6 +482,8 @@ struct StoredProfilesDocument {
     profiles: Vec<ServerProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ui_scale_percent: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    theme_id: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     starred_projects: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -487,6 +499,7 @@ struct ProfileStoreState {
     profiles: Vec<ServerProfile>,
     active_id: Option<String>,
     ui_scale_percent: Option<u16>,
+    theme_id: Option<String>,
     starred_projects: BTreeMap<String, Vec<String>>,
     minimize_to_tray: Option<bool>,
     always_show_tray_icon: Option<bool>,
@@ -804,6 +817,27 @@ impl ProfileStore {
         Ok(normalized)
     }
 
+    pub fn theme_id(&self) -> Option<String> {
+        self.state
+            .read()
+            .ok()
+            .and_then(|g| g.theme_id.clone())
+            .and_then(|id| normalize_theme_id(Some(&id)))
+    }
+
+    pub fn set_theme_id(&self, id: Option<&str>) -> Result<Option<String>, CoreError> {
+        let stored = normalize_theme_id(id);
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| CoreError::Storage("profile store lock poisoned".to_string()))?;
+        if guard.theme_id != stored {
+            guard.theme_id = stored.clone();
+            persist_state(&*self.config, &guard)?;
+        }
+        Ok(stored)
+    }
+
     pub fn minimize_to_tray(&self) -> bool {
         self.state
             .read()
@@ -1044,6 +1078,7 @@ fn load_state_from_backend(backend: &dyn ConfigBackend) -> Result<ProfileStoreSt
         .ui_scale_percent
         .map(normalize_ui_scale_percent)
         .filter(|&v| v != DEFAULT_UI_SCALE_PERCENT);
+    let theme_id = normalize_theme_id(doc.theme_id.as_deref());
 
     let valid_profile_ids: HashSet<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
     let mut starred_projects = BTreeMap::new();
@@ -1076,6 +1111,7 @@ fn load_state_from_backend(backend: &dyn ConfigBackend) -> Result<ProfileStoreSt
         profiles,
         active_id,
         ui_scale_percent,
+        theme_id,
         starred_projects,
         minimize_to_tray,
         always_show_tray_icon,
@@ -1091,6 +1127,7 @@ fn persist_state(backend: &dyn ConfigBackend, state: &ProfileStoreState) -> Resu
         active_id: state.active_id.clone(),
         profiles: state.profiles.clone(),
         ui_scale_percent: state.ui_scale_percent,
+        theme_id: state.theme_id.clone(),
         starred_projects: state.starred_projects.clone(),
         minimize_to_tray: state.minimize_to_tray,
         always_show_tray_icon: state.always_show_tray_icon,

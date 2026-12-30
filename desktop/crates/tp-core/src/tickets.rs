@@ -1,5 +1,8 @@
 use crate::board::{BLOCKED_STAGES, is_overdue, on_board, project_label, ticket_in_project, ticket_repos};
-use crate::types::{DashboardState, Project, PullRequest, Ticket, TicketHistoryDetail};
+use crate::types::{
+    ACTIVE_RUN_STAGES, DashboardState, Project, PullRequest, Ticket, TicketHistoryDetail,
+    is_run_paused,
+};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -56,6 +59,10 @@ pub struct TicketTableRow {
     pub done_date: Option<String>,
     pub overdue: bool,
     pub is_done: bool,
+    pub is_active_run: bool,
+    pub is_paused: bool,
+    pub can_pause: bool,
+    pub can_resume: bool,
 }
 
 pub fn is_ticket_done(ticket: &Ticket) -> bool {
@@ -233,6 +240,11 @@ pub fn build_ticket_table_rows(
             {
                 return None;
             }
+            let latest_run = state
+                .runs
+                .iter()
+                .filter(|r| r.ticket_gid == t.gid)
+                .max_by_key(|r| r.id);
             let latest_pr = state
                 .prs
                 .iter()
@@ -242,6 +254,9 @@ pub fn build_ticket_table_rows(
             let latest_changed = latest_changed_at(state, t);
             let done_date = extract_ticket_done_date(t.done_at.as_deref());
             let overdue = !done && is_overdue(t.due_on.as_deref(), now);
+            let is_active_run = ACTIVE_RUN_STAGES.contains(&t.stage.as_str());
+            let is_paused = is_run_paused(&t.stage, latest_run);
+            let has_reply = t.reply.as_deref().is_some_and(|r| !r.trim().is_empty());
             Some(TicketTableRow {
                 ticket: t.clone(),
                 repos,
@@ -250,6 +265,10 @@ pub fn build_ticket_table_rows(
                 done_date,
                 overdue,
                 is_done: done,
+                is_active_run,
+                is_paused,
+                can_pause: is_active_run,
+                can_resume: is_paused && !has_reply,
             })
         })
         .collect();

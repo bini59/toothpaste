@@ -111,9 +111,9 @@ fn switcher_dropdown_top_offset(rem_size: Pixels) -> Pixels {
 
 /// Vertical offset for the `…` (더보기) popover so it opens directly below
 /// the top-nav `…` trigger (below the switcher header, quick-jump bar, and
-/// the 5 primary nav items + `…` row).
+/// the 6 primary nav items + `…` row).
 pub fn more_menu_top_offset(rem_size: Pixels) -> Pixels {
-    sidebar_header_top_padding() + rems(21.25).to_pixels(rem_size)
+    sidebar_header_top_padding() + rems(23.5).to_pixels(rem_size)
 }
 
 pub fn render_switcher_trigger(
@@ -818,7 +818,7 @@ mod tests {
     fn more_menu_top_offset_clears_top_nav_items() {
         let offset = more_menu_top_offset(px(16.));
         assert!(offset > switcher_dropdown_top_offset(px(16.)));
-        assert_eq!(offset, px(12.) + px(340.));
+        assert_eq!(offset, px(12.) + px(376.));
     }
 
     #[test]

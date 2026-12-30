@@ -4,9 +4,10 @@ import type { ProjectDraft } from "../../types";
 import { Badge, Button, cn } from "../../ui";
 import { parseClarifyBlocks } from "../chat/clarify";
 import { ClarifyCard } from "../chat/ClarifyCard";
+import type { HtmlArtifactViewMode } from "../chat/htmlArtifact";
 import { AgentBubble, StreamingMessage, UserBubble } from "../chat/Messages";
 import type { ViewerImage } from "../chat/imageViewerHelpers";
-import type { ChatBusy, ChatLiveTurn } from "../chat/types";
+import type { ChatAttachment, ChatBusy, ChatLiveTurn } from "../chat/types";
 import { canonicalDraftKey } from "../onboardDraft";
 import { SOURCE_LABEL } from "../settings/projectFields";
 import { parseProjectDraftBlocks, summarizeProjectDraft } from "./helpers";
@@ -97,6 +98,7 @@ export function GlobalChatMessage({
   onReconnectStream,
   onOpenDraft,
   onOpenImage,
+  onOpenArtifact,
   isLastMessage = false,
   turnRunning = false,
   onSendClarify,
@@ -108,6 +110,7 @@ export function GlobalChatMessage({
   onReconnectStream: () => void;
   onOpenDraft: (draft: ProjectDraft) => void;
   onOpenImage?: (images: ViewerImage[], index: number) => void;
+  onOpenArtifact?: (attachment: ChatAttachment, state: { source: string | null; mode: HtmlArtifactViewMode }) => void;
   isLastMessage?: boolean;
   turnRunning?: boolean;
   onSendClarify?: (text: string) => Promise<boolean | undefined> | boolean | undefined;
@@ -125,7 +128,14 @@ export function GlobalChatMessage({
   }
 
   if (message.role === "user") {
-    return <UserBubble text={message.text ?? ""} attachments={attachments} onOpenImage={onOpenImage} />;
+    return (
+      <UserBubble
+        text={message.text ?? ""}
+        attachments={attachments}
+        onOpenImage={onOpenImage}
+        onOpenArtifact={onOpenArtifact}
+      />
+    );
   }
 
   if (message.text === null) {
@@ -136,6 +146,7 @@ export function GlobalChatMessage({
         liveTurn={liveTurn}
         onReconnectStream={onReconnectStream}
         onOpenImage={onOpenImage}
+        onOpenArtifact={onOpenArtifact}
       />
     );
   }
@@ -148,7 +159,13 @@ export function GlobalChatMessage({
 
   return (
     <div className={cn("min-w-0")}>
-      <AgentBubble text={body} attachments={attachments} onOpenImage={onOpenImage} failed={message.failed}>
+      <AgentBubble
+        text={body}
+        attachments={attachments}
+        onOpenImage={onOpenImage}
+        onOpenArtifact={onOpenArtifact}
+        failed={message.failed}
+      >
         {draftBlocks.map((block, idx) => (
           <ProjectDraftCard
             key={`${message.id}-draft-${idx}`}
