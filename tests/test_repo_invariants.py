@@ -1802,6 +1802,271 @@ def check_desktop_request_seq_invariants(src_files: dict[str, str]) -> list[str]
     return errors
 
 
+def _strip_ts_comments_keep_strings(text: str) -> str:
+    """Strip TypeScript // and /* ... */ comments while keeping string/template literals intact."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "'", "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            continue
+        if ch == "/" and i + 1 < n:
+            if text[i + 1] == "/":
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+            if text[i + 1] == "*":
+                i += 2
+                while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+                i = min(n, i + 2)
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_ts_brace_block(code: str, open_idx: int) -> str | None:
+    if open_idx < 0 or open_idx >= len(code) or code[open_idx] != "{":
+        return None
+    depth = 0
+    i = open_idx
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch in ('"', "'", "`"):
+            quote = ch
+            i += 1
+            while i < n:
+                c = code[i]
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return code[open_idx + 1 : i]
+        i += 1
+    return None
+
+
+def _iter_jsx_opening_tags(code: str, tag_name: str) -> list[tuple[int, str]]:
+    """Return (line_no, top_level_attrs_text) for every JSX opening tag `<tag_name ...>`."""
+    results: list[tuple[int, str]] = []
+    pattern = re.compile(rf"(?<![A-Za-z0-9_$.])<{re.escape(tag_name)}(?![A-Za-z0-9_])")
+    n = len(code)
+    for m in pattern.finditer(code):
+        line_no = code.count("\n", 0, m.start()) + 1
+        i = m.end()
+        brace_depth = 0
+        top_chars: list[str] = []
+        while i < n:
+            ch = code[i]
+            if ch in ('"', "'", "`"):
+                quote = ch
+                if brace_depth == 0:
+                    top_chars.append(ch)
+                i += 1
+                while i < n:
+                    c = code[i]
+                    if brace_depth == 0:
+                        top_chars.append(c)
+                    if c == "\\" and i + 1 < n:
+                        if brace_depth == 0:
+                            top_chars.append(code[i + 1])
+                        i += 2
+                        continue
+                    i += 1
+                    if c == quote:
+                        break
+                continue
+            if ch == "{":
+                brace_depth += 1
+                if brace_depth == 1:
+                    top_chars.append("{")
+                i += 1
+                continue
+            if ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+                if brace_depth == 0:
+                    top_chars.append("}")
+                i += 1
+                continue
+            if brace_depth == 0 and ch == ">":
+                break
+            if brace_depth == 0:
+                top_chars.append(ch)
+            i += 1
+        results.append((line_no, "".join(top_chars)))
+    return results
+
+
+_BOARD_ACTIONS_DECL_RE = re.compile(
+    r"\b(?:export\s+)?(?:interface\s+BoardActions\b[^{=]*\{|type\s+BoardActions\s*=[^{;]*\{)"
+)
+_TS_TYPE_BLOCK_RE = re.compile(
+    r"\b(?:interface\s+[A-Za-z_][A-Za-z0-9_]*[^{=]*\{|type\s+[A-Za-z_][A-Za-z0-9_]*\s*=[^{;]*\{)"
+)
+_TS_MEMBER_HEAD_RE = re.compile(r"^\s*(?:readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)(\?)?\s*:")
+
+
+def _iter_ts_block_members(block: str) -> list[tuple[int, str, bool]]:
+    """Return (offset, member_name, is_optional) for top-level members of a TS interface/object type block."""
+    members: list[tuple[int, str, bool]] = []
+    depth = 0
+    stmt_start = 0
+    i = 0
+    n = len(block)
+    while i <= n:
+        if i == n or (depth == 0 and block[i] in (";", ",", "\n")):
+            chunk = block[stmt_start:i]
+            m = _TS_MEMBER_HEAD_RE.match(chunk)
+            if m:
+                members.append((stmt_start + m.start(1), m.group(1), m.group(2) == "?"))
+            stmt_start = i + 1
+            i += 1
+            continue
+        ch = block[i]
+        if ch in ('"', "'", "`"):
+            quote = ch
+            i += 1
+            while i < n:
+                c = block[i]
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            continue
+        if ch == "=" and i + 1 < n and block[i + 1] == ">":
+            i += 2
+            continue
+        if ch in ("(", "{", "[", "<"):
+            depth += 1
+        elif ch in (")", "}", "]", ">"):
+            depth = max(0, depth - 1)
+        i += 1
+    return members
+
+
+def check_web_board_actions_invariant(web_src_files: dict[str, str]) -> list[str]:
+    """Ensure BoardActions is defined once with required callbacks and passed as `actions: BoardActions` to TicketCard."""
+    errors: list[str] = []
+    canonical_path = "web/src/components/TicketCard.tsx"
+    stripped: dict[str, str] = {
+        path: _strip_ts_comments_keep_strings(src)
+        for path, src in sorted(web_src_files.items())
+    }
+
+    decl_paths: list[str] = []
+    for path, code in stripped.items():
+        if _BOARD_ACTIONS_DECL_RE.search(code):
+            decl_paths.append(path)
+
+    if decl_paths != [canonical_path]:
+        errors.append(
+            f"BoardActions must be declared exclusively in {canonical_path}; found in {decl_paths}"
+        )
+
+    tc_code = stripped.get(canonical_path)
+    if tc_code is None:
+        return errors or [f"{canonical_path}: missing from web_src_files"]
+
+    ba_match = _BOARD_ACTIONS_DECL_RE.search(tc_code)
+    if not ba_match:
+        return errors
+    ba_body = _extract_ts_brace_block(tc_code, ba_match.end() - 1)
+    if ba_body is None:
+        errors.append(f"{canonical_path}: failed to parse BoardActions block")
+        return errors
+
+    action_names: set[str] = set()
+    for _, name, is_opt in _iter_ts_block_members(ba_body):
+        action_names.add(name)
+        if is_opt:
+            errors.append(
+                f"{canonical_path}: BoardActions.{name} must be required (no '?') so callers cannot omit it"
+            )
+
+    for required_cb in ("onAssign", "onSkip", "onApprove", "onOverride", "onReply", "onDrop", "onPause", "onResume"):
+        if required_cb not in action_names:
+            errors.append(f"{canonical_path}: BoardActions is missing required callback `{required_cb}`")
+
+    props_match = re.search(r"\binterface\s+Props\s*\{|\btype\s+Props\s*=\s*\{", tc_code)
+    if not props_match:
+        errors.append(f"{canonical_path}: missing TicketCard Props definition")
+    else:
+        props_body = _extract_ts_brace_block(tc_code, props_match.end() - 1) or ""
+        if not re.search(r"\bactions\s*:\s*BoardActions\b", props_body):
+            errors.append(f"{canonical_path}: TicketCard Props must declare `actions: BoardActions`")
+        for _, member_name, _ in _iter_ts_block_members(props_body):
+            if member_name in action_names:
+                errors.append(
+                    f"{canonical_path}: TicketCard Props must not duplicate BoardActions callback `{member_name}`; use `actions: BoardActions`"
+                )
+
+    for path, code in stripped.items():
+        if path == canonical_path:
+            continue
+        references_tc_or_actions = bool(re.search(r"\b(?:TicketCard|BoardActions)\b", code))
+        if references_tc_or_actions:
+            for tm in _TS_TYPE_BLOCK_RE.finditer(code):
+                block = _extract_ts_brace_block(code, tm.end() - 1) or ""
+                for offset, member_name, _ in _iter_ts_block_members(block):
+                    if member_name in action_names:
+                        line_no = code.count("\n", 0, tm.end() + offset) + 1
+                        errors.append(
+                            f"{path}:{line_no}: duplicate BoardActions callback prop `{member_name}` in type/interface; reuse `actions: BoardActions`"
+                        )
+
+        for line_no, attrs in _iter_jsx_opening_tags(code, "TicketCard"):
+            if not re.search(r"\bactions\s*=\s*\{", attrs):
+                errors.append(
+                    f"{path}:{line_no}: <TicketCard> must pass `actions={{...}}` (BoardActions object)"
+                )
+            for cb in sorted(action_names):
+                if re.search(rf"\b{re.escape(cb)}\s*=", attrs):
+                    errors.append(
+                        f"{path}:{line_no}: <TicketCard> must not pass individual callback prop `{cb}=...`; pass `actions={{...}}`"
+                    )
+
+    app_code = stripped.get("web/src/App.tsx")
+    if app_code is not None:
+        if not re.search(r"\bconst\s+actions\s*:\s*BoardActions\s*=", app_code):
+            errors.append("web/src/App.tsx: `actions` must be explicitly typed as `BoardActions`")
+        for tag in ("Board", "Milestones", "Projects"):
+            for line_no, attrs in _iter_jsx_opening_tags(app_code, tag):
+                if not re.search(r"\bactions\s*=\s*\{", attrs):
+                    errors.append(
+                        f"web/src/App.tsx:{line_no}: <{tag}> must receive `actions={{actions}}` instead of spreading callbacks"
+                    )
+
+    return errors
+
+
 def check_web_multi_inbox_fetch_slot_invariant(multi_inbox_ts: str) -> list[str]:
     """Ensure web/src/app/multiInbox.ts encapsulates fetch sequencing inside InFlightFetchSlot."""
     errors: list[str] = []
@@ -3576,6 +3841,53 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertTrue(any("createInFlightFetchSlot" in e for e in web_errs))
         self.assertTrue(any("fetchSeq" in e for e in web_errs))
         self.assertTrue(any("worker.inFlight" in e for e in web_errs))
+
+    def test_web_board_actions_invariant(self):
+        web_src_dir = ROOT / "web" / "src"
+        web_src_files = {
+            _rel(p): p.read_text(encoding="utf-8")
+            for p in sorted(web_src_dir.rglob("*"))
+            if p.is_file() and p.suffix in (".ts", ".tsx")
+        }
+        self.assertEqual(check_web_board_actions_invariant(web_src_files), [])
+
+        # Negative self-tests: optional callback in BoardActions, duplicate declaration, manual TicketCard props (PR #687/#688 pattern).
+        bad_optional = dict(web_src_files)
+        bad_optional["web/src/components/TicketCard.tsx"] = bad_optional["web/src/components/TicketCard.tsx"].replace(
+            "onPause: (gid: string) => void;",
+            "onPause?: (gid: string) => void;",
+        )
+        opt_errs = check_web_board_actions_invariant(bad_optional)
+        self.assertTrue(any("BoardActions.onPause must be required" in e for e in opt_errs), opt_errs)
+
+        bad_milestones = dict(web_src_files)
+        bad_milestones["web/src/views/Milestones.tsx"] = (
+            'import { TicketCard } from "../components/TicketCard";\n'
+            "interface Props {\n"
+            "  onAssign: (gid: string, repo: string) => void;\n"
+            "  onSkip: (gid: string, skip: boolean) => void;\n"
+            "}\n"
+            "function Detail(p: Props) {\n"
+            "  return <TicketCard t={t} s={s} I={I} projects={null} onAssign={p.onAssign} onSkip={p.onSkip} />;\n"
+            "}\n"
+        )
+        ms_errs = check_web_board_actions_invariant(bad_milestones)
+        self.assertTrue(any("duplicate BoardActions callback prop `onAssign`" in e for e in ms_errs), ms_errs)
+        self.assertTrue(any("<TicketCard> must pass `actions={...}`" in e for e in ms_errs), ms_errs)
+        self.assertTrue(any("<TicketCard> must not pass individual callback prop `onAssign=...`" in e for e in ms_errs), ms_errs)
+
+        bad_dup_decl = dict(web_src_files)
+        bad_dup_decl["web/src/views/Board.tsx"] += "\nexport interface BoardActions { onPause: (gid: string) => void; }\n"
+        dup_errs = check_web_board_actions_invariant(bad_dup_decl)
+        self.assertTrue(any("declared exclusively in web/src/components/TicketCard.tsx" in e for e in dup_errs), dup_errs)
+
+        bad_inline_props = dict(web_src_files)
+        bad_inline_props["web/src/views/Projects.tsx"] = (
+            'import type { BoardActions } from "./Board";\n'
+            "type Props = { s: State; onPause?: (gid: string) => void; actions: BoardActions };\n"
+        )
+        inline_errs = check_web_board_actions_invariant(bad_inline_props)
+        self.assertTrue(any("web/src/views/Projects.tsx:2: duplicate BoardActions callback prop `onPause`" in e for e in inline_errs), inline_errs)
 
     def test_desktop_input_sync_invariants(self):
         tp_desktop_src = ROOT / "desktop" / "crates" / "tp-desktop" / "src"
