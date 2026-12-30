@@ -5,7 +5,8 @@ use crate::context_menu::{
 use crate::shell::{DesktopShell, DirectNavRoute};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
-    format_relative_time, pill_badge, server_color_badge, text_secondary_size, toggle_switch,
+    PillTone, format_relative_time, pill_badge, server_color_badge, text_secondary_size,
+    toggle_switch,
 };
 use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -30,12 +31,14 @@ use tp_core::{
 #[derive(Debug, Clone, Default)]
 pub struct TicketsViewState {
     pub filter: TicketTableFilter,
+    pub action_error: Option<String>,
     pub action_notice: Option<String>,
 }
 
 impl TicketsViewState {
     pub fn reset_for_profile_switch(&mut self) {
         self.filter = TicketTableFilter::default();
+        self.action_error = None;
         self.action_notice = None;
     }
 }
@@ -299,11 +302,11 @@ pub fn render_tickets_view(
         } else {
             "프로젝트 / 레포"
         }))
-        .child(div().w(rems(6.5)).flex_shrink_0().child("단계"))
+        .child(div().w(rems(8.5)).flex_shrink_0().child("단계"))
         .child(div().w(rems(6.0)).flex_shrink_0().child("기한"))
         .child(div().w(rems(5.5)).flex_shrink_0().child("PR / 최근"))
         .child(div().w(rems(6.0)).flex_shrink_0().child("완료일"))
-        .child(div().w(rems(6.0)).flex_shrink_0().child("작업"));
+        .child(div().w(rems(9.5)).flex_shrink_0().child("작업"));
 
     let mut table_body = v_flex().w_full();
     if rows.is_empty() {
@@ -324,6 +327,7 @@ pub fn render_tickets_view(
                 dashboard,
                 &shell.chat_state.projects,
                 scoped_project,
+                shell.board_state.is_ticket_busy(&row.ticket.gid),
                 &palette,
                 cx,
             ));
@@ -339,6 +343,37 @@ pub fn render_tickets_view(
         .overflow_hidden()
         .child(table_header)
         .child(table_body);
+
+    let error_banner = state.action_error.as_ref().map(|msg| {
+        h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette.danger.s200)
+            .bg(palette.danger.s50)
+            .px_3p5()
+            .py_2p5()
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.danger.s800)
+                    .child(msg.clone()),
+            )
+            .child(
+                Button::new("tickets-error-dismiss")
+                    .ghost()
+                    .small()
+                    .label("닫기")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tickets_state.action_error = None;
+                        cx.notify();
+                    })),
+            )
+    });
 
     let notice_banner = state.action_notice.as_ref().map(|msg| {
         h_flex()
@@ -380,6 +415,7 @@ pub fn render_tickets_view(
         .p_6()
         .gap_4()
         .when_some(header, |col, h| col.child(h))
+        .when_some(error_banner, |col, b| col.child(b))
         .when_some(notice_banner, |col, b| col.child(b))
         .child(top_controls)
         .child(filter_rows)
@@ -387,12 +423,14 @@ pub fn render_tickets_view(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_ticket_row(
     idx: usize,
     row: &TicketTableRow,
     dashboard: &tp_core::DashboardState,
     projects: &[Project],
     scoped_project: Option<&Project>,
+    is_busy: bool,
     palette: &TpPalette,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
@@ -466,8 +504,7 @@ fn render_ticket_row(
                 let project_id = scoped_project_id_menu.clone().or_else(|| {
                     resolve_ticket_project_id(dashboard, &this.chat_state.projects, ticket)
                 });
-                let is_busy =
-                    this.board_state.busy_ticket_gid.as_deref() == Some(ticket.gid.as_str());
+                let is_busy = this.board_state.is_ticket_busy(&ticket.gid);
                 let menu_ctx =
                     TicketMenuContext::from_ticket(ticket, &card_ctx, project_id, is_busy);
                 this.open_context_menu(
@@ -554,10 +591,16 @@ fn render_ticket_row(
                 .child(proj_or_repo),
         )
         .child(
-            div()
-                .w(rems(6.5))
+            h_flex()
+                .w(rems(8.5))
                 .flex_shrink_0()
-                .child(pill_badge(stage_label, tone_to_pill(stage_tone), palette, None)),
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .child(pill_badge(stage_label, tone_to_pill(stage_tone), palette, None))
+                .when(row.is_paused, |r| {
+                    r.child(pill_badge("일시정지됨", PillTone::Warning, palette, None))
+                }),
         )
         .child(
             div()
@@ -606,12 +649,69 @@ fn render_ticket_row(
                 .text_color(palette.text_muted)
                 .child(done_text),
         )
-        .child(
-            h_flex()
-                .w(rems(6.0))
+        .child({
+            let mut action_cell = h_flex()
+                .w(rems(9.5))
                 .flex_shrink_0()
-                .gap_1()
-                .child(if is_blocked {
+                .items_center()
+                .gap_1();
+            if row.is_active_run {
+                let gid_pause = t.gid.clone();
+                action_cell = action_cell
+                    .child(
+                        Button::new(("tickets-pause", idx))
+                            .secondary()
+                            .small()
+                            .loading(is_busy)
+                            .disabled(is_busy)
+                            .label("일시정지")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pause_board_ticket(&gid_pause, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(("tickets-open-active", idx))
+                            .primary()
+                            .small()
+                            .label("개입")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_blocked_ticket(
+                                    history_project_id.clone(),
+                                    gid_history.clone(),
+                                    cx,
+                                );
+                            })),
+                    );
+            } else if row.is_paused {
+                if row.can_resume {
+                    let gid_resume = t.gid.clone();
+                    action_cell = action_cell.child(
+                        Button::new(("tickets-resume", idx))
+                            .primary()
+                            .small()
+                            .loading(is_busy)
+                            .disabled(is_busy)
+                            .label("재개")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.resume_board_ticket(&gid_resume, cx);
+                            })),
+                    );
+                }
+                action_cell = action_cell.child(
+                    Button::new(("tickets-open-paused", idx))
+                        .secondary()
+                        .small()
+                        .label("이력")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_blocked_ticket(
+                                history_project_id.clone(),
+                                gid_history.clone(),
+                                cx,
+                            );
+                        })),
+                );
+            } else if is_blocked {
+                action_cell = action_cell.child(
                     Button::new(("tickets-open-blocked", idx))
                         .primary()
                         .small()
@@ -622,9 +722,10 @@ fn render_ticket_row(
                                 gid_history.clone(),
                                 cx,
                             );
-                        }))
-                        .into_any_element()
-                } else {
+                        })),
+                );
+            } else {
+                action_cell = action_cell.child(
                     Button::new(("tickets-open-board", idx))
                         .secondary()
                         .small()
@@ -638,10 +739,11 @@ fn render_ticket_row(
                                 },
                                 cx,
                             );
-                        }))
-                        .into_any_element()
-                }),
-        )
+                        })),
+                );
+            }
+            action_cell
+        })
         .into_any_element()
 }
 

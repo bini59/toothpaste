@@ -36,9 +36,11 @@ use crate::global_chat_view::{
 };
 use crate::help_view::{HelpViewState, render_help_view};
 use crate::image_viewer::{
-    IMAGE_VIEWER_COPY_FEEDBACK_SECS, ImageViewerKeyAction, ImageViewerTarget, ViewerPoint,
-    ViewerSize, pinch_zoom, prepare_clipboard_image_png, render_image_viewer_modal,
-    resolve_image_viewer_key_action, wheel_zoom,
+    AnnotationColorId, AnnotationSize, AnnotationTool, IMAGE_VIEWER_COPY_FEEDBACK_SECS,
+    ImageViewerApplyMode, ImageViewerKeyAction, ImageViewerTarget, PendingViewerAction,
+    ViewerPoint, ViewerSize, annotated_file_name, composite_annotated_png, pinch_zoom,
+    prepare_clipboard_image_png, render_image_viewer_modal, resolve_image_viewer_key_action,
+    wheel_zoom,
 };
 use crate::inbox_view::{InboxViewState, render_inbox_view};
 use crate::milestones_view::{
@@ -69,7 +71,7 @@ use crate::tickets_view::{TicketsViewState, render_tickets_view};
 use crate::tray::{
     TrayAction, TrayController, TrayRouteTarget, build_tray_menu_model, effective_tray_visible,
 };
-use crate::ui::{PillTone, pill_badge, server_color_badge, text_secondary_size};
+use crate::ui::{PendingInputSync, PillTone, pill_badge, server_color_badge, text_secondary_size};
 use crate::usage_card::{UsageCardState, render_usage_card_section};
 use crate::webview_preview::{
     PreviewArtifactRequest, PreviewContentKind, WebViewPreviewController, WebViewPreviewError,
@@ -141,7 +143,7 @@ use tp_core::{
     normalize_profile_url, normalize_ui_scale_percent, parse_btw_command, parse_ticket_history,
     plan_chat_thread_sync, plan_open_inbox_item, preflight_update_install, profile_web_url,
     sort_projects_with_stars, step_ui_scale_down, step_ui_scale_up, summarize_profile_switcher,
-    summarize_tray_badge, validate_draft_attachments,
+    summarize_tray_badge, validate_draft_attachments, validate_replace_draft_attachment,
 };
 
 gpui_kit::actions!(
@@ -209,7 +211,10 @@ pub enum MonitoringSection {
     Hub,
     Metrics,
     ModelEval,
+    Dispatch,
     Reviews,
+    Deploy,
+    Cleanup,
     Log,
     SystemJobs,
     SettingsHistory,
@@ -346,7 +351,10 @@ impl NavRoute {
                 MonitoringSection::Hub => "#monitoring".to_string(),
                 MonitoringSection::Metrics => "#metrics".to_string(),
                 MonitoringSection::ModelEval => "#model-eval".to_string(),
+                MonitoringSection::Dispatch => "#dispatch".to_string(),
                 MonitoringSection::Reviews => "#reviews".to_string(),
+                MonitoringSection::Deploy => "#deploy".to_string(),
+                MonitoringSection::Cleanup => "#cleanup".to_string(),
                 MonitoringSection::Log => "#log".to_string(),
                 MonitoringSection::SystemJobs => "#jobs".to_string(),
                 MonitoringSection::SettingsHistory => "#history".to_string(),
@@ -404,7 +412,10 @@ impl NavRoute {
                 MonitoringSection::Hub => "모니터링".to_string(),
                 MonitoringSection::Metrics => "모니터링 · 지표".to_string(),
                 MonitoringSection::ModelEval => "모니터링 · 모델 평가".to_string(),
+                MonitoringSection::Dispatch => "모니터링 · 배차 담당".to_string(),
                 MonitoringSection::Reviews => "모니터링 · 리뷰어".to_string(),
+                MonitoringSection::Deploy => "모니터링 · 배포 담당".to_string(),
+                MonitoringSection::Cleanup => "모니터링 · 청소부".to_string(),
                 MonitoringSection::Log => "모니터링 · 전체 로그".to_string(),
                 MonitoringSection::SystemJobs => "모니터링 · 시스템 자동화".to_string(),
                 MonitoringSection::SettingsHistory => "모니터링 · 설정 이력".to_string(),
@@ -442,8 +453,10 @@ impl NavRoute {
 
     pub fn more_menu_active_label(&self) -> Option<&'static str> {
         match self {
+            Self::Milestones { .. } => Some("마일스톤"),
             Self::Gardener => Some("정원사"),
             Self::Office => Some("작업실"),
+            Self::Monitoring(MonitoringSection::ModelEval) => None,
             Self::Monitoring(_) => Some("모니터링"),
             Self::Help => Some("도움말"),
             Self::Start => Some("시작하기"),
@@ -453,7 +466,6 @@ impl NavRoute {
             | Self::Board { .. }
             | Self::Tickets
             | Self::Blocked { .. }
-            | Self::Milestones { .. }
             | Self::Release
             | Self::Automations
             | Self::Project { .. }
@@ -771,6 +783,7 @@ pub(crate) enum ShellAsyncEvent {
         profile_id: String,
         state: Box<DashboardState>,
     },
+    OfficeAnimTick,
     ReleaseActionDone {
         profile_id: String,
         notice: Option<String>,
@@ -787,8 +800,24 @@ pub(crate) enum ShellAsyncEvent {
         req_seq: RequestToken,
         result: Result<TicketHistoryDetail, String>,
     },
+    RunStreamEventReceived {
+        profile_id: String,
+        req_seq: RequestToken,
+        event: tp_core::RunStreamEvent,
+    },
+    RunStreamConnectionChanged {
+        profile_id: String,
+        req_seq: RequestToken,
+        connection: tp_core::RunStreamConnection,
+    },
+    RunsActivityLoaded {
+        profile_id: String,
+        activities: tp_core::RunsActivityMap,
+    },
     BlockedActionDone {
         profile_id: String,
+        req_seq: RequestToken,
+        notice: Option<String>,
         error: Option<String>,
         state: Option<Box<DashboardState>>,
     },
@@ -1092,7 +1121,7 @@ struct ProbeOutcome {
 pub struct DesktopShell {
     pub(crate) runtime: Arc<tokio::runtime::Runtime>,
     http: reqwest::Client,
-    store: Arc<ProfileStore>,
+    pub(crate) store: Arc<ProfileStore>,
     inbox_hub: Arc<MultiInboxHub>,
     active_session: Arc<ActiveProfileSession>,
     switch_tx: mpsc::UnboundedSender<Option<MultiInboxProfileInput>>,
@@ -1122,6 +1151,8 @@ pub struct DesktopShell {
     pub(crate) global_settings_state: GlobalSettingsState,
     pub(crate) project_settings_state: ProjectSettingsState,
     dev_poll_abort: Option<tokio::task::AbortHandle>,
+    run_stream_abort: Option<tokio::task::AbortHandle>,
+    run_activity_poll_abort: Option<tokio::task::AbortHandle>,
 
     pub(crate) dashboard_state: Option<DashboardState>,
     active_stream_connected: bool,
@@ -1130,6 +1161,7 @@ pub struct DesktopShell {
     pub(crate) route: NavRoute,
     route_history: RouteHistory,
     pub(crate) theme_preference: ThemePreference,
+    pub(crate) selected_theme_id: Option<String>,
     pub(crate) ui_scale_percent: u16,
     pub(crate) minimize_to_tray: bool,
     pub(crate) always_show_tray_icon: bool,
@@ -1139,7 +1171,7 @@ pub struct DesktopShell {
     last_menu_state: Option<AppMenuState>,
     notification_tracker: NativeNotificationTracker,
     tray_controller: TrayController,
-    webview_preview: WebViewPreviewController,
+    pub(crate) webview_preview: WebViewPreviewController,
     pub(crate) focus_handle: FocusHandle,
     needs_root_focus: bool,
     sidebar_collapsed: bool,
@@ -1158,6 +1190,8 @@ pub struct DesktopShell {
     name_input: Entity<InputState>,
     board_reply_input: Entity<TextareaState>,
     pub(crate) blocked_reply_input: Entity<TextareaState>,
+    pub(crate) blocked_steer_input: Entity<TextareaState>,
+    pub(crate) blocked_switch_note_input: Entity<TextareaState>,
     pub(crate) board_override_input: Entity<TextareaState>,
     chat_composer_input: Entity<TextareaState>,
     pub(crate) chat_rename_input: Entity<InputState>,
@@ -1168,6 +1202,8 @@ pub struct DesktopShell {
     pub(crate) chat_memory_input: Entity<TextareaState>,
     pub(crate) chat_fts_search_input: Entity<InputState>,
     pub(crate) chat_btw_input: Entity<TextareaState>,
+    pub(crate) image_viewer_text_input: Entity<TextareaState>,
+    image_viewer_text_input_sync: PendingInputSync,
     palette_input: Entity<InputState>,
     pub(crate) tickets_search_input: Entity<InputState>,
     dev_port_input: Entity<InputState>,
@@ -1181,10 +1217,47 @@ pub struct DesktopShell {
     _subscriptions: Vec<Subscription>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ImageViewerNavigationGuardOutcome {
+    blocked: bool,
+    dropped_text_draft: bool,
+}
+
+fn try_guard_unsaved_image_viewer_modal(
+    modal: Option<&mut ImageViewerModal>,
+) -> ImageViewerNavigationGuardOutcome {
+    let Some(modal) = modal else {
+        return ImageViewerNavigationGuardOutcome {
+            blocked: false,
+            dropped_text_draft: false,
+        };
+    };
+    if !modal.has_unsaved_edits() {
+        return ImageViewerNavigationGuardOutcome {
+            blocked: false,
+            dropped_text_draft: false,
+        };
+    }
+    let had_text_draft = modal.text_draft.is_some();
+    let _ = modal.request_close();
+    let dropped_text_draft = had_text_draft && modal.text_draft.is_none();
+    ImageViewerNavigationGuardOutcome {
+        blocked: true,
+        dropped_text_draft,
+    }
+}
+
 impl Drop for DesktopShell {
     fn drop(&mut self) {
         self.model_eval_state.abort_poll();
+        self.office_state.abort_anim();
         if let Some(handle) = self.dev_poll_abort.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.run_stream_abort.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.run_activity_poll_abort.take() {
             handle.abort();
         }
         let hub = self.inbox_hub.clone();
@@ -1194,6 +1267,75 @@ impl Drop for DesktopShell {
             session.shutdown().await;
         });
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveRunMissingTargetAction {
+    Clear,
+    WaitForStreamFinish,
+    FinalizeAndAbort,
+}
+
+pub(crate) fn route_polls_run_activity(route: &NavRoute) -> bool {
+    matches!(
+        route,
+        NavRoute::Board { .. }
+            | NavRoute::Project {
+                tab: ProjectTab::Board | ProjectTab::Milestones,
+                ..
+            }
+            | NavRoute::Milestones { .. }
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct SelectedBlockedTicketFingerprint {
+    pub ticket_stage: Option<String>,
+    pub ticket_reply: Option<String>,
+    pub run_id: Option<i64>,
+    pub run_state: Option<String>,
+    pub run_terminal: Option<String>,
+    pub run_block_reason: Option<String>,
+    pub run_ws_status: Option<String>,
+    pub run_updated_at: Option<String>,
+}
+
+pub(crate) fn selected_blocked_ticket_fingerprint(
+    dashboard: Option<&DashboardState>,
+    gid: &str,
+) -> SelectedBlockedTicketFingerprint {
+    let Some(d) = dashboard else {
+        return SelectedBlockedTicketFingerprint::default();
+    };
+    let ticket = d.tickets.iter().find(|t| t.gid == gid);
+    let run = d.runs.iter().filter(|r| r.ticket_gid == gid).max_by_key(|r| r.id);
+    SelectedBlockedTicketFingerprint {
+        ticket_stage: ticket.map(|t| t.stage.clone()),
+        ticket_reply: ticket.and_then(|t| t.reply.clone()),
+        run_id: run.map(|r| r.id),
+        run_state: run.and_then(|r| r.state.clone()),
+        run_terminal: run.and_then(|r| r.terminal.clone()),
+        run_block_reason: run.and_then(|r| r.block_reason.clone()),
+        run_ws_status: run.and_then(|r| r.ws_status.clone()),
+        run_updated_at: run.map(|r| r.updated_at.clone()),
+    }
+}
+
+pub(crate) fn plan_live_run_missing_target(
+    in_blocked_scope: bool,
+    stream_active: bool,
+    live_run: Option<&tp_core::RunStreamState>,
+    latest_run_id: Option<i64>,
+) -> LiveRunMissingTargetAction {
+    if !in_blocked_scope {
+        return LiveRunMissingTargetAction::Clear;
+    }
+    if stream_active
+        && live_run.is_some_and(|s| s.running && latest_run_id == Some(s.run_id))
+    {
+        return LiveRunMissingTargetAction::WaitForStreamFinish;
+    }
+    LiveRunMissingTargetAction::FinalizeAndAbort
 }
 
 impl DesktopShell {
@@ -1212,10 +1354,12 @@ impl DesktopShell {
         let store =
             Arc::new(ProfileStore::open_native().unwrap_or_else(|_| ProfileStore::in_memory()));
         let ui_scale_percent = store.ui_scale_percent();
+        let selected_theme_id = store.theme_id();
+        let theme_preference = ThemePreference::from_theme_id(selected_theme_id.as_deref());
         let minimize_to_tray = store.minimize_to_tray();
         let always_show_tray_icon = store.always_show_tray_icon();
         let native_notifications_enabled = store.native_notifications_enabled();
-        apply_tp_theme(ThemePreference::System, ui_scale_percent, Some(window), cx);
+        apply_tp_theme(theme_preference, ui_scale_percent, Some(window), cx);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let active_profile = store.active_profile();
@@ -1380,6 +1524,18 @@ impl DesktopShell {
                 .submit_on_enter(false)
                 .context_menu(false)
         });
+        let blocked_steer_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("작업 중인 에이전트에게 추가 지시 보내기…")
+                .submit_on_enter(false)
+                .context_menu(false)
+        });
+        let blocked_switch_note_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("새 에이전트에게 전달할 인계 메모 (선택)…")
+                .submit_on_enter(false)
+                .context_menu(false)
+        });
         let board_override_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("예외 승인 / 검사 무시 사유를 입력하세요…")
@@ -1438,6 +1594,12 @@ impl DesktopShell {
                     "/btw 질문을 입력하세요… (Enter / {} 전송)",
                     crate::ui::send_shortcut_label()
                 ))
+                .submit_on_enter(true)
+                .context_menu(false)
+        });
+        let image_viewer_text_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("텍스트 입력…")
                 .submit_on_enter(true)
                 .context_menu(false)
         });
@@ -1586,6 +1748,23 @@ impl DesktopShell {
                 {
                     this.submit_btw_composer(window, cx);
                 }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &image_viewer_text_input,
+            window,
+            |this, entity, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    if this.image_viewer_text_input_sync.should_ignore_change() {
+                        return;
+                    }
+                    let text = entity.read(cx).value().to_string();
+                    this.update_active_image_viewer_text_draft(text, cx);
+                }
+                InputEvent::PressEnter { secondary, shift } if *secondary || !*shift => {
+                    this.commit_active_image_viewer_text_draft(window, cx);
+                }
+                _ => {}
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -1752,7 +1931,9 @@ impl DesktopShell {
             }));
         }
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
-            if this.theme_preference == ThemePreference::System {
+            if this.active_custom_theme().is_none()
+                && this.theme_preference == ThemePreference::System
+            {
                 apply_tp_theme(
                     ThemePreference::System,
                     this.ui_scale_percent,
@@ -1804,12 +1985,15 @@ impl DesktopShell {
             global_settings_state,
             project_settings_state,
             dev_poll_abort: None,
+            run_stream_abort: None,
+            run_activity_poll_abort: None,
             dashboard_state: None,
             active_stream_connected: false,
             active_status_error: None,
             route: NavRoute::Inbox,
             route_history: RouteHistory::default(),
-            theme_preference: ThemePreference::System,
+            theme_preference,
+            selected_theme_id,
             ui_scale_percent,
             minimize_to_tray,
             always_show_tray_icon,
@@ -1837,6 +2021,8 @@ impl DesktopShell {
             name_input,
             board_reply_input,
             blocked_reply_input,
+            blocked_steer_input,
+            blocked_switch_note_input,
             board_override_input,
             chat_composer_input,
             chat_rename_input,
@@ -1847,6 +2033,8 @@ impl DesktopShell {
             chat_memory_input,
             chat_fts_search_input,
             chat_btw_input,
+            image_viewer_text_input,
+            image_viewer_text_input_sync: PendingInputSync::default(),
             palette_input,
             tickets_search_input,
             dev_port_input,
@@ -1871,6 +2059,7 @@ impl DesktopShell {
             shell.load_projects(None, None, false, cx);
             shell.load_agent_usage(cx);
             shell.fetch_gardener_overview_data(cx);
+            shell.load_server_themes(cx);
         }
         shell.check_for_app_update(cx);
         shell.sync_app_menus(cx);
@@ -1994,6 +2183,9 @@ impl DesktopShell {
                 }
                 TrayAction::Navigate(target) => {
                     self.activate_main_window(window, cx);
+                    if self.guard_unsaved_image_viewer_navigation(window, cx) {
+                        return;
+                    }
                     match target {
                         TrayRouteTarget::GlobalChat => self.set_route(
                             DirectNavRoute::GlobalChat {
@@ -2024,9 +2216,19 @@ impl DesktopShell {
                 }
                 TrayAction::OpenProject(project_id) => {
                     self.activate_main_window(window, cx);
+                    if self.guard_unsaved_image_viewer_navigation(window, cx) {
+                        return;
+                    }
                     self.open_project(project_id, ProjectTab::Chat, None, cx);
                 }
                 TrayAction::SwitchProfile(profile_id) => {
+                    if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                        && self.guard_unsaved_image_viewer_navigation(window, cx)
+                    {
+                        self.activate_main_window(window, cx);
+                        self.tray_controller.force_refresh_menu();
+                        return;
+                    }
                     self.select_profile(&profile_id, window, cx);
                     if !self.sync_tray_menu() {
                         // Clicking an already-checked CheckMenuItem toggles its native checkmark;
@@ -2043,6 +2245,9 @@ impl DesktopShell {
                 }
                 TrayAction::CheckUpdate => {
                     self.activate_main_window(window, cx);
+                    if self.guard_unsaved_image_viewer_navigation(window, cx) {
+                        return;
+                    }
                     self.open_global_settings_section(GlobalSettingsSection::Advanced, cx);
                     self.check_for_app_update(cx);
                 }
@@ -2053,6 +2258,9 @@ impl DesktopShell {
             },
             ShellAsyncEvent::NativeNotificationClicked(tag) => {
                 self.activate_main_window(window, cx);
+                if self.guard_unsaved_image_viewer_navigation(window, cx) {
+                    return;
+                }
                 if let Some(target) = self.notification_tracker.resolve_click_target(&tag) {
                     self.open_inbox_item(target, window, cx);
                 }
@@ -2082,9 +2290,27 @@ impl DesktopShell {
                         }
                     }
                     ActiveProfileStreamEvent::StateUpdated { state, .. } => {
+                        let selected_blocked_gid = blocked_scope_of_route(&self.route)
+                            .and_then(|_| self.blocked_state.selected_gid.clone());
+                        let prev_blocked_fp = selected_blocked_gid.as_deref().map(|gid| {
+                            selected_blocked_ticket_fingerprint(self.dashboard_state.as_ref(), gid)
+                        });
                         self.dashboard_state = Some(*state);
                         self.active_status_error = None;
                         self.sync_dev_server_poll();
+                        self.sync_run_activity_poll();
+                        self.sync_blocked_run_stream(cx);
+                        if let (Some(gid), Some(prev_fp)) =
+                            (selected_blocked_gid.as_deref(), prev_blocked_fp)
+                        {
+                            let next_fp = selected_blocked_ticket_fingerprint(
+                                self.dashboard_state.as_ref(),
+                                gid,
+                            );
+                            if next_fp != prev_fp {
+                                self.reload_selected_blocked_history(cx);
+                            }
+                        }
                         self.sync_tray_menu();
                         if self
                             .usage_state
@@ -2130,7 +2356,10 @@ impl DesktopShell {
                                     MonitoringSection::Reviews => {
                                         self.fetch_monitoring_reviews(cx);
                                     }
-                                    MonitoringSection::Log => {
+                                    MonitoringSection::Dispatch
+                                    | MonitoringSection::Deploy
+                                    | MonitoringSection::Cleanup
+                                    | MonitoringSection::Log => {
                                         self.fetch_monitoring_log_data(cx);
                                     }
                                     MonitoringSection::SettingsHistory => {
@@ -2249,6 +2478,7 @@ impl DesktopShell {
                     if self.board_state.busy_ticket_gid.as_deref() == Some(gid.as_str()) {
                         self.board_state.busy_ticket_gid = None;
                     }
+                    self.board_state.busy_ticket_gids.remove(&gid);
                     if matches!(
                         &self.board_state.confirm_action,
                         Some(
@@ -2269,7 +2499,25 @@ impl DesktopShell {
                 } else {
                     self.board_state.refreshing = false;
                 }
-                if let Some(err) = error {
+                let on_tickets = matches!(
+                    self.route,
+                    NavRoute::Tickets
+                        | NavRoute::Project {
+                            tab: ProjectTab::Tickets,
+                            ..
+                        }
+                );
+                if on_tickets {
+                    if let Some(err) = error {
+                        self.tickets_state.action_error = Some(err);
+                        self.tickets_state.action_notice = None;
+                    } else {
+                        self.tickets_state.action_error = None;
+                        if notice.is_some() {
+                            self.tickets_state.action_notice = notice;
+                        }
+                    }
+                } else if let Some(err) = error {
                     self.board_state.action_error = Some(err);
                     self.board_state.action_notice = None;
                 } else {
@@ -2281,6 +2529,8 @@ impl DesktopShell {
                 if let Some(next_state) = state {
                     self.dashboard_state = Some(*next_state);
                     self.sync_tray_menu();
+                    self.sync_run_activity_poll();
+                    self.sync_blocked_run_stream(cx);
                 }
                 cx.notify();
             }
@@ -3321,6 +3571,14 @@ impl DesktopShell {
                 self.sync_tray_menu();
                 cx.notify();
             }
+            ShellAsyncEvent::OfficeAnimTick => {
+                if !matches!(self.route, NavRoute::Office) {
+                    self.office_state.abort_anim();
+                    return;
+                }
+                self.office_state.advance_anim_frame();
+                cx.notify();
+            }
             ShellAsyncEvent::ReleaseActionDone {
                 profile_id,
                 notice,
@@ -3383,22 +3641,97 @@ impl DesktopShell {
                         self.blocked_state.error = Some(err);
                     }
                 }
+                self.sync_blocked_run_stream(cx);
+                cx.notify();
+            }
+            ShellAsyncEvent::RunStreamEventReceived {
+                profile_id,
+                req_seq,
+                event,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || !self.blocked_state.live_run_req.is_current(req_seq)
+                {
+                    return;
+                }
+                let is_done = matches!(event, tp_core::RunStreamEvent::Done(_));
+                if let Some(live) = self.blocked_state.live_run.as_mut() {
+                    live.apply_event(event);
+                }
+                if is_done {
+                    if let Some(handle) = self.run_stream_abort.take() {
+                        handle.abort();
+                    }
+                    self.reload_selected_blocked_history(cx);
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RunStreamConnectionChanged {
+                profile_id,
+                req_seq,
+                connection,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || !self.blocked_state.live_run_req.is_current(req_seq)
+                {
+                    return;
+                }
+                if connection == tp_core::RunStreamConnection::Closed {
+                    let was_active = self.run_stream_abort.take().is_some();
+                    if let Some(live) = self.blocked_state.live_run.as_mut() {
+                        live.connection = connection;
+                        live.running = false;
+                    }
+                    if was_active {
+                        self.reload_selected_blocked_history(cx);
+                    }
+                } else if let Some(live) = self.blocked_state.live_run.as_mut() {
+                    live.connection = connection;
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RunsActivityLoaded {
+                profile_id,
+                activities,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.board_state.run_activities = activities;
                 cx.notify();
             }
             ShellAsyncEvent::BlockedActionDone {
                 profile_id,
+                req_seq,
+                notice,
                 error,
                 state,
             } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                     return;
                 }
-                self.blocked_state.action_busy = false;
-                self.blocked_state.confirm_drop_gid = None;
-                self.blocked_state.action_error = error;
+                let is_current = self.blocked_state.action_req.is_current(req_seq);
                 if let Some(st) = state {
                     self.dashboard_state = Some(*st);
                     self.sync_tray_menu();
+                    self.sync_run_activity_poll();
+                    self.sync_blocked_run_stream(cx);
+                }
+                if !is_current {
+                    cx.notify();
+                    return;
+                }
+                self.blocked_state.action_busy = false;
+                self.blocked_state.intervention_busy = None;
+                self.blocked_state.confirm_drop_gid = None;
+                if let Some(err) = error {
+                    self.blocked_state.action_error = Some(err);
+                    self.blocked_state.action_notice = None;
+                } else {
+                    self.blocked_state.action_error = None;
+                    if notice.is_some() {
+                        self.blocked_state.action_notice = notice;
+                    }
                 }
                 self.reload_selected_blocked_history(cx);
                 cx.notify();
@@ -4918,6 +5251,9 @@ impl DesktopShell {
         sec: GlobalSettingsSection,
         cx: &mut Context<Self>,
     ) {
+        if self.guard_unsaved_image_viewer_navigation_without_window(cx) {
+            return;
+        }
         self.global_settings_state.section = sec;
         self.apply_route(NavRoute::Settings, true, cx);
     }
@@ -5042,13 +5378,18 @@ impl DesktopShell {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.chat_btw_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.image_viewer_text_input_sync.reset();
+        self.image_viewer_text_input_sync.begin_sync();
+        self.image_viewer_text_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.image_viewer_text_input_sync.end_sync();
         self.milestones_state.reset_for_profile_switch();
         self.release_state.reset_for_profile_switch();
         self.automations_state.reset_for_profile_switch();
         self.gardener_state.reset_for_profile_switch();
         self.monitoring_state.reset_for_profile_switch();
         self.model_eval_state.reset_for_profile_switch();
-        self.office_state.reset_for_profile_switch();
+        self.office_state.reset_for_profile_switch(cx);
         self.help_state.reset_for_profile_switch();
         self.copied_code_block.reset();
         self.global_settings_state.reset_for_profile_switch();
@@ -5073,6 +5414,10 @@ impl DesktopShell {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.blocked_reply_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.blocked_steer_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.blocked_switch_note_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.board_reply_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.board_override_input
@@ -5084,6 +5429,12 @@ impl DesktopShell {
         self.chat_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         if let Some(handle) = self.dev_poll_abort.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.run_stream_abort.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.run_activity_poll_abort.take() {
             handle.abort();
         }
         self.active_session.invalidate();
@@ -5195,6 +5546,12 @@ impl DesktopShell {
         .map(str::to_string) else {
             return;
         };
+        if self.active_profile_id.as_deref() == Some(target_id.as_str()) {
+            return;
+        }
+        if self.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         if self.palette_state.open {
             self.close_command_palette(window, cx);
         }
@@ -5329,11 +5686,14 @@ impl DesktopShell {
             self.route_history.clear();
         }
         self.switch_active_session_to(profile_id, deleted_profile_id, window, cx);
+        self.reapply_active_theme(Some(window), cx);
         self.route = sanitize_route_for_profile_switch(&self.route, reset_scoped_route_params);
         self.sync_dev_server_poll();
+        self.sync_office_animation();
         self.sync_tray_menu();
         if profile_id.is_some() {
             self.load_projects(None, None, false, cx);
+            self.load_server_themes(cx);
             if self.usage_state.should_refresh(profile_id) {
                 self.load_agent_usage(cx);
             }
@@ -5364,6 +5724,9 @@ impl DesktopShell {
         self.more_menu_open = false;
         if self.active_profile_id.as_deref() == Some(id) {
             cx.notify();
+            return;
+        }
+        if self.guard_unsaved_image_viewer_navigation(window, cx) {
             return;
         }
         if let Ok(profile) = self.store.set_active(id) {
@@ -5421,6 +5784,12 @@ impl DesktopShell {
     }
 
     pub(crate) fn navigate_back(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.route_history.can_go_back() {
+            return false;
+        }
+        if self.guard_unsaved_image_viewer_navigation_without_window(cx) {
+            return false;
+        }
         let Some(prev) = self.route_history.go_back(&self.route) else {
             return false;
         };
@@ -5429,6 +5798,12 @@ impl DesktopShell {
     }
 
     pub(crate) fn navigate_forward(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.route_history.can_go_forward() {
+            return false;
+        }
+        if self.guard_unsaved_image_viewer_navigation_without_window(cx) {
+            return false;
+        }
         let Some(next) = self.route_history.go_forward(&self.route) else {
             return false;
         };
@@ -5437,6 +5812,9 @@ impl DesktopShell {
     }
 
     pub(crate) fn navigate_back_from_milestone_detail(&mut self, cx: &mut Context<Self>) {
+        if self.guard_unsaved_image_viewer_navigation_without_window(cx) {
+            return;
+        }
         let (target, _) = self
             .route_history
             .navigate_back_from_milestone_detail(&self.route);
@@ -5444,6 +5822,12 @@ impl DesktopShell {
     }
 
     pub(crate) fn navigate_back_from_global_action(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.can_navigate_back() {
+            return false;
+        }
+        if self.guard_unsaved_image_viewer_navigation_without_window(cx) {
+            return false;
+        }
         if self.palette_state.open {
             self.palette_state.open = false;
             self.needs_root_focus = true;
@@ -5452,6 +5836,12 @@ impl DesktopShell {
     }
 
     pub(crate) fn navigate_forward_from_global_action(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.can_navigate_forward() {
+            return false;
+        }
+        if self.guard_unsaved_image_viewer_navigation_without_window(cx) {
+            return false;
+        }
         if self.palette_state.open {
             self.palette_state.open = false;
             self.needs_root_focus = true;
@@ -5460,6 +5850,9 @@ impl DesktopShell {
     }
 
     fn on_navigate_back(&mut self, _: &NavigateBack, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_navigate_back() && self.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         if self.palette_state.open {
             self.close_command_palette(window, cx);
         }
@@ -5472,6 +5865,9 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.can_navigate_forward() && self.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         if self.palette_state.open {
             self.close_command_palette(window, cx);
         }
@@ -5483,6 +5879,9 @@ impl DesktopShell {
     }
 
     fn apply_route(&mut self, route: NavRoute, record_history: bool, cx: &mut Context<Self>) {
+        if self.guard_unsaved_image_viewer_navigation_without_window(cx) {
+            return;
+        }
         self.switcher_open = false;
         self.more_menu_open = false;
         self.context_menu.close();
@@ -5493,8 +5892,10 @@ impl DesktopShell {
             self.route_history.push(&self.route, &route);
         }
         if blocked_scope_of_route(&self.route) != blocked_scope_of_route(&route) {
+            self.abort_blocked_run_stream();
             self.blocked_state.clear_selection();
         }
+        let was_on_global_chat = matches!(self.route, NavRoute::GlobalChat { .. });
         let was_on_chat = matches!(
             self.route,
             NavRoute::Project {
@@ -5506,9 +5907,10 @@ impl DesktopShell {
             self.route,
             NavRoute::Monitoring(MonitoringSection::ModelEval)
         );
+        let was_on_office = matches!(self.route, NavRoute::Office);
         let entry_load = plan_route_entry(&route);
         match &entry_load {
-            RouteEntryLoad::GlobalChat { .. } => {
+            RouteEntryLoad::GlobalChat { conversation_id } => {
                 self.cleanup_btw_thread_on_server();
                 self.chat_state.btw.reset();
                 self.chat_state.abort_stream();
@@ -5517,6 +5919,18 @@ impl DesktopShell {
                 self.chat_state.clear_transient_ui();
                 self.webview_preview.cancel_pending_open();
                 self.route = route;
+                if !was_on_global_chat {
+                    let has_loaded_thread = self.global_chat_state.thread.is_some()
+                        && (conversation_id.is_none()
+                            || self.global_chat_state.selected_id.as_deref()
+                                == conversation_id.as_deref());
+                    let scroll_action = self
+                        .global_chat_state
+                        .scroll_tracker
+                        .on_chat_entered(has_loaded_thread);
+                    self.global_chat_state
+                        .apply_timeline_scroll_action(scroll_action);
+                }
             }
             RouteEntryLoad::ProjectChat {
                 project_id,
@@ -5555,7 +5969,13 @@ impl DesktopShell {
         {
             self.model_eval_state.leave_view();
         }
+        if was_on_office && !matches!(self.route, NavRoute::Office) {
+            self.office_state.leave_view();
+        }
         self.sync_dev_server_poll();
+        self.sync_office_animation();
+        self.sync_run_activity_poll();
+        self.sync_blocked_run_stream(cx);
         self.run_route_entry_load(entry_load, cx);
         self.sync_app_menus(cx);
         cx.notify();
@@ -5656,6 +6076,257 @@ impl DesktopShell {
         self.dev_poll_abort = Some(handle.abort_handle());
     }
 
+    fn sync_office_animation(&mut self) {
+        let needs_anim = matches!(self.route, NavRoute::Office);
+        if !needs_anim {
+            self.office_state.abort_anim();
+            return;
+        }
+        if self.office_state.anim_abort.is_some() {
+            return;
+        }
+        let tx = self.event_tx.clone();
+        let handle = self.runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                if tx.send(ShellAsyncEvent::OfficeAnimTick).is_err() {
+                    break;
+                }
+            }
+        });
+        self.office_state.anim_abort = Some(handle.abort_handle());
+    }
+
+    fn sync_run_activity_poll(&mut self) {
+        let on_activity_route = route_polls_run_activity(&self.route);
+        let has_active_run = self.dashboard_state.as_ref().is_some_and(|d| {
+            d.tickets
+                .iter()
+                .any(|t| tp_core::ACTIVE_RUN_STAGES.contains(&t.stage.as_str()))
+        });
+        if !on_activity_route || !has_active_run {
+            if let Some(handle) = self.run_activity_poll_abort.take() {
+                handle.abort();
+            }
+            if !has_active_run && !self.board_state.run_activities.is_empty() {
+                self.board_state.run_activities.clear();
+            }
+            return;
+        }
+        if self.run_activity_poll_abort.is_some() {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let handle = self.runtime.spawn(async move {
+            loop {
+                if let Ok(activities) = client.fetch_runs_activity(None).await
+                    && tx
+                        .send(ShellAsyncEvent::RunsActivityLoaded {
+                            profile_id: profile_id.clone(),
+                            activities,
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+        });
+        self.run_activity_poll_abort = Some(handle.abort_handle());
+    }
+
+    pub(crate) fn abort_blocked_run_stream(&mut self) {
+        if let Some(handle) = self.run_stream_abort.take() {
+            handle.abort();
+        }
+        self.blocked_state.live_run_req.invalidate();
+    }
+
+    fn selected_blocked_latest_run_id(&self) -> Option<i64> {
+        let gid = self.blocked_state.selected_gid.as_deref()?;
+        let dashboard = self.dashboard_state.as_ref()?;
+        dashboard
+            .runs
+            .iter()
+            .filter(|r| r.ticket_gid == gid)
+            .max_by_key(|r| r.id)
+            .map(|r| r.id)
+    }
+
+    fn desired_live_run_target(&self) -> Option<(i64, String)> {
+        blocked_scope_of_route(&self.route)?;
+        let gid = self.blocked_state.selected_gid.as_deref()?;
+        let dashboard = self.dashboard_state.as_ref()?;
+        let ticket = dashboard.tickets.iter().find(|t| t.gid == gid);
+        let run = dashboard
+            .runs
+            .iter()
+            .filter(|r| r.ticket_gid == gid)
+            .max_by_key(|r| r.id)?;
+        let is_active_stage = ticket
+            .is_some_and(|t| tp_core::ACTIVE_RUN_STAGES.contains(&t.stage.as_str()));
+        let is_active_run = run.state.as_deref() == Some("active");
+        if !is_active_stage && !is_active_run {
+            return None;
+        }
+        let terminal = run.terminal.as_deref().unwrap_or("");
+        let paused = if run.block_reason.as_deref() == Some("paused") {
+            "paused"
+        } else {
+            "live"
+        };
+        let key = format!("{}:{terminal}:{paused}", run.id);
+        Some((run.id, key))
+    }
+
+    pub(crate) fn sync_blocked_run_stream(&mut self, cx: &mut Context<Self>) {
+        let Some((run_id, key)) = self.desired_live_run_target() else {
+            let action = plan_live_run_missing_target(
+                blocked_scope_of_route(&self.route).is_some(),
+                self.run_stream_abort.is_some(),
+                self.blocked_state.live_run.as_ref(),
+                self.selected_blocked_latest_run_id(),
+            );
+            match action {
+                LiveRunMissingTargetAction::Clear => {
+                    self.abort_blocked_run_stream();
+                    self.blocked_state.live_run_key = None;
+                    self.blocked_state.live_run = None;
+                }
+                LiveRunMissingTargetAction::WaitForStreamFinish => {}
+                LiveRunMissingTargetAction::FinalizeAndAbort => {
+                    let was_running = self
+                        .blocked_state
+                        .live_run
+                        .as_ref()
+                        .is_some_and(|s| s.running);
+                    self.abort_blocked_run_stream();
+                    if let Some(live) = self.blocked_state.live_run.as_mut()
+                        && live.running
+                    {
+                        live.running = false;
+                        live.connection = tp_core::RunStreamConnection::Closed;
+                    }
+                    if was_running {
+                        self.reload_selected_blocked_history(cx);
+                    }
+                }
+            }
+            return;
+        };
+        if self.blocked_state.live_run_key.as_deref() == Some(key.as_str())
+            && (self.run_stream_abort.is_some()
+                || self
+                    .blocked_state
+                    .live_run
+                    .as_ref()
+                    .is_some_and(|s| !s.running))
+        {
+            return;
+        }
+        self.spawn_blocked_run_stream(run_id, key, cx);
+    }
+
+    pub(crate) fn reconnect_blocked_run_stream(&mut self, cx: &mut Context<Self>) {
+        let Some((run_id, key)) = self.desired_live_run_target() else {
+            return;
+        };
+        self.spawn_blocked_run_stream(run_id, key, cx);
+    }
+
+    fn spawn_blocked_run_stream(
+        &mut self,
+        run_id: i64,
+        key: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.abort_blocked_run_stream();
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let req_seq = self.blocked_state.live_run_req.begin();
+        self.blocked_state.live_run_key = Some(key);
+        self.blocked_state.live_run = Some(tp_core::RunStreamState::new(run_id));
+        let tx = self.event_tx.clone();
+        let handle = self.runtime.spawn(async move {
+            let mut attempt: u32 = 0;
+            let mut last_running = true;
+            loop {
+                match client.connect_run_stream(run_id).await {
+                    Ok(mut stream) => {
+                        let mut finished = false;
+                        while let Some(item) = stream.next_event().await {
+                            match item {
+                                Ok(event) => {
+                                    if let tp_core::RunStreamEvent::Snapshot(ref snap) = event {
+                                        attempt = 0;
+                                        if let Some(running) = snap.running {
+                                            last_running = running;
+                                        }
+                                    }
+                                    let is_done =
+                                        matches!(event, tp_core::RunStreamEvent::Done(_));
+                                    if tx
+                                        .send(ShellAsyncEvent::RunStreamEventReceived {
+                                            profile_id: profile_id.clone(),
+                                            req_seq,
+                                            event,
+                                        })
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                    if is_done {
+                                        finished = true;
+                                        last_running = false;
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if finished || !last_running {
+                            let _ = tx.send(ShellAsyncEvent::RunStreamConnectionChanged {
+                                profile_id: profile_id.clone(),
+                                req_seq,
+                                connection: tp_core::RunStreamConnection::Closed,
+                            });
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        if !last_running {
+                            let _ = tx.send(ShellAsyncEvent::RunStreamConnectionChanged {
+                                profile_id: profile_id.clone(),
+                                req_seq,
+                                connection: tp_core::RunStreamConnection::Closed,
+                            });
+                            break;
+                        }
+                    }
+                }
+                if tx
+                    .send(ShellAsyncEvent::RunStreamConnectionChanged {
+                        profile_id: profile_id.clone(),
+                        req_seq,
+                        connection: tp_core::RunStreamConnection::Reconnecting,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                let backoff_ms = (1_000u64.saturating_mul(1u64 << attempt.min(4))).min(15_000);
+                attempt = attempt.saturating_add(1);
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            }
+        });
+        self.run_stream_abort = Some(handle.abort_handle());
+        cx.notify();
+    }
+
     pub(crate) fn set_ui_scale(
         &mut self,
         percent: u16,
@@ -5668,12 +6339,7 @@ impl DesktopShell {
         }
         self.ui_scale_percent = next;
         let _ = self.store.set_ui_scale_percent(next);
-        apply_tp_theme(
-            self.theme_preference,
-            self.ui_scale_percent,
-            Some(window),
-            cx,
-        );
+        self.reapply_active_theme(Some(window), cx);
         cx.notify();
     }
 
@@ -6862,6 +7528,86 @@ impl DesktopShell {
                     notice: None,
                     error: Some(err.to_string()),
                     state: None,
+                },
+            };
+            let _ = tx.send(ev);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn pause_board_ticket(&mut self, ticket_gid: &str, cx: &mut Context<Self>) {
+        if self.board_state.is_ticket_busy(ticket_gid) {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.board_state
+            .busy_ticket_gids
+            .insert(ticket_gid.to_string());
+        self.board_state.action_error = None;
+        self.board_state.action_notice = None;
+        self.tickets_state.action_error = None;
+        self.tickets_state.action_notice = None;
+        let gid = ticket_gid.to_string();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.pause_ticket(&gid).await;
+            let state = client.fetch_state().await.ok().map(Box::new);
+            let ev = match res {
+                Ok(_) => ShellAsyncEvent::BoardActionDone {
+                    profile_id,
+                    ticket_gid: Some(gid),
+                    notice: Some("에이전트 실행을 일시정지했어요.".to_string()),
+                    error: None,
+                    state,
+                },
+                Err(err) => ShellAsyncEvent::BoardActionDone {
+                    profile_id,
+                    ticket_gid: Some(gid),
+                    notice: None,
+                    error: Some(err.to_string()),
+                    state,
+                },
+            };
+            let _ = tx.send(ev);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn resume_board_ticket(&mut self, ticket_gid: &str, cx: &mut Context<Self>) {
+        if self.board_state.is_ticket_busy(ticket_gid) {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.board_state
+            .busy_ticket_gids
+            .insert(ticket_gid.to_string());
+        self.board_state.action_error = None;
+        self.board_state.action_notice = None;
+        self.tickets_state.action_error = None;
+        self.tickets_state.action_notice = None;
+        let gid = ticket_gid.to_string();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.resume_ticket(&gid, None).await;
+            let state = client.fetch_state().await.ok().map(Box::new);
+            let ev = match res {
+                Ok(_) => ShellAsyncEvent::BoardActionDone {
+                    profile_id,
+                    ticket_gid: Some(gid),
+                    notice: Some("일시정지된 티켓의 재실행을 요청했어요.".to_string()),
+                    error: None,
+                    state,
+                },
+                Err(err) => ShellAsyncEvent::BoardActionDone {
+                    profile_id,
+                    ticket_gid: Some(gid),
+                    notice: None,
+                    error: Some(err.to_string()),
+                    state,
                 },
             };
             let _ = tx.send(ev);
@@ -8671,6 +9417,9 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         if self.palette_state.open {
             self.close_command_palette(window, cx);
         } else {
@@ -8679,6 +9428,9 @@ impl DesktopShell {
     }
 
     pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guard_unsaved_image_viewer_navigation(window, cx) {
+            return;
+        }
         self.palette_state.open = true;
         self.palette_state.query.clear();
         self.palette_state.selected_index = 0;
@@ -8767,7 +9519,10 @@ impl DesktopShell {
                 "monitoring" => self.open_monitoring(MonitoringSection::Hub, cx),
                 "metrics" => self.open_monitoring(MonitoringSection::Metrics, cx),
                 "model-eval" => self.open_monitoring(MonitoringSection::ModelEval, cx),
+                "dispatch" => self.open_monitoring(MonitoringSection::Dispatch, cx),
                 "reviews" => self.open_monitoring(MonitoringSection::Reviews, cx),
+                "deploy" => self.open_monitoring(MonitoringSection::Deploy, cx),
+                "cleanup" => self.open_monitoring(MonitoringSection::Cleanup, cx),
                 "log" => self.open_monitoring(MonitoringSection::Log, cx),
                 "system-jobs" => self.open_monitoring(MonitoringSection::SystemJobs, cx),
                 "history" => self.open_monitoring(MonitoringSection::SettingsHistory, cx),
@@ -8849,11 +9604,24 @@ impl DesktopShell {
 
         self.blocked_state.selected_gid = Some(gid);
         self.blocked_state.selected_project_id = resolved_pid;
+        self.blocked_state.action_req.invalidate();
+        self.blocked_state.action_busy = false;
+        self.blocked_state.intervention_busy = None;
         self.blocked_state.history = None;
         self.blocked_state.error = None;
         self.blocked_state.action_error = None;
+        self.blocked_state.action_notice = None;
         self.blocked_state.confirm_drop_gid = None;
+        self.blocked_state.switch_agent_open = false;
+        self.blocked_state.switch_agent_tool = "claude".to_string();
+        self.blocked_state.switch_agent_model = None;
+        self.blocked_state.switch_agent_effort = None;
+        self.blocked_state.intervention_inputs_sync.mark_pending();
         self.blocked_state.expanded_review_entries.clear();
+        self.abort_blocked_run_stream();
+        self.blocked_state.live_run = None;
+        self.blocked_state.live_run_key = None;
+        self.sync_blocked_run_stream(cx);
         self.reload_selected_blocked_history(cx);
     }
 
@@ -8900,15 +9668,23 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.blocked_state.action_busy {
+        if self.blocked_state.is_busy() {
             return;
         }
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
+        let req_seq = self.blocked_state.action_req.begin();
         self.blocked_state.action_busy = true;
         self.blocked_state.action_error = None;
-        let should_clear = !text.is_empty();
+        self.blocked_state.action_notice = None;
+        let sent_trimmed = text.trim().to_string();
+        let should_clear = !sent_trimmed.is_empty();
+        let notice = if should_clear {
+            Some("답장을 보내고 재실행을 요청했어요.".to_string())
+        } else {
+            Some("보낸 답장을 취소했어요.".to_string())
+        };
         let (done_tx, done_rx) =
             tokio::sync::oneshot::channel::<(Option<String>, Option<Box<DashboardState>>)>();
         self.runtime.spawn(async move {
@@ -8930,6 +9706,8 @@ impl DesktopShell {
                 if error.is_none()
                     && should_clear
                     && shell.active_profile_id.as_deref() == Some(profile_id.as_str())
+                    && shell.blocked_state.action_req.is_current(req_seq)
+                    && shell.blocked_reply_input.read(cx).value().trim() == sent_trimmed
                 {
                     shell
                         .blocked_reply_input
@@ -8938,6 +9716,8 @@ impl DesktopShell {
                 shell.handle_async_event(
                     ShellAsyncEvent::BlockedActionDone {
                         profile_id,
+                        req_seq,
+                        notice: if error.is_none() { notice } else { None },
                         error,
                         state,
                     },
@@ -8951,24 +9731,343 @@ impl DesktopShell {
     }
 
     pub(crate) fn submit_blocked_drop(&mut self, gid: String, cx: &mut Context<Self>) {
-        if self.blocked_state.action_busy {
+        if self.blocked_state.is_busy() {
             return;
         }
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
+        let req_seq = self.blocked_state.action_req.begin();
         self.blocked_state.action_busy = true;
         self.blocked_state.action_error = None;
+        self.blocked_state.action_notice = None;
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let error = client.drop_ticket(&gid).await.err().map(|e| e.to_string());
             let state = client.fetch_state().await.ok().map(Box::new);
+            let notice = error
+                .is_none()
+                .then(|| "작업을 그만두고 건너뜀으로 옮겼어요.".to_string());
             let _ = tx.send(ShellAsyncEvent::BlockedActionDone {
                 profile_id,
+                req_seq,
+                notice,
                 error,
                 state,
             });
         });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_blocked_switch_agent(&mut self, cx: &mut Context<Self>) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        if !self.blocked_state.switch_agent_open {
+            self.ensure_chat_agent_catalog_loaded(cx);
+            self.blocked_state.switch_agent_open = true;
+        } else {
+            self.blocked_state.switch_agent_open = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_blocked_switch_tool(&mut self, tool: String, cx: &mut Context<Self>) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        self.blocked_state.apply_switch_agent_tool_change(tool);
+        cx.notify();
+    }
+
+    pub(crate) fn select_blocked_switch_model(
+        &mut self,
+        model: Option<String>,
+        valid_efforts: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        self.blocked_state
+            .apply_switch_agent_model_change(model, valid_efforts);
+        cx.notify();
+    }
+
+    pub(crate) fn select_blocked_switch_effort(
+        &mut self,
+        effort: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        self.blocked_state.switch_agent_effort = effort;
+        cx.notify();
+    }
+
+    pub(crate) fn submit_blocked_pause(&mut self, gid: String, cx: &mut Context<Self>) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let req_seq = self.blocked_state.action_req.begin();
+        self.blocked_state.intervention_busy =
+            Some(crate::blocked_view::BlockedInterventionKind::Pause);
+        self.blocked_state.action_error = None;
+        self.blocked_state.action_notice = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let error = client.pause_ticket(&gid).await.err().map(|e| e.to_string());
+            let state = client.fetch_state().await.ok().map(Box::new);
+            let notice = error
+                .is_none()
+                .then(|| "에이전트 실행을 일시정지했어요.".to_string());
+            let _ = tx.send(ShellAsyncEvent::BlockedActionDone {
+                profile_id,
+                req_seq,
+                notice,
+                error,
+                state,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn submit_blocked_resume(
+        &mut self,
+        gid: String,
+        text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let req_seq = self.blocked_state.action_req.begin();
+        self.blocked_state.intervention_busy =
+            Some(crate::blocked_view::BlockedInterventionKind::Resume);
+        self.blocked_state.action_error = None;
+        self.blocked_state.action_notice = None;
+        let sent_trimmed = text.as_deref().map(str::trim).unwrap_or("").to_string();
+        let had_text = !sent_trimmed.is_empty();
+        let (done_tx, done_rx) =
+            tokio::sync::oneshot::channel::<(Option<String>, Option<Box<DashboardState>>)>();
+        self.runtime.spawn(async move {
+            let error = client
+                .resume_ticket(&gid, text.as_deref())
+                .await
+                .err()
+                .map(|e| e.to_string());
+            let state = client.fetch_state().await.ok().map(Box::new);
+            let _ = done_tx.send((error, state));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok((error, state)) = done_rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if error.is_none()
+                    && had_text
+                    && shell.active_profile_id.as_deref() == Some(profile_id.as_str())
+                    && shell.blocked_state.action_req.is_current(req_seq)
+                    && shell.blocked_steer_input.read(cx).value().trim() == sent_trimmed
+                {
+                    shell
+                        .blocked_steer_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                let notice = error
+                    .is_none()
+                    .then(|| "일시정지된 티켓의 재실행을 요청했어요.".to_string());
+                shell.handle_async_event(
+                    ShellAsyncEvent::BlockedActionDone {
+                        profile_id,
+                        req_seq,
+                        notice,
+                        error,
+                        state,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn submit_blocked_steer(
+        &mut self,
+        gid: String,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            self.blocked_state.action_error =
+                Some("추가 지시 내용을 입력해 주세요.".to_string());
+            self.blocked_state.action_notice = None;
+            cx.notify();
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let req_seq = self.blocked_state.action_req.begin();
+        self.blocked_state.intervention_busy =
+            Some(crate::blocked_view::BlockedInterventionKind::Steer);
+        self.blocked_state.action_error = None;
+        self.blocked_state.action_notice = None;
+        let sent_trimmed = trimmed.clone();
+        let (done_tx, done_rx) =
+            tokio::sync::oneshot::channel::<(
+                Option<String>,
+                Option<String>,
+                Option<Box<DashboardState>>,
+            )>();
+        self.runtime.spawn(async move {
+            let (notice, error) = match client.steer_ticket(&gid, &trimmed).await {
+                Ok(resp) => {
+                    let msg = match resp.mode.as_deref() {
+                        Some("queued") => "추가 지시를 대기열에 등록했어요.",
+                        Some("session_resume") => "기존 세션으로 추가 지시를 전달했어요.",
+                        Some("handoff") => "새 인계 브리프로 추가 지시를 전달했어요.",
+                        _ => "추가 지시를 전달했어요.",
+                    };
+                    (Some(msg.to_string()), None)
+                }
+                Err(e) => (None, Some(e.to_string())),
+            };
+            let state = client.fetch_state().await.ok().map(Box::new);
+            let _ = done_tx.send((notice, error, state));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok((notice, error, state)) = done_rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if error.is_none()
+                    && shell.active_profile_id.as_deref() == Some(profile_id.as_str())
+                    && shell.blocked_state.action_req.is_current(req_seq)
+                    && shell.blocked_steer_input.read(cx).value().trim() == sent_trimmed
+                {
+                    shell
+                        .blocked_steer_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                shell.handle_async_event(
+                    ShellAsyncEvent::BlockedActionDone {
+                        profile_id,
+                        req_seq,
+                        notice,
+                        error,
+                        state,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn submit_blocked_switch_agent(
+        &mut self,
+        gid: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.blocked_state.is_busy() {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let tool = self.blocked_state.switch_agent_tool.trim().to_string();
+        if tool.is_empty() {
+            self.blocked_state.action_error =
+                Some("교체할 에이전트 도구를 선택해 주세요.".to_string());
+            self.blocked_state.action_notice = None;
+            cx.notify();
+            return;
+        }
+        let note = self
+            .blocked_switch_note_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let req = tp_core::TicketSwitchAgentRequest::new(
+            gid,
+            tool.clone(),
+            self.blocked_state.switch_agent_model.as_deref(),
+            self.blocked_state.switch_agent_effort.as_deref(),
+            Some(note.as_str()),
+        );
+        let req_seq = self.blocked_state.action_req.begin();
+        self.blocked_state.intervention_busy =
+            Some(crate::blocked_view::BlockedInterventionKind::SwitchAgent);
+        self.blocked_state.action_error = None;
+        self.blocked_state.action_notice = None;
+        let sent_note = note;
+        let (done_tx, done_rx) =
+            tokio::sync::oneshot::channel::<(
+                Option<String>,
+                Option<String>,
+                Option<Box<DashboardState>>,
+            )>();
+        self.runtime.spawn(async move {
+            let (notice, error) = match client.switch_ticket_agent(&req).await {
+                Ok(_) => (
+                    Some(format!("에이전트를 {tool}(으)로 교체해 재실행했어요.")),
+                    None,
+                ),
+                Err(e) => (None, Some(e.to_string())),
+            };
+            let state = client.fetch_state().await.ok().map(Box::new);
+            let _ = done_tx.send((notice, error, state));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok((notice, error, state)) = done_rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if error.is_none()
+                    && shell.active_profile_id.as_deref() == Some(profile_id.as_str())
+                    && shell.blocked_state.action_req.is_current(req_seq)
+                {
+                    if shell.blocked_switch_note_input.read(cx).value().trim() == sent_note {
+                        shell
+                            .blocked_switch_note_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                    }
+                    shell.blocked_state.switch_agent_open = false;
+                }
+                shell.handle_async_event(
+                    ShellAsyncEvent::BlockedActionDone {
+                        profile_id,
+                        req_seq,
+                        notice,
+                        error,
+                        state,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -9519,8 +10618,148 @@ impl DesktopShell {
         }
         if !items.is_empty() {
             self.chat_state.image_viewer = Some(ImageViewerModal::new(items, target_idx));
+            self.clear_image_viewer_text_input(window, cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
+        }
+    }
+
+    pub(crate) fn open_chat_draft_image_viewer(
+        &mut self,
+        target_draft_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut items = Vec::new();
+        let mut draft_indices = Vec::new();
+        let mut target_viewer_idx = 0usize;
+        for (idx, draft) in self.chat_state.draft_attachments.iter().enumerate() {
+            if !draft.is_image {
+                continue;
+            }
+            let Some(image) = self
+                .chat_state
+                .draft_images
+                .get(idx)
+                .and_then(|o| o.clone())
+            else {
+                continue;
+            };
+            if idx == target_draft_idx {
+                target_viewer_idx = items.len();
+            }
+            draft_indices.push(idx);
+            items.push(ImageViewerEntry::new(
+                format!("draft://project/{idx}"),
+                draft.name.clone(),
+                image,
+                draft.bytes.clone(),
+            ));
+        }
+        if !items.is_empty() {
+            self.chat_state.image_viewer = Some(ImageViewerModal::new_draft_editor(
+                items,
+                target_viewer_idx,
+                draft_indices,
+            ));
+            self.clear_image_viewer_text_input(window, cx);
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    fn append_chat_draft_attachment_checked(
+        &mut self,
+        draft: DraftAttachment,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.sync_active_chat_draft_state(cx);
+        let target_key = self.current_chat_draft_key();
+        let current_sizes: Vec<u64> = self
+            .chat_state
+            .draft_attachments
+            .iter()
+            .map(|d| d.bytes.len() as u64)
+            .collect();
+        validate_draft_attachments(
+            &current_sizes,
+            &[(draft.name.as_str(), draft.bytes.len() as u64)],
+        )?;
+        self.chat_state.send_error = None;
+        let preview = if draft.is_image {
+            let fmt = image_format_from_mime_or_name(&draft.content_type, &draft.name);
+            Some(Arc::new(Image::from_bytes(fmt, draft.bytes.clone())))
+        } else {
+            None
+        };
+        self.chat_state.draft_images.push(preview);
+        self.chat_state.draft_attachments.push(draft);
+        if let Some(key) = target_key.or_else(|| self.chat_state.active_draft_key.clone()) {
+            self.chat_state
+                .drafts
+                .set_attachments(key, self.chat_state.draft_attachments.clone());
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    fn replace_chat_draft_attachment_checked(
+        &mut self,
+        draft_idx: usize,
+        draft: DraftAttachment,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.sync_active_chat_draft_state(cx);
+        let target_key = self.current_chat_draft_key();
+        let current_sizes: Vec<u64> = self
+            .chat_state
+            .draft_attachments
+            .iter()
+            .map(|d| d.bytes.len() as u64)
+            .collect();
+        validate_replace_draft_attachment(
+            &current_sizes,
+            draft_idx,
+            draft.name.as_str(),
+            draft.bytes.len() as u64,
+        )?;
+        self.chat_state.send_error = None;
+        let preview = if draft.is_image {
+            let fmt = image_format_from_mime_or_name(&draft.content_type, &draft.name);
+            Some(Arc::new(Image::from_bytes(fmt, draft.bytes.clone())))
+        } else {
+            None
+        };
+        self.chat_state.draft_attachments[draft_idx] = draft;
+        if draft_idx < self.chat_state.draft_images.len() {
+            self.chat_state.draft_images[draft_idx] = preview;
+        } else {
+            self.chat_state.draft_images =
+                crate::chat_view::build_draft_images(&self.chat_state.draft_attachments);
+        }
+        if let Some(key) = target_key.or_else(|| self.chat_state.active_draft_key.clone()) {
+            self.chat_state
+                .drafts
+                .set_attachments(key, self.chat_state.draft_attachments.clone());
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    fn active_image_viewer_target(&self) -> Option<ImageViewerTarget> {
+        if self.chat_state.image_viewer.is_some() {
+            Some(ImageViewerTarget::ProjectChat)
+        } else if self.global_chat_state.image_viewer.is_some() {
+            Some(ImageViewerTarget::GlobalChat)
+        } else {
+            None
+        }
+    }
+
+    fn image_viewer_attach_disabled_reason(&self, target: ImageViewerTarget) -> Option<&'static str> {
+        match target {
+            ImageViewerTarget::ProjectChat => self.chat_state.image_attach_disabled_reason(),
+            ImageViewerTarget::GlobalChat => self.global_chat_state.image_attach_disabled_reason(),
         }
     }
 
@@ -9544,25 +10783,504 @@ impl DesktopShell {
         }
     }
 
+    pub(crate) fn clear_image_viewer_text_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.image_viewer_text_input_sync.clear_pending();
+        self.image_viewer_text_input_sync.begin_sync();
+        self.image_viewer_text_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.image_viewer_text_input_sync.end_sync();
+    }
+
     pub(crate) fn close_image_viewer(
         &mut self,
         target: ImageViewerTarget,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         *self.image_viewer_slot_mut(target) = None;
+        self.clear_image_viewer_text_input(window, cx);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
-    pub(crate) fn step_image_viewer_index(
+    pub(crate) fn guard_unsaved_image_viewer_navigation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = self.active_image_viewer_target() else {
+            return false;
+        };
+        let outcome =
+            try_guard_unsaved_image_viewer_modal(self.image_viewer_slot_mut(target).as_mut());
+        if !outcome.blocked {
+            return false;
+        }
+        if outcome.dropped_text_draft {
+            self.clear_image_viewer_text_input(window, cx);
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn guard_unsaved_image_viewer_navigation_without_window(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = self.active_image_viewer_target() else {
+            return false;
+        };
+        let outcome =
+            try_guard_unsaved_image_viewer_modal(self.image_viewer_slot_mut(target).as_mut());
+        if !outcome.blocked {
+            return false;
+        }
+        if outcome.dropped_text_draft {
+            self.image_viewer_text_input_sync.mark_pending();
+            self.needs_root_focus = true;
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn request_close_image_viewer(
+        &mut self,
+        target: ImageViewerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_text_draft = self
+            .image_viewer_ref(target)
+            .is_some_and(|m| m.text_draft.is_some());
+        let should_close = match self.image_viewer_slot_mut(target).as_mut() {
+            Some(modal) => modal.request_close(),
+            None => return,
+        };
+        if should_close {
+            self.close_image_viewer(target, window, cx);
+        } else {
+            let dropped_text_draft = had_text_draft
+                && self
+                    .image_viewer_ref(target)
+                    .is_some_and(|m| m.text_draft.is_none());
+            if dropped_text_draft {
+                self.clear_image_viewer_text_input(window, cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn request_step_image_viewer_index(
         &mut self,
         target: ImageViewerTarget,
         delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_text_draft = self
+            .image_viewer_ref(target)
+            .is_some_and(|m| m.text_draft.is_some());
+        let mut switched_cleanly = false;
+        let changed = if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            let prev_idx = modal.index;
+            let changed = modal.request_step_index(delta);
+            switched_cleanly = modal.index != prev_idx;
+            changed
+        } else {
+            false
+        };
+        let dropped_text_draft = had_text_draft
+            && self
+                .image_viewer_ref(target)
+                .is_some_and(|m| m.text_draft.is_none());
+        if switched_cleanly || dropped_text_draft {
+            self.clear_image_viewer_text_input(window, cx);
+            window.focus(&self.focus_handle, cx);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_image_viewer_discard(
+        &mut self,
+        target: ImageViewerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = self
+            .image_viewer_slot_mut(target)
+            .as_mut()
+            .and_then(|modal| modal.confirm_discard_pending());
+        match outcome {
+            Some(PendingViewerAction::Close) => self.close_image_viewer(target, window, cx),
+            Some(PendingViewerAction::SwitchIndex(_)) => {
+                self.clear_image_viewer_text_input(window, cx);
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    pub(crate) fn cancel_image_viewer_pending_action(
+        &mut self,
+        target: ImageViewerTarget,
         cx: &mut Context<Self>,
     ) {
         if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
-            && modal.step_index(delta)
+            && modal.cancel_pending_action()
         {
             cx.notify();
+        }
+    }
+
+    pub(crate) fn select_image_viewer_tool(
+        &mut self,
+        target: ImageViewerTarget,
+        tool: AnnotationTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_text_draft = self
+            .image_viewer_ref(target)
+            .is_some_and(|m| m.text_draft.is_some());
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            modal.select_tool(tool);
+        }
+        if had_text_draft {
+            self.clear_image_viewer_text_input(window, cx);
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_image_viewer_color(
+        &mut self,
+        target: ImageViewerTarget,
+        color_id: AnnotationColorId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            modal.set_color(color_id);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_image_viewer_stroke_size(
+        &mut self,
+        target: ImageViewerTarget,
+        size: AnnotationSize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            modal.set_stroke_size(size);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn undo_image_viewer_annotation(
+        &mut self,
+        target: ImageViewerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
+            && modal.undo_last()
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_image_viewer_annotations(
+        &mut self,
+        target: ImageViewerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            modal.clear_editing_state();
+            self.clear_image_viewer_text_input(window, cx);
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_active_image_viewer_text_draft(
+        &mut self,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.active_image_viewer_target() else {
+            return;
+        };
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
+            && modal.update_text_draft(text)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn commit_active_image_viewer_text_draft(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target) = self.active_image_viewer_target() {
+            self.commit_image_viewer_text_draft(target, window, cx);
+        }
+    }
+
+    pub(crate) fn commit_image_viewer_text_draft(
+        &mut self,
+        target: ImageViewerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            modal.commit_text_draft();
+            self.clear_image_viewer_text_input(window, cx);
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_image_viewer_text_draft(
+        &mut self,
+        target: ImageViewerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
+            && modal.cancel_text_draft()
+        {
+            self.clear_image_viewer_text_input(window, cx);
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_image_viewer_stage_mouse_down(
+        &mut self,
+        target: ImageViewerTarget,
+        window_pos: ViewerPoint,
+        click_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = window.viewport_size();
+        let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
+        let tool = match self.image_viewer_ref(target) {
+            Some(modal) => modal.tool,
+            None => return,
+        };
+        match tool {
+            AnnotationTool::None => {
+                if click_count >= 2 {
+                    self.toggle_image_viewer_double_click(target, window_pos, window, cx);
+                } else {
+                    self.begin_image_viewer_drag(target, window_pos, window, cx);
+                }
+            }
+            AnnotationTool::Text => {
+                let in_image = self
+                    .image_viewer_ref(target)
+                    .is_some_and(|m| m.window_point_in_image(window_pos, fallback));
+                if !in_image {
+                    self.commit_image_viewer_text_draft(target, window, cx);
+                    return;
+                }
+                let created = if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
+                    && let Some(nat_pt) = modal.window_point_to_natural(window_pos, fallback)
+                {
+                    modal.begin_text_draft(nat_pt).is_some()
+                } else {
+                    false
+                };
+                if created {
+                    self.image_viewer_text_input_sync.clear_pending();
+                    self.image_viewer_text_input_sync.begin_sync();
+                    self.image_viewer_text_input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                        input.focus(window, cx);
+                    });
+                    self.image_viewer_text_input_sync.end_sync();
+                    cx.notify();
+                }
+            }
+            AnnotationTool::Pen | AnnotationTool::Arrow => {
+                let in_image = self
+                    .image_viewer_ref(target)
+                    .is_some_and(|m| m.window_point_in_image(window_pos, fallback));
+                if !in_image {
+                    return;
+                }
+                if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
+                    && let Some(nat_pt) = modal.window_point_to_natural(window_pos, fallback)
+                    && modal.begin_stroke(nat_pt)
+                {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn move_image_viewer_pointer(
+        &mut self,
+        target: ImageViewerTarget,
+        window_pos: ViewerPoint,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = window.viewport_size();
+        let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            if modal.live_draft.is_some() {
+                if let Some(nat_pt) = modal.window_point_to_natural(window_pos, fallback)
+                    && modal.move_stroke(nat_pt)
+                {
+                    cx.notify();
+                }
+                return;
+            }
+            let stage = modal.effective_stage_size(fallback);
+            if modal.move_drag(window_pos, stage) {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn end_image_viewer_pointer(
+        &mut self,
+        target: ImageViewerTarget,
+        window_pos: Option<ViewerPoint>,
+        commit: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = window.viewport_size();
+        let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
+        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+            if modal.live_draft.is_some() {
+                let nat_pt =
+                    window_pos.and_then(|pos| modal.window_point_to_natural(pos, fallback));
+                if modal.finish_stroke(nat_pt, commit) {
+                    cx.notify();
+                }
+                return;
+            }
+            if modal.end_drag() {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn apply_image_viewer_annotations(
+        &mut self,
+        target: ImageViewerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reason) = self.image_viewer_attach_disabled_reason(target) {
+            if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+                modal.action_error = Some(reason.to_string());
+                cx.notify();
+            }
+            return;
+        }
+
+        let palette = TpTheme::global(cx).palette;
+        let export_prep = {
+            let Some(modal) = self.image_viewer_slot_mut(target).as_mut() else {
+                return;
+            };
+            if modal.has_text_draft_content() {
+                modal.commit_text_draft();
+            } else {
+                modal.cancel_text_draft();
+            }
+            if modal.annotations.is_empty() {
+                return;
+            }
+            let Some(entry) = modal.current_entry() else {
+                modal.action_error = Some("편집할 이미지를 찾지 못했어요.".to_string());
+                cx.notify();
+                return;
+            };
+            if entry.natural_size.is_none() {
+                modal.action_error = Some("이미지 크기를 확인할 수 없어요.".to_string());
+                cx.notify();
+                return;
+            }
+            (
+                entry.image.format,
+                entry.bytes.clone(),
+                entry.name.clone(),
+                modal.annotations.clone(),
+                modal.apply_mode.clone(),
+                modal.index,
+            )
+        };
+
+        self.clear_image_viewer_text_input(window, cx);
+
+        let (format, bytes, name, annotations, apply_mode, viewer_idx) = export_prep;
+        let png_bytes = match composite_annotated_png(format, &bytes, &annotations, &palette) {
+            Ok(out) => out,
+            Err(err) => {
+                if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+                    modal.action_error = Some(err);
+                    cx.notify();
+                }
+                return;
+            }
+        };
+
+        let draft = DraftAttachment {
+            name: annotated_file_name(&name),
+            content_type: "image/png".to_string(),
+            bytes: png_bytes,
+            is_image: true,
+        };
+
+        let attach_res = match (&apply_mode, target) {
+            (ImageViewerApplyMode::AttachToChat, ImageViewerTarget::ProjectChat) => {
+                self.append_chat_draft_attachment_checked(draft, cx)
+            }
+            (ImageViewerApplyMode::AttachToChat, ImageViewerTarget::GlobalChat) => {
+                self.append_global_chat_draft_attachment_checked(draft, cx)
+            }
+            (ImageViewerApplyMode::ReplaceDraft { .. }, ImageViewerTarget::ProjectChat) => {
+                match apply_mode.draft_index_for(viewer_idx) {
+                    Some(draft_idx) => {
+                        self.replace_chat_draft_attachment_checked(draft_idx, draft, cx)
+                    }
+                    None => Err("대상 첨부를 찾을 수 없어요".to_string()),
+                }
+            }
+            (ImageViewerApplyMode::ReplaceDraft { .. }, ImageViewerTarget::GlobalChat) => {
+                match apply_mode.draft_index_for(viewer_idx) {
+                    Some(draft_idx) => {
+                        self.replace_global_chat_draft_attachment_checked(draft_idx, draft, cx)
+                    }
+                    None => Err("대상 첨부를 찾을 수 없어요".to_string()),
+                }
+            }
+        };
+
+        match attach_res {
+            Ok(()) => self.close_image_viewer(target, window, cx),
+            Err(err) => {
+                if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
+                    modal.action_error = Some(err);
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -9672,35 +11390,6 @@ impl DesktopShell {
         }
     }
 
-    pub(crate) fn move_image_viewer_drag(
-        &mut self,
-        target: ImageViewerTarget,
-        window_pos: ViewerPoint,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        let vp = window.viewport_size();
-        let fallback = ViewerSize::new(f32::from(vp.width), f32::from(vp.height));
-        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut() {
-            let stage = modal.effective_stage_size(fallback);
-            if modal.move_drag(window_pos, stage) {
-                cx.notify();
-            }
-        }
-    }
-
-    pub(crate) fn end_image_viewer_drag(
-        &mut self,
-        target: ImageViewerTarget,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(modal) = self.image_viewer_slot_mut(target).as_mut()
-            && modal.end_drag()
-        {
-            cx.notify();
-        }
-    }
-
     pub(crate) fn copy_image_viewer_current(
         &mut self,
         target: ImageViewerTarget,
@@ -9742,17 +11431,25 @@ impl DesktopShell {
         &mut self,
         target: ImageViewerTarget,
         action: ImageViewerKeyAction,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match action {
-            ImageViewerKeyAction::Close => self.close_image_viewer(target, cx),
-            ImageViewerKeyAction::PrevImage => self.step_image_viewer_index(target, -1, cx),
-            ImageViewerKeyAction::NextImage => self.step_image_viewer_index(target, 1, cx),
+            ImageViewerKeyAction::Close => self.request_close_image_viewer(target, window, cx),
+            ImageViewerKeyAction::CancelTextDraft => {
+                self.cancel_image_viewer_text_draft(target, window, cx)
+            }
+            ImageViewerKeyAction::PrevImage => {
+                self.request_step_image_viewer_index(target, -1, window, cx)
+            }
+            ImageViewerKeyAction::NextImage => {
+                self.request_step_image_viewer_index(target, 1, window, cx)
+            }
             ImageViewerKeyAction::ZoomIn => self.zoom_image_viewer_step(target, 1, window, cx),
             ImageViewerKeyAction::ZoomOut => self.zoom_image_viewer_step(target, -1, window, cx),
             ImageViewerKeyAction::ZoomReset => self.reset_image_viewer_zoom(target, cx),
             ImageViewerKeyAction::CopyImage => self.copy_image_viewer_current(target, cx),
+            ImageViewerKeyAction::Undo => self.undo_image_viewer_annotation(target, cx),
         }
     }
 
@@ -10198,6 +11895,8 @@ impl DesktopShell {
             TextInputTarget::BoardReply => read_caps!(self.board_reply_input),
             TextInputTarget::BoardOverride => read_caps!(self.board_override_input),
             TextInputTarget::BlockedReply => read_caps!(self.blocked_reply_input),
+            TextInputTarget::BlockedSteer => read_caps!(self.blocked_steer_input),
+            TextInputTarget::BlockedSwitchNote => read_caps!(self.blocked_switch_note_input),
             TextInputTarget::CommandPalette => read_caps!(self.palette_input),
             TextInputTarget::TicketsSearch => read_caps!(self.tickets_search_input),
             TextInputTarget::ProfileUrl => read_caps!(self.url_input),
@@ -10401,17 +12100,27 @@ impl DesktopShell {
                 name,
                 kind,
                 size,
-            } => {
-                self.open_chat_artifact_full_view(url, name, kind, size, cx);
-            }
+            } => match self.active_chat_attachment_target() {
+                ImageViewerTarget::ProjectChat => {
+                    self.open_chat_artifact_full_view(url, name, kind, size, cx);
+                }
+                ImageViewerTarget::GlobalChat => {
+                    self.open_global_chat_artifact_full_view(url, name, kind, size, cx);
+                }
+            },
             ContextMenuAction::OpenArtifactInBrowser {
                 url,
                 name,
                 kind,
                 size,
-            } => {
-                self.preview_chat_artifact_in_browser(url, name, kind, size, cx);
-            }
+            } => match self.active_chat_attachment_target() {
+                ImageViewerTarget::ProjectChat => {
+                    self.preview_chat_artifact_in_browser(url, name, kind, size, cx);
+                }
+                ImageViewerTarget::GlobalChat => {
+                    self.preview_global_chat_artifact_in_browser(url, name, kind, size, cx);
+                }
+            },
             ContextMenuAction::RenameChatArchive {
                 conversation_id,
                 current_title,
@@ -10450,9 +12159,10 @@ impl DesktopShell {
                     ticket_url,
                     project_id,
                     is_blocked,
+                    is_active_run,
                     review_pr,
                 } = *payload;
-                if is_blocked {
+                if is_blocked || is_active_run {
                     self.open_blocked_ticket(project_id, ticket_gid, cx);
                 } else {
                     let on_tickets_table = matches!(
@@ -10507,6 +12217,12 @@ impl DesktopShell {
             }
             ContextMenuAction::SetTicketSkipped { ticket_gid, skip } => {
                 self.skip_board_ticket(&ticket_gid, skip, cx);
+            }
+            ContextMenuAction::PauseTicket { ticket_gid } => {
+                self.pause_board_ticket(&ticket_gid, cx);
+            }
+            ContextMenuAction::ResumeTicket { ticket_gid } => {
+                self.resume_board_ticket(&ticket_gid, cx);
             }
             ContextMenuAction::RequestDropTicket {
                 ticket_gid,
@@ -11667,7 +13383,10 @@ impl DesktopShell {
             MonitoringSection::Reviews => {
                 self.fetch_monitoring_reviews(cx);
             }
-            MonitoringSection::Log => {
+            MonitoringSection::Dispatch
+            | MonitoringSection::Deploy
+            | MonitoringSection::Cleanup
+            | MonitoringSection::Log => {
                 self.fetch_monitoring_log_data(cx);
             }
             MonitoringSection::SystemJobs => {
@@ -12327,6 +14046,18 @@ impl DesktopShell {
             self.chat_search_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
+        if self.blocked_state.intervention_inputs_sync.take_pending() {
+            self.blocked_steer_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.blocked_switch_note_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if self.image_viewer_text_input_sync.take_pending() {
+            self.image_viewer_text_input_sync.begin_sync();
+            self.image_viewer_text_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.image_viewer_text_input_sync.end_sync();
+        }
         self.sync_pending_settings_inputs(window, cx);
         self.sync_pending_onboard_repo_inputs(window, cx);
         self.sync_pending_chat_composer(window, cx);
@@ -12349,6 +14080,14 @@ impl Render for DesktopShell {
             .take_pending_scroll_to_bottom()
         {
             self.chat_state.timeline_scroll_handle.scroll_to_bottom();
+        }
+        if matches!(self.route, NavRoute::GlobalChat { .. })
+            && self
+                .global_chat_state
+                .scroll_tracker
+                .take_pending_scroll_to_bottom()
+        {
+            self.global_chat_state.timeline_scroll.scroll_to_bottom();
         }
 
         let theme = TpTheme::global(cx).clone();
@@ -12405,6 +14144,7 @@ impl Render for DesktopShell {
                     self,
                     &self.global_chat_composer_input,
                     &self.global_chat_rename_input,
+                    window,
                     cx,
                 ),
                 NavRoute::Board {
@@ -12431,6 +14171,8 @@ impl Render for DesktopShell {
                     active_profile.as_ref(),
                     None,
                     &self.blocked_reply_input,
+                    &self.blocked_steer_input,
+                    &self.blocked_switch_note_input,
                     cx,
                 ),
                 NavRoute::Milestones { milestone_gid } => render_milestones_view(
@@ -12532,6 +14274,7 @@ impl Render for DesktopShell {
         let onboard_modal_overlay = self
             .onboard_modal
             .as_ref()
+            .filter(|modal| !modal.origin_global_chat)
             .map(|modal| render_onboard_modal(self, modal, window, cx));
 
         let modal_overlay = self.modal.as_ref().map(|modal| {
@@ -12597,6 +14340,8 @@ impl Render for DesktopShell {
                 render_image_viewer_modal(
                     modal,
                     ImageViewerTarget::ProjectChat,
+                    &self.image_viewer_text_input,
+                    self.chat_state.image_attach_disabled_reason(),
                     &palette,
                     window,
                     cx,
@@ -12607,6 +14352,8 @@ impl Render for DesktopShell {
                     render_image_viewer_modal(
                         modal,
                         ImageViewerTarget::GlobalChat,
+                        &self.image_viewer_text_input,
+                        self.global_chat_state.image_attach_disabled_reason(),
                         &palette,
                         window,
                         cx,
@@ -12701,7 +14448,10 @@ impl Render for DesktopShell {
                 }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if this.onboard_modal.is_none()
+                if this
+                    .onboard_modal
+                    .as_ref()
+                    .is_none_or(|m| m.origin_global_chat)
                     && this.modal.is_none()
                     && !this.palette_state.open
                     && !this.more_menu_open
@@ -12729,6 +14479,7 @@ impl Render for DesktopShell {
                         ev.keystroke.modifiers.platform,
                         cfg!(target_os = "macos"),
                         modal.items.len(),
+                        modal.text_draft.is_some(),
                     )
                 {
                     this.handle_image_viewer_key_action(target, action, window, cx);
@@ -12736,8 +14487,22 @@ impl Render for DesktopShell {
                     return;
                 }
                 if ev.keystroke.key.as_str() == "escape" {
-                    if this.onboard_modal.is_some() {
+                    if this
+                        .onboard_modal
+                        .as_ref()
+                        .is_some_and(|m| !m.origin_global_chat)
+                    {
                         this.close_onboard_modal(window, cx);
+                        cx.stop_propagation();
+                    } else if this.global_chat_state.draft_panel_open
+                        && !this.more_menu_open
+                        && !this.switcher_open
+                        && this.chat_state.image_viewer.is_none()
+                        && this.global_chat_state.image_viewer.is_none()
+                    {
+                        this.global_chat_state.draft_panel_open = false;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
                         cx.stop_propagation();
                     } else if this.more_menu_open {
                         this.close_more_menu(cx);
@@ -12745,13 +14510,35 @@ impl Render for DesktopShell {
                     } else if this.switcher_open {
                         this.close_switcher(cx);
                         cx.stop_propagation();
-                    } else if this.chat_state.image_viewer.is_some() {
-                        this.chat_state.image_viewer = None;
-                        cx.notify();
+                    } else if let Some(modal) = this.chat_state.image_viewer.as_ref() {
+                        if modal.text_draft.is_some() {
+                            this.cancel_image_viewer_text_draft(
+                                ImageViewerTarget::ProjectChat,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.request_close_image_viewer(
+                                ImageViewerTarget::ProjectChat,
+                                window,
+                                cx,
+                            );
+                        }
                         cx.stop_propagation();
-                    } else if this.global_chat_state.image_viewer.is_some() {
-                        this.global_chat_state.image_viewer = None;
-                        cx.notify();
+                    } else if let Some(modal) = this.global_chat_state.image_viewer.as_ref() {
+                        if modal.text_draft.is_some() {
+                            this.cancel_image_viewer_text_draft(
+                                ImageViewerTarget::GlobalChat,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.request_close_image_viewer(
+                                ImageViewerTarget::GlobalChat,
+                                window,
+                                cx,
+                            );
+                        }
                         cx.stop_propagation();
                     } else if this.chat_state.memory_modal.open {
                         this.close_chat_memory_modal(cx);
@@ -12913,7 +14700,12 @@ impl DesktopShell {
                     .icon(IconName::ArrowLeft)
                     .disabled(!can_back)
                     .tooltip(back_tooltip)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.can_navigate_back()
+                            && this.guard_unsaved_image_viewer_navigation(window, cx)
+                        {
+                            return;
+                        }
                         this.navigate_back(cx);
                     })),
             )
@@ -12925,7 +14717,12 @@ impl DesktopShell {
                     .icon(IconName::ArrowRight)
                     .disabled(!can_forward)
                     .tooltip(forward_tooltip)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.can_navigate_forward()
+                            && this.guard_unsaved_image_viewer_navigation(window, cx)
+                        {
+                            return;
+                        }
                         this.navigate_forward(cx);
                     })),
             );
@@ -13397,22 +15194,6 @@ impl DesktopShell {
                         }),
                     ))
                     .child(sidebar_nav_item(
-                        "nav-milestones",
-                        IconName::Network,
-                        "마일스톤",
-                        matches!(self.route, NavRoute::Milestones { .. }),
-                        None,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_route(
-                                DirectNavRoute::Milestones {
-                                    milestone_gid: None,
-                                },
-                                cx,
-                            );
-                        }),
-                    ))
-                    .child(sidebar_nav_item(
                         "nav-release",
                         IconName::ArrowUp,
                         "배포",
@@ -13439,6 +15220,17 @@ impl DesktopShell {
                         theme,
                         cx.listener(|this, _, _, cx| {
                             this.open_automations_list(cx);
+                        }),
+                    ))
+                    .child(sidebar_nav_item(
+                        "nav-model-eval",
+                        IconName::ChartPie,
+                        "모델 평가",
+                        matches!(self.route, NavRoute::Monitoring(MonitoringSection::ModelEval)),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_monitoring(MonitoringSection::ModelEval, cx);
                         }),
                     ))
                     .child(render_sidebar_more_trigger(&more_indicator, theme, cx))
@@ -13513,6 +15305,22 @@ impl DesktopShell {
                             .child("더보기"),
                     )
                     .child(sidebar_nav_item(
+                        "nav-milestones",
+                        IconName::Network,
+                        "마일스톤",
+                        matches!(self.route, NavRoute::Milestones { .. }),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_route(
+                                DirectNavRoute::Milestones {
+                                    milestone_gid: None,
+                                },
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(sidebar_nav_item(
                         "nav-gardener",
                         IconName::CircleCheck,
                         "정원사",
@@ -13545,7 +15353,10 @@ impl DesktopShell {
                         "nav-monitoring",
                         IconName::Info,
                         "모니터링",
-                        matches!(self.route, NavRoute::Monitoring(_)),
+                        matches!(
+                            self.route,
+                            NavRoute::Monitoring(section) if section != MonitoringSection::ModelEval
+                        ),
                         None,
                         theme,
                         cx.listener(|this, _, _, cx| {
@@ -13925,6 +15736,8 @@ impl DesktopShell {
                         profile,
                         Some(proj),
                         &self.blocked_reply_input,
+                        &self.blocked_steer_input,
+                        &self.blocked_switch_note_input,
                         cx,
                     )
                 } else {
@@ -14487,10 +16300,25 @@ fn plan_inbox_route_transition(destination: InboxDestination) -> InboxNavigation
                         NavRoute::Monitoring(MonitoringSection::ModelEval),
                         InboxRouteEffect::Monitoring(MonitoringSection::ModelEval),
                     )
+                } else if tab == "dispatch" || hash == "#dispatch" {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Dispatch),
+                        InboxRouteEffect::Monitoring(MonitoringSection::Dispatch),
+                    )
                 } else if tab == "reviews" || hash == "#reviews" {
                     (
                         NavRoute::Monitoring(MonitoringSection::Reviews),
                         InboxRouteEffect::Monitoring(MonitoringSection::Reviews),
+                    )
+                } else if tab == "deploy" || hash == "#deploy" {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Deploy),
+                        InboxRouteEffect::Monitoring(MonitoringSection::Deploy),
+                    )
+                } else if tab == "cleanup" || hash == "#cleanup" {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Cleanup),
+                        InboxRouteEffect::Monitoring(MonitoringSection::Cleanup),
                     )
                 } else if tab == "log" || hash == "#log" {
                     (
@@ -15050,13 +16878,16 @@ fn cached_attachment_image_for_target(
         },
         ImageViewerTarget::GlobalChat => match global_chat_state.cached_images.get(url) {
             Some(CachedAttachmentImage::Ready { image, .. }) => Some(image.clone()),
-            _ => global_chat_state.image_viewer.as_ref().and_then(|viewer| {
-                viewer
-                    .items
-                    .iter()
-                    .find(|entry| entry.url == url)
-                    .map(|entry| entry.image.clone())
-            }),
+            _ => match global_chat_state.cached_svg_previews.get(url) {
+                Some(CachedSvgPreview::Ready { image, .. }) => Some(image.clone()),
+                _ => global_chat_state.image_viewer.as_ref().and_then(|viewer| {
+                    viewer
+                        .items
+                        .iter()
+                        .find(|entry| entry.url == url)
+                        .map(|entry| entry.image.clone())
+                }),
+            },
         },
     }
 }
@@ -16143,10 +17974,24 @@ mod tests {
             ticket_gid: None,
         }
         .is_more_menu_route());
-        assert!(!NavRoute::Milestones {
+        assert_eq!(
+            NavRoute::Milestones {
+                milestone_gid: None,
+            }
+            .more_menu_active_label(),
+            Some("마일스톤")
+        );
+        assert!(NavRoute::Milestones {
             milestone_gid: None,
         }
         .is_more_menu_route());
+        assert_eq!(
+            NavRoute::Milestones {
+                milestone_gid: Some("ms-1".to_string()),
+            }
+            .more_menu_active_label(),
+            Some("마일스톤")
+        );
         assert!(!NavRoute::Release.is_more_menu_route());
         assert!(!NavRoute::Automations.is_more_menu_route());
         assert!(!NavRoute::Project {
@@ -16170,8 +18015,9 @@ mod tests {
         );
         assert_eq!(
             NavRoute::Monitoring(MonitoringSection::ModelEval).more_menu_active_label(),
-            Some("모니터링")
+            None
         );
+        assert!(!NavRoute::Monitoring(MonitoringSection::ModelEval).is_more_menu_route());
         assert_eq!(
             NavRoute::Monitoring(MonitoringSection::ModelEval).hash(),
             "#model-eval"
@@ -16180,6 +18026,16 @@ mod tests {
             NavRoute::Monitoring(MonitoringSection::ModelEval).titlebar_label(&[]),
             "모니터링 · 모델 평가"
         );
+        for (sec, hash, title) in [
+            (MonitoringSection::Dispatch, "#dispatch", "모니터링 · 배차 담당"),
+            (MonitoringSection::Deploy, "#deploy", "모니터링 · 배포 담당"),
+            (MonitoringSection::Cleanup, "#cleanup", "모니터링 · 청소부"),
+        ] {
+            let route = NavRoute::Monitoring(sec);
+            assert_eq!(route.more_menu_active_label(), Some("모니터링"));
+            assert_eq!(route.hash(), hash);
+            assert_eq!(route.titlebar_label(&[]), title);
+        }
         assert_eq!(NavRoute::Help.more_menu_active_label(), Some("도움말"));
         assert_eq!(NavRoute::Start.more_menu_active_label(), Some("시작하기"));
         assert_eq!(NavRoute::Update.more_menu_active_label(), Some("업데이트"));
@@ -16269,6 +18125,23 @@ mod tests {
                 effect: InboxRouteEffect::Monitoring(MonitoringSection::ModelEval),
             })
         );
+        for (sec, tab, hash) in [
+            (MonitoringSection::Dispatch, "dispatch", "#dispatch"),
+            (MonitoringSection::Deploy, "deploy", "#deploy"),
+            (MonitoringSection::Cleanup, "cleanup", "#cleanup"),
+        ] {
+            assert_eq!(
+                plan_inbox_route_transition(InboxDestination::WebRoute {
+                    tab: tab.to_string(),
+                    sub: String::new(),
+                    hash: hash.to_string(),
+                }),
+                InboxNavigationTransition::Route(InboxRoutePlan {
+                    route: NavRoute::Monitoring(sec),
+                    effect: InboxRouteEffect::Monitoring(sec),
+                })
+            );
+        }
         assert_eq!(
             active_route_reload_plan(&NavRoute::Office),
             ActiveRouteReload::Office
@@ -16664,6 +18537,34 @@ mod tests {
         .expect("global image");
         assert_eq!(got_global_img.bytes, global_bytes);
 
+        let global_svg_bytes = b"global-svg-raster".to_vec();
+        let global_svg_img = Arc::new(Image::from_bytes(ImageFormat::Png, global_svg_bytes.clone()));
+        global_chat_state.cached_svg_previews.insert(
+            "/diagram.svg".to_string(),
+            CachedSvgPreview::Ready {
+                image: global_svg_img,
+                width: 64,
+                height: 64,
+            },
+        );
+        let got_global_svg = cached_attachment_image_for_target(
+            ImageViewerTarget::GlobalChat,
+            "/diagram.svg",
+            &chat_state,
+            &global_chat_state,
+        )
+        .expect("global svg preview image");
+        assert_eq!(got_global_svg.bytes, global_svg_bytes);
+        assert!(
+            cached_attachment_image_for_target(
+                ImageViewerTarget::ProjectChat,
+                "/diagram.svg",
+                &chat_state,
+                &global_chat_state,
+            )
+            .is_none()
+        );
+
         let got_viewer_img = cached_attachment_image_for_target(
             ImageViewerTarget::GlobalChat,
             "/viewer-only.png",
@@ -16750,7 +18651,10 @@ mod tests {
             MonitoringSection::Hub,
             MonitoringSection::Metrics,
             MonitoringSection::ModelEval,
+            MonitoringSection::Dispatch,
             MonitoringSection::Reviews,
+            MonitoringSection::Deploy,
+            MonitoringSection::Cleanup,
             MonitoringSection::Log,
             MonitoringSection::SystemJobs,
             MonitoringSection::SettingsHistory,
@@ -16889,5 +18793,211 @@ mod tests {
                 resume_poll: true,
             }
         );
+    }
+
+    #[test]
+    fn unsaved_image_viewer_navigation_guard_arms_close_and_drops_blank_text_draft() {
+        use crate::image_viewer::{AnnotationTool, ImageViewerEntry, ViewerPoint, ViewerSize};
+
+        fn sample_modal() -> ImageViewerModal {
+            let bytes = vec![1u8, 2, 3];
+            let image = Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone()));
+            let mut entry = ImageViewerEntry::new(
+                "/attachments/sample.png".to_string(),
+                "sample.png".to_string(),
+                image,
+                bytes,
+            );
+            entry.natural_size = Some(ViewerSize::new(200.0, 120.0));
+            ImageViewerModal::new(vec![entry], 0)
+        }
+
+        // Absent modal or clean modal never blocks navigation.
+        assert_eq!(
+            try_guard_unsaved_image_viewer_modal(None),
+            ImageViewerNavigationGuardOutcome {
+                blocked: false,
+                dropped_text_draft: false,
+            }
+        );
+        let mut clean = sample_modal();
+        assert_eq!(
+            try_guard_unsaved_image_viewer_modal(Some(&mut clean)),
+            ImageViewerNavigationGuardOutcome {
+                blocked: false,
+                dropped_text_draft: false,
+            }
+        );
+        assert_eq!(clean.pending_action, None);
+
+        // Whitespace-only text draft with no annotations is not unsaved and does not block.
+        clean.select_tool(AnnotationTool::Text);
+        assert!(clean.begin_text_draft(ViewerPoint::new(20.0, 20.0)).is_some());
+        clean.update_text_draft("   ".to_string());
+        assert_eq!(
+            try_guard_unsaved_image_viewer_modal(Some(&mut clean)),
+            ImageViewerNavigationGuardOutcome {
+                blocked: false,
+                dropped_text_draft: false,
+            }
+        );
+
+        // Non-empty text draft blocks navigation and preserves the draft while arming Close.
+        clean.update_text_draft("check here".to_string());
+        assert_eq!(
+            try_guard_unsaved_image_viewer_modal(Some(&mut clean)),
+            ImageViewerNavigationGuardOutcome {
+                blocked: true,
+                dropped_text_draft: false,
+            }
+        );
+        assert_eq!(clean.pending_action, Some(PendingViewerAction::Close));
+        assert!(clean.has_text_draft_content());
+
+        // Committed annotation + blank text draft blocks navigation, arms Close, and reports
+        // dropped_text_draft so callers can clear/sync the GPUI TextareaState.
+        let mut annotated = sample_modal();
+        annotated.select_tool(AnnotationTool::Pen);
+        assert!(annotated.begin_stroke(ViewerPoint::new(10.0, 10.0)));
+        assert!(annotated.move_stroke(ViewerPoint::new(40.0, 30.0)));
+        assert!(annotated.finish_stroke(Some(ViewerPoint::new(40.0, 30.0)), true));
+        annotated.select_tool(AnnotationTool::Text);
+        assert!(
+            annotated
+                .begin_text_draft(ViewerPoint::new(50.0, 50.0))
+                .is_some()
+        );
+        annotated.update_text_draft("  ".to_string());
+        assert_eq!(
+            try_guard_unsaved_image_viewer_modal(Some(&mut annotated)),
+            ImageViewerNavigationGuardOutcome {
+                blocked: true,
+                dropped_text_draft: true,
+            }
+        );
+        assert_eq!(annotated.pending_action, Some(PendingViewerAction::Close));
+        assert!(annotated.text_draft.is_none());
+        assert_eq!(annotated.annotations.len(), 1);
+
+        // Confirming discard clears edits so subsequent navigation is no longer blocked.
+        assert_eq!(
+            annotated.confirm_discard_pending(),
+            Some(PendingViewerAction::Close)
+        );
+        assert_eq!(
+            try_guard_unsaved_image_viewer_modal(Some(&mut annotated)),
+            ImageViewerNavigationGuardOutcome {
+                blocked: false,
+                dropped_text_draft: false,
+            }
+        );
+    }
+
+    #[test]
+    fn route_polls_run_activity_covers_board_and_milestones() {
+        assert!(route_polls_run_activity(&NavRoute::Board {
+            ticket_key: None,
+            ticket_gid: None,
+            project_id: None,
+        }));
+        assert!(route_polls_run_activity(&NavRoute::Project {
+            project_id: "p1".to_string(),
+            tab: ProjectTab::Board,
+            conversation_id: None,
+        }));
+        assert!(route_polls_run_activity(&NavRoute::Project {
+            project_id: "p1".to_string(),
+            tab: ProjectTab::Milestones,
+            conversation_id: None,
+        }));
+        assert!(route_polls_run_activity(&NavRoute::Milestones {
+            milestone_gid: None,
+        }));
+        assert!(route_polls_run_activity(&NavRoute::Milestones {
+            milestone_gid: Some("m1".to_string()),
+        }));
+        assert!(!route_polls_run_activity(&NavRoute::Blocked {
+            project_id: None,
+            ticket_gid: None,
+        }));
+        assert!(!route_polls_run_activity(&NavRoute::Settings));
+    }
+
+    #[test]
+    fn plan_live_run_missing_target_waits_for_in_flight_done_and_finalizes_otherwise() {
+        let mut live = tp_core::RunStreamState::new(42);
+        live.running = true;
+        live.connection = tp_core::RunStreamConnection::Live;
+
+        assert_eq!(
+            plan_live_run_missing_target(false, true, Some(&live), Some(42)),
+            LiveRunMissingTargetAction::Clear
+        );
+        assert_eq!(
+            plan_live_run_missing_target(true, true, Some(&live), Some(42)),
+            LiveRunMissingTargetAction::WaitForStreamFinish
+        );
+        // Different run or no active stream should finalize instead of staying stuck.
+        assert_eq!(
+            plan_live_run_missing_target(true, true, Some(&live), Some(99)),
+            LiveRunMissingTargetAction::FinalizeAndAbort
+        );
+        assert_eq!(
+            plan_live_run_missing_target(true, false, Some(&live), Some(42)),
+            LiveRunMissingTargetAction::FinalizeAndAbort
+        );
+
+        live.running = false;
+        assert_eq!(
+            plan_live_run_missing_target(true, true, Some(&live), Some(42)),
+            LiveRunMissingTargetAction::FinalizeAndAbort
+        );
+    }
+
+    #[test]
+    fn selected_blocked_ticket_fingerprint_detects_resume_and_intervention_transitions() {
+        let paused_dash = DashboardState {
+            tickets: vec![tp_core::Ticket {
+                gid: "g1".to_string(),
+                stage: "blocked".to_string(),
+                reply: Some("이어서 진행".to_string()),
+                ..Default::default()
+            }],
+            runs: vec![tp_core::Run {
+                id: 10,
+                ticket_gid: "g1".to_string(),
+                state: Some("active".to_string()),
+                block_reason: Some("paused".to_string()),
+                ws_status: Some("todo".to_string()),
+                terminal: Some("100 /tmp/a.log".to_string()),
+                updated_at: "2026-12-29T10:00:00Z".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let resumed_dash = DashboardState {
+            tickets: vec![tp_core::Ticket {
+                gid: "g1".to_string(),
+                stage: "in_progress".to_string(),
+                reply: None,
+                ..Default::default()
+            }],
+            runs: vec![tp_core::Run {
+                id: 10,
+                ticket_gid: "g1".to_string(),
+                state: Some("active".to_string()),
+                block_reason: None,
+                ws_status: Some("in-progress".to_string()),
+                terminal: Some("200 /tmp/b.log".to_string()),
+                updated_at: "2026-12-29T10:00:05Z".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let fp_paused = selected_blocked_ticket_fingerprint(Some(&paused_dash), "g1");
+        let fp_paused_same = selected_blocked_ticket_fingerprint(Some(&paused_dash), "g1");
+        let fp_resumed = selected_blocked_ticket_fingerprint(Some(&resumed_dash), "g1");
+        assert_eq!(fp_paused, fp_paused_same);
+        assert_ne!(fp_paused, fp_resumed);
     }
 }

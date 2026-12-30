@@ -22,11 +22,12 @@ use tp_core::{
     ChatResetMetrics, CiStats, CompactionPeriod,
     ConfigHistoryFilter, ConfigHistoryKind, ConfigHistoryRow, EventRow, HistoryDateRange,
     MetricPeriod, MetricSeriesSpec, MetricsDeltaTone, MetricsReport, MetricsToolFilter,
-    MetricsUnit, REVIEW_RUN_SPEC, REVIEW_VERDICT_FILTERS, Review, ReviewVerdict, ServerProfile,
-    SystemJob, SystemJobLog, SystemJobsResponse, TREND_METRIC_SPECS, TickAutomationsResponse,
-    WAIT_TOTAL_SPEC, WORK_RUN_SPEC, available_config_history_actors,
-    available_config_history_scopes, bucket_compactions, ci_measure_specs_for,
-    compute_period_delta, config_actor_label, default_day_range, filter_config_history,
+    MetricsUnit, MonitoringRole, REVIEW_RUN_SPEC, REVIEW_VERDICT_FILTERS, Review, ReviewVerdict,
+    ServerProfile, SystemJob, SystemJobLog, SystemJobsResponse, TREND_METRIC_SPECS,
+    TickAutomationsResponse, WAIT_TOTAL_SPEC, WORK_RUN_SPEC, automation_matches_role,
+    available_config_history_actors, available_config_history_scopes, bucket_compactions,
+    ci_measure_specs_for, compute_period_delta, config_actor_label, default_day_range,
+    event_matches_role, filter_config_history,
     format_byte_size, format_config_value, format_int_commas, format_metric_value,
     format_signed_int_commas, format_timestamp_value, paginate_config_history,
     parse_history_date_ymd, pr_number_from_url, review_verdict_meta, short_utc_day,
@@ -103,6 +104,9 @@ pub struct MonitoringViewState {
     pub mark_busy: bool,
     pub mark_error: Option<String>,
     pub mark_input_sync: PendingInputSync,
+
+    // Method dialog/panel
+    pub method_modal_open: bool,
 
     // CI/CD
     pub selected_ci_key: String,
@@ -199,8 +203,29 @@ pub fn render_monitoring_view(
         MonitoringSection::Hub => render_monitoring_hub(&palette, cx),
         MonitoringSection::Metrics => render_metrics_section(shell, &palette, mark_label_input, cx),
         MonitoringSection::ModelEval => render_model_eval_section(shell, &palette, cx),
+        MonitoringSection::Dispatch => render_log_section(
+            shell,
+            &palette,
+            log_search_input,
+            Some(MonitoringRole::Dispatch),
+            cx,
+        ),
         MonitoringSection::Reviews => render_reviews_section(shell, &palette, cx),
-        MonitoringSection::Log => render_log_section(shell, &palette, log_search_input, cx),
+        MonitoringSection::Deploy => render_log_section(
+            shell,
+            &palette,
+            log_search_input,
+            Some(MonitoringRole::Deploy),
+            cx,
+        ),
+        MonitoringSection::Cleanup => render_log_section(
+            shell,
+            &palette,
+            log_search_input,
+            Some(MonitoringRole::Cleanup),
+            cx,
+        ),
+        MonitoringSection::Log => render_log_section(shell, &palette, log_search_input, None, cx),
         MonitoringSection::SystemJobs => render_system_jobs_section(shell, &palette, cx),
         MonitoringSection::SettingsHistory => render_history_section(
             shell,
@@ -216,7 +241,10 @@ pub fn render_monitoring_view(
         (MonitoringSection::Hub, "모니터링 홈"),
         (MonitoringSection::Metrics, "지표"),
         (MonitoringSection::ModelEval, "모델 평가"),
+        (MonitoringSection::Dispatch, "배차 담당"),
         (MonitoringSection::Reviews, "리뷰어"),
+        (MonitoringSection::Deploy, "배포 담당"),
+        (MonitoringSection::Cleanup, "청소부"),
         (MonitoringSection::Log, "전체 로그"),
         (MonitoringSection::SystemJobs, "시스템 자동화"),
         (MonitoringSection::SettingsHistory, "설정 이력"),
@@ -272,10 +300,28 @@ fn render_monitoring_hub(palette: &TpPalette, cx: &mut Context<DesktopShell>) ->
             "실운영 티켓·리뷰 모델 비교와 골든셋 멀티 모델 벤치마크 실행 및 케이스 비교",
         ),
         (
+            MonitoringSection::Dispatch,
+            IconName::Info,
+            "배차 담당",
+            "티켓 배정·작업 시작·재작업·시간 초과 이벤트 및 배차 자동화 스냅샷",
+        ),
+        (
             MonitoringSection::Reviews,
             IconName::CircleCheck,
             "리뷰어",
             "PR AI 리뷰 목록, 판정 배지(괜찮음·수정 필요·막힘), 전체 리뷰 본문 열람",
+        ),
+        (
+            MonitoringSection::Deploy,
+            IconName::ArrowUp,
+            "배포 담당",
+            "staging 머지 승인·배포·릴리스·diff 이벤트 및 배포 자동화 스냅샷",
+        ),
+        (
+            MonitoringSection::Cleanup,
+            IconName::Info,
+            "청소부",
+            "워크트리·브랜치 정리 이벤트 및 청소부 자동화 스냅샷",
         ),
         (
             MonitoringSection::Log,
@@ -418,6 +464,16 @@ fn render_metrics_section(
                     .gap_2()
                     .items_center()
                     .child(
+                        Button::new("metrics-method-toggle")
+                            .label("계산 방법")
+                            .map(|b| if st.method_modal_open { b.primary() } else { b.outline() })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.monitoring_state.method_modal_open =
+                                    !this.monitoring_state.method_modal_open;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("metrics-refresh")
                             .icon(IconName::RefreshCw)
                             .label("새로고침")
@@ -481,6 +537,9 @@ fn render_metrics_section(
         .gap_3()
         .child(header)
         .child(sub_tabs)
+        .when(st.method_modal_open, |col| {
+            col.child(render_metrics_method_panel(palette, cx))
+        })
         .child(content);
 
     if st.mark_modal_open {
@@ -488,6 +547,124 @@ fn render_metrics_section(
     }
 
     root.into_any_element()
+}
+
+/// Metrics calculation method guide matching `web/src/views/metrics/Method.tsx`.
+const METRICS_METHOD_PARAGRAPHS: &[(&str, &str)] = &[
+    (
+        "집계 단위",
+        "지표는 UTC 00:00 ~ 다음날 00:00 기준 일 단위로 최근 30일(7일·14일·30일 차트)을 집계해요.",
+    ),
+    (
+        "코호트 · 무개입 기준",
+        "티켓은 PR의 첫 프로덕션 확인 시각(prs.prod_at)에 한 번 셉니다. 그 시각까지 BLOCKED로 제출한 ws-set --status todo(과거에는 수신함과 작업 상태), 오너 답장·재개(reply, unblock), 리뷰·검사 override(review_override, check_override), 수동 수정 요청(review-save --verdict changes)이 없으면 무개입으로 집계합니다.",
+    ),
+    (
+        "티켓당 토큰",
+        "첫 프로덕션 확인까지 tp가 시작한 작업·수정·충돌 해결·리뷰 세션에서 새로 처리한 토큰, 곧 입력·캐시 쓰기·출력 토큰을 더한 값입니다(캐시 제외). 에이전트는 API 호출마다 지난 대화 전체를 캐시에서 다시 읽기 때문에 캐시 읽기가 전체의 96~98%를 차지하고, 이를 더하면 실제로 일한 양보다 20~40배 크게 보입니다. 그래서 캐시 읽기 토큰은 별도 지표로 보여 줍니다. Codex의 새 입력은 입력에, Claude의 새 입력은 대부분 캐시 쓰기에 들어가므로 Codex·Claude·Antigravity 모두 같은 식으로 셉니다. 토큰을 나눠 저장하기 전에 집계했고 세션 파일이 남아 있지 않은 실행은 합계만 있어 두 토큰 지표에서 빠집니다. Codex·Claude·Antigravity 모두 남아 있는 하위 에이전트 transcript(또는 자식 rollout)의 토큰과 도구 호출을 합산합니다. 읽을 수 있는 사용량이 있는 티켓으로 평균을 내고, 실행 기록 범위를 함께 표시합니다. 여러 티켓을 처리한 리뷰는 PR별 시작 또는 리뷰 저장 시각으로 사용량을 배분합니다.",
+    ),
+    (
+        "실행 · 검증 토큰",
+        "실행 토큰은 작업 세션(첫 작업, 재작업, 충돌 해결, 막힘 해소 후 재개)의 합, 검증 토큰은 티켓별로 나눈 AI 리뷰 토큰의 합이며, 티켓당 토큰처럼 캐시 읽기는 뺍니다. 구간 막대는 그 구간에 프로덕션에 도달한 티켓의 합계, 검증 비율은 검증 ÷ (실행 + 검증)입니다. 연결된 실행과 리뷰의 사용량을 모두 읽을 수 있는 티켓만 넣고 그 티켓 수로 나누며, 한 단계라도 읽을 수 없는 티켓은 0으로 세지 않고 빼서 표본이 그 구간 티켓보다 적으면 부분 집계로 표시합니다. 계획 단계, 자동화, 채팅 토큰은 포함하지 않습니다.",
+    ),
+    (
+        "실질 작업 시간",
+        "대기(리뷰 대기, 승인, 배포, 마일스톤 완료 대기)를 뺀 에이전트 실행 시간입니다. 티켓당 작업 시간은 첫 프로덕션 확인 전에 시작한 작업·수정·충돌 해결 실행의 시작부터 종료까지를 더한 분이고, 작업 실행 한 번 시간은 그 실행 각각의 길이입니다. 여러 PR을 본 리뷰 실행은 PR별 리뷰 시작(과거 실행은 리뷰 저장 시각)부터 다음 리뷰 시작 또는 실행 종료까지를 그 티켓 몫으로 나눕니다. 기록된 첫 리뷰 시작 전의 준비 시간은 토큰과 달리 어느 티켓의 리뷰 시간에도 넣지 않습니다. 티켓을 프로덕션 확인 구간에 한 번 세고 평균, p50, p75, p99(가까운 두 순위 사이 선형 보간)를 표시합니다. 티켓 값은 그 티켓의 첫 작업 실행 도구, 실행 값은 각 실행의 도구로 Codex·Claude·Antigravity를 나눕니다.",
+    ),
+    (
+        "리뷰 · 수정 · 소요 시간",
+        "첫 AI 리뷰 승인율은 그 구간에 처음 AI 리뷰를 받은 PR 기준입니다. 평균 수정 라운드는 그 구간에 리뷰·검사 또는 수정 실행 기록이 있는 PR당 실제로 다시 보낸 라운드 수입니다. 소요 시간은 머지 또는 프로덕션 확인이 일어난 구간의 중앙값이며 PR 머지 대상별로 표시합니다.",
+    ),
+    (
+        "도구 호출 · 반복 패턴",
+        "도구 호출과 반복 패턴은 읽을 수 있는 실행의 종료 구간에 집계합니다. 한 도구 호출에서 tp screenshot --help 또는 tp guide, dev 서버 직접 실행·재시작, sleep·for … in $(seq …)·until을 각각 최대 한 번 셉니다. 오류는 기간 안의 같은 메시지를 하나로 묶고, 충돌 수정 실행도 집계합니다.",
+    ),
+    (
+        "하위 에이전트 요청 · 토큰",
+        "하위 에이전트 요청은 세 벤더의 호출 도구를 대소문자·네임스페이스 정규화 후 집계합니다: Claude Agent·Task, Codex spawn_agent, Antigravity invoke_subagent. 실행당 요청 횟수와 사용 실행 비율(1회 이상 요청한 실행 비율)은 읽을 수 있는 실행의 종료 구간에 집계합니다. 티켓당 요청 횟수와 사용 티켓 비율(1회 이상 요청한 티켓 비율)은 첫 프로덕션 확인 전에 시작한 작업 실행의 요청 횟수를 티켓마다 더해 프로덕션 확인 구간에 셉니다. 하위 에이전트 토큰 사용률은 종료 구간 기준으로 전체 토큰과 하위 에이전트 토큰을 모두 읽을 수 있는 실행에서 하위 에이전트 총 토큰 합 ÷ 전체 총 토큰 합으로 계산하며(입력·캐시 읽기·캐시 쓰기·출력 모두 포함), 하위 호출이 없는 실행은 0으로 포함합니다.",
+    ),
+    (
+        "비프롬프트 시스템 대기시간",
+        "에이전트 프롬프트 실행을 뺀 파이프라인 전이 대기시간(초 단위 집계, 화면은 초·분·시간 표시)입니다. ① 큐/배정 → 작업 착수(first_seen/assign/queued → dispatch), ② 작업 완료 → 체크·AI 리뷰 시작(ws-set --status in-review/종료 → 첫 검사·리뷰 시작), ③ 리뷰(changes) → 재작업 착수(reviews.created_at → rework_at, 재작업 상한 제외), ④ 승인 요청 → staging 머지(approve → merge, 실패한 승인 제외), ⑤ 배포 요청 → 머지/프로덕션 반영(releases.requested_at/started_at → finished_at/merged_at)의 5개 구간과, 프로덕션 도달 티켓별 합계를 평균·p50·p75·p99로 집계합니다. 추이·시점 비교의 구간별 전이는 전이가 끝난 구간에 세며 배포 대기는 전체 값으로만 집계합니다. 개요의 Stacked Area 차트는 프로덕션 확인 구간(cohort) 기준으로 각 티켓이 겪은 5개 구간의 대기시간을 구간별로 합산하되(해당 전이가 없던 티켓은 0초로 포함, 배포 → 반영도 ticket_deploys로 도구별 cohort에 포함), 5개 구간 기여 평균의 합이 티켓당 대기 합계 평균과 정확히 일치하도록 집계합니다. 비교 보기에서는 도구별 티켓당 대기 합계 평균 선 차트를 표시합니다.",
+    ),
+    (
+        "CI / CD 시간",
+        "tick이 10분마다 받아 온 GitHub Actions 실행의 시작(run_started_at)부터 종료까지의 실행 시간과 생성(created_at)부터 시작까지의 대기열 시간(첫 시도 run_attempt = 1만 집계, 재실행 제외)을 함께 계산하며, 건너뜀·취소된 실행은 제외합니다. 티켓당 CI는 티켓 PR(레포·PR 번호)과 티켓 작업 브랜치의 실행(실패·재실행 포함)을 더해 첫 프로덕션 확인 구간에 세고, 티켓의 첫 작업 실행 도구로 Codex / Claude / Antigravity 값도 냅니다. 릴리스 PR당 CD는 배포 설정의 staging·프로덕션 브랜치로 가는 티켓 외 PR과 머지 뒤 워크플로(그 커밋을 머지 커밋으로 대상 브랜치에 머지된 PR)를 PR마다 더해 마지막 실행이 끝난 구간에 셉니다. 릴리스 PR이 없는 직접 푸시·수동 실행은 워크플로 통계에만 넣습니다. 재실행은 GitHub가 허용하는 30일 안의 것을 모두 받습니다. 과거에 수집돼 created_at이 없는 실행은 대기열 집계에서 빠집니다. GitHub를 연결하지 않았거나 모든 레포의 API 호출이 실패하면 이 값만 비우고, 일부 레포만 실패하면 그 레포 이름을 표시합니다.",
+    ),
+    (
+        "ws-set 누락",
+        "ws-set 누락은 직접 추적한 작업 실행과 과거 종료·시간 초과 이벤트에서 확인한 건수를 더합니다. 확인할 수 있는 기록이 없는 기간은 비워 두며, 직접 추적한 실행 수를 전체 작업 실행 수와 함께 표시합니다.",
+    ),
+    (
+        "도구별 집계 기준",
+        "Codex·Claude·Antigravity 보기에서 티켓·PR 지표(도달률, 티켓당 토큰, 실행/검증 토큰, 티켓당 하위 에이전트 요청·사용 비율, 리뷰, 소요 시간)는 티켓의 첫 작업 실행(시작 시각이 기록된 실행 중 가장 먼저 시작한 실행)의 도구로, 실행 지표(도구 호출, 반복 패턴, 실행당 하위 에이전트 요청·사용 비율, 하위 에이전트 토큰 사용률, 직접 추적한 ws-set 누락)는 각 실행의 도구로 나눕니다. 고유 오류와 충돌 수정은 실행과 연결되지 않는 이벤트라 도구별로 나누지 않고 전체 값만 표시합니다. 첫 작업 실행의 도구를 알 수 없는 티켓, 실행과 연결되지 않는 과거 종료·시간 초과 이벤트, Codex·Claude·Antigravity가 아닌 티켓·실행은 전체에만 들어갑니다.",
+    ),
+];
+
+fn render_metrics_method_panel(
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let mut body = v_flex().w_full().gap_2p5();
+    for (title, text) in METRICS_METHOD_PARAGRAPHS {
+        body = body.child(
+            v_flex()
+                .w_full()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(text_badge_size())
+                        .font_semibold()
+                        .text_color(palette.text_main)
+                        .child(*title),
+                )
+                .child(
+                    div()
+                        .text_size(text_secondary_size())
+                        .line_height(rems(1.35))
+                        .text_color(palette.text_muted)
+                        .child(*text),
+                ),
+        );
+    }
+
+    div()
+        .w_full()
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .p_4()
+        .child(
+            v_flex()
+                .w_full()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_bold()
+                                .text_color(palette.text_main)
+                                .child("지표 계산 방법"),
+                        )
+                        .child(
+                            Button::new("metrics-method-close")
+                                .icon(IconName::Close)
+                                .small()
+                                .ghost()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.monitoring_state.method_modal_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(body),
+        )
+        .into_any_element()
 }
 
 fn render_pipeline_metrics_tab(
@@ -2848,23 +3025,35 @@ fn render_log_section(
     shell: &DesktopShell,
     palette: &TpPalette,
     log_search_input: &Entity<InputState>,
+    role: Option<MonitoringRole>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let st = &shell.monitoring_state;
 
+    let role_events: Vec<&EventRow> = st
+        .events
+        .iter()
+        .filter(|e| role.is_none_or(|r| event_matches_role(r, e)))
+        .collect();
+
     let mut kinds: BTreeSet<&str> = BTreeSet::new();
-    for ev in &st.events {
+    for ev in &role_events {
         if !ev.kind.is_empty() {
             kinds.insert(ev.kind.as_str());
         }
     }
+    let active_kind = if !st.event_kind_filter.is_empty() && kinds.contains(st.event_kind_filter.as_str()) {
+        st.event_kind_filter.as_str()
+    } else {
+        ""
+    };
 
     let mut kind_row = h_flex().flex_wrap().gap_1().child(
         Button::new("log-kind-all")
             .label("전체")
             .small()
             .map(|b| {
-                if st.event_kind_filter.is_empty() {
+                if active_kind.is_empty() {
                     b.primary()
                 } else {
                     b.outline()
@@ -2876,7 +3065,7 @@ fn render_log_section(
             })),
     );
     for k in kinds {
-        let active = st.event_kind_filter == k;
+        let active = active_kind == k;
         let next = k.to_string();
         kind_row = kind_row.child(
             Button::new(SharedString::from(format!("log-kind-{k}")))
@@ -2902,11 +3091,10 @@ fn render_log_section(
         })
         .unwrap_or_default();
 
-    let filtered_events: Vec<&EventRow> = st
-        .events
-        .iter()
+    let filtered_events: Vec<&EventRow> = role_events
+        .into_iter()
         .filter(|e| {
-            if !st.event_kind_filter.is_empty() && e.kind != st.event_kind_filter {
+            if !active_kind.is_empty() && e.kind != active_kind {
                 return false;
             }
             if query.is_empty() {
@@ -2961,12 +3149,18 @@ fn render_log_section(
                 .child("이벤트를 불러오는 중…"),
         );
     } else if filtered_events.is_empty() {
+        let empty_msg = match role {
+            Some(r) if st.event_kind_filter.is_empty() && query.is_empty() => {
+                format!("최근 이벤트 중 {} 이벤트가 없어요.", r.label())
+            }
+            _ => "일치하는 이벤트가 없어요.".to_string(),
+        };
         event_table = event_table.child(
             div()
                 .p_4()
                 .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
-                .child("일치하는 이벤트가 없어요."),
+                .child(empty_msg),
         );
     } else {
         for ev in filtered_events {
@@ -3025,7 +3219,9 @@ fn render_log_section(
     }
 
     // Tick automations section
-    let tick_section = render_tick_automations_table(shell, palette);
+    let tick_section = render_tick_automations_table(shell, palette, role);
+
+    let title = role.map(MonitoringRole::label).unwrap_or("전체 로그");
 
     v_flex()
         .w_full()
@@ -3042,7 +3238,7 @@ fn render_log_section(
                         .text_xl()
                         .font_bold()
                         .text_color(palette.text_main)
-                        .child("전체 로그"),
+                        .child(title),
                 )
                 .child(
                     Button::new("log-refresh")
@@ -3072,7 +3268,11 @@ fn render_log_section(
         .into_any_element()
 }
 
-fn render_tick_automations_table(shell: &DesktopShell, palette: &TpPalette) -> AnyElement {
+fn render_tick_automations_table(
+    shell: &DesktopShell,
+    palette: &TpPalette,
+    role: Option<MonitoringRole>,
+) -> AnyElement {
     let st = &shell.monitoring_state;
     let mut section = v_flex().w_full().gap_2().pt_2().child(
         div()
@@ -3103,7 +3303,10 @@ fn render_tick_automations_table(shell: &DesktopShell, palette: &TpPalette) -> A
     let list: Vec<_> = snap
         .automations
         .iter()
-        .filter(|a| a.name.to_lowercase().contains("ticket-pilot"))
+        .filter(|a| {
+            a.name.to_lowercase().contains("ticket-pilot")
+                && role.is_none_or(|r| automation_matches_role(r, &a.name))
+        })
         .collect();
     if list.is_empty() {
         return section

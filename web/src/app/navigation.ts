@@ -44,6 +44,18 @@ export const PALETTE_TABS = [
 ];
 export const MONITORING_TABS = PALETTE_TABS.filter((t) => t.group === MONITORING);
 
+const MORE_MENU_TABS = new Set<Tab>([
+  "milestones", "gardener", "office", "monitoring", "help", "start", "update",
+]);
+
+/** Active item label shown on the sidebar "더보기" trigger (matches desktop `more_menu_active_label`). */
+export function moreMenuActiveLabel(tab: Tab): string | null {
+  if (tab === "model-eval") return null;
+  if (MORE_MENU_TABS.has(tab)) return TABS[tab].label;
+  if (TABS[tab].group === MONITORING) return MONITORING;
+  return null;
+}
+
 /** #tab or #tab/<sub>. Keep the original hash for bookmarks and browser history. */
 export function parseHash(hash: string) {
   const route = hash === "#chat-compactions" ? COMPACTIONS_ROUTE : hash.slice(1);

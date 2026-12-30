@@ -19,7 +19,7 @@ const clients = [];
 try {
   const {
     parseHash, parseProjectSub, parseAutomationSub, parseGardenerSub, projectHref, gardenerHref, routineEditHref,
-    routineHref, routineRunHref, routeReplacement, PALETTE_TABS,
+    routineHref, routineRunHref, routeReplacement, moreMenuActiveLabel, PALETTE_TABS,
   } = await vite.ssrLoadModule("/src/app/navigation.ts");
   const { createQueryClient, queryKeys } = await vite.ssrLoadModule("/src/app/query.ts");
   const { default: App } = await vite.ssrLoadModule("/src/App.tsx");
@@ -87,6 +87,24 @@ try {
   assert.deepEqual(parseGardenerSub(parseHash("#gardener").sub), { repo: "" });
   assert.deepEqual(parseGardenerSub(parseHash("#gardener/toothpaste").sub), { repo: "toothpaste" });
 
+  assert.equal(moreMenuActiveLabel("inbox"), null);
+  assert.equal(moreMenuActiveLabel("chat"), null);
+  assert.equal(moreMenuActiveLabel("board"), null);
+  assert.equal(moreMenuActiveLabel("release"), null);
+  assert.equal(moreMenuActiveLabel("automations"), null);
+  assert.equal(moreMenuActiveLabel("model-eval"), null);
+  assert.equal(moreMenuActiveLabel("projects"), null);
+  assert.equal(moreMenuActiveLabel("tickets"), null);
+  assert.equal(moreMenuActiveLabel("settings"), null);
+  assert.equal(moreMenuActiveLabel("milestones"), "마일스톤");
+  assert.equal(moreMenuActiveLabel("gardener"), "정원사");
+  assert.equal(moreMenuActiveLabel("office"), "작업실");
+  assert.equal(moreMenuActiveLabel("monitoring"), "모니터링");
+  assert.equal(moreMenuActiveLabel("metrics"), "모니터링");
+  assert.equal(moreMenuActiveLabel("help"), "도움말");
+  assert.equal(moreMenuActiveLabel("start"), "시작하기");
+  assert.equal(moreMenuActiveLabel("update"), "업데이트");
+
   const render = (hash, collapsed) => {
     location.hash = hash;
     localStorage.getItem = (key) => key === "tp.collapsed" && collapsed ? "1" : null;
@@ -97,22 +115,46 @@ try {
     const sidebar = html.match(/<aside\b.*?<\/aside>/s)[0];
     const main = html.match(/<main\b.*?<\/main>/s)[0];
     assert.deepEqual(hrefs(main), routes);
-    const [expanded, rail, pinned] = [...sidebar.matchAll(/<nav\b.*?<\/nav>/gs)].map(([nav]) => nav);
-    for (const nav of [expanded, rail]) {
-      const links = hrefs(nav);
-      assert.deepEqual(links.slice(0, 9), ["inbox", "chat", "board", "milestones", "office", "release", "automations", "gardener", "projects"]);
-      assert(links.every((href) => !["monitoring", ...routes, ...compactionRoutes].includes(href)));
-    }
-    assert.deepEqual(hrefs(pinned), ["monitoring", "help"]);
-    assert.match(pinned, /<a\b[^>]+href="#monitoring"[^>]+aria-current="page"/);
+    const navs = [...sidebar.matchAll(/<nav\b.*?<\/nav>/gs)].map(([nav]) => nav);
+    assert.equal(navs.length, 2);
+    const [expanded, rail] = navs;
+    const expandedLinks = hrefs(expanded);
+    assert.deepEqual(
+      expandedLinks.slice(0, 11),
+      ["inbox", "chat", "board", "release", "automations", "model-eval", "milestones", "gardener", "office", "monitoring", "help"],
+    );
+    assert.equal(expandedLinks.at(-1), "tickets");
+    assert(expandedLinks.every((href) => !["metrics", "dispatch", "reviews", "deploy", "cleanup", "log", "jobs", "history", ...compactionRoutes].includes(href)));
+    assert.match(expanded, /data-sidebar-more-trigger[^>]*aria-expanded="true"[\s\S]*?더보기 · 모니터링/);
+    assert.match(expanded, /<a\b[^>]+href="#monitoring"[^>]+aria-current="page"/);
+    const railLinks = hrefs(rail);
+    assert.deepEqual(railLinks.slice(0, 6), ["inbox", "chat", "board", "release", "automations", "model-eval"]);
+    assert.equal(railLinks.at(-1), "tickets");
+    assert(railLinks.every((href) => !["milestones", "gardener", "office", "monitoring", "help", "metrics", ...compactionRoutes].includes(href)));
+    assert.match(rail, /data-sidebar-more-rail/);
     assert.match(sidebar, /data-sidebar-compact-footer/);
     assert.match(sidebar, /data-footer-settings/);
     assert.match(sidebar, /data-connection-status=/);
   }
-  for (const route of [...routes, ...compactionRoutes]) {
+  {
+    const modelEvalHtml = render("#model-eval", false);
+    const sidebar = modelEvalHtml.match(/<aside\b.*?<\/aside>/s)[0];
+    const expanded = [...sidebar.matchAll(/<nav\b.*?<\/nav>/gs)][0][0];
+    assert.match(expanded, /<a\b[^>]+href="#model-eval"[^>]+aria-current="page"/);
+    assert.match(expanded, /data-sidebar-more-trigger[^>]*aria-expanded="false"/);
+    assert.doesNotMatch(expanded, /data-sidebar-more-trigger[^>]*class="[^"]*bg-primary-50/);
+    assert.doesNotMatch(expanded, /href="#monitoring"/);
+    assert.match(modelEvalHtml, /<header\b[\s\S]*?href="#monitoring"[^>]*>모니터링<\/a>/);
+  }
+  for (const route of [...routes.filter((r) => r !== "model-eval"), ...compactionRoutes]) {
     const html = render(`#${route}`, false);
     assert.match(html, /<a\b[^>]+href="#monitoring"[^>]+aria-current="location"/);
     assert.match(html, /<header\b[\s\S]*?href="#monitoring"[^>]*>모니터링<\/a>/);
+  }
+  {
+    const msHtml = render("#milestones", false);
+    assert.match(msHtml, /data-sidebar-more-trigger[^>]*aria-expanded="true"[\s\S]*?더보기 · 마일스톤/);
+    assert.match(msHtml, /<a\b[^>]+href="#milestones"[^>]+aria-current="page"/);
   }
   for (const route of ["automations", "automations/new", "automations/runs", "automations/system", "automations/r_123", "automations/r_123/edit", "automations/r_123/runs/42"]) {
     const html = render(`#${route}`, false);
@@ -156,6 +198,16 @@ try {
     });
     const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(App, { me: {} })));
     assert.match(html, /정원사 · 2/);
+    assert.match(html, /data-sidebar-more-trigger[^>]*aria-label="더보기 · 정원사 · 정원사 제안 2건"/);
+    assert.match(html, /data-sidebar-more-trigger[^>]*title="더보기 · 정원사 · 정원사 제안 2건"/);
+    assert.match(html, /data-sidebar-more-trigger[\s\S]*?>2<\/span>/);
+
+    location.hash = "#board";
+    const boardHtml = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(App, { me: {} })));
+    assert.match(boardHtml, /data-sidebar-more-trigger[^>]*aria-expanded="false"/);
+    assert.match(boardHtml, /data-sidebar-more-trigger[^>]*aria-label="더보기 · 정원사 제안 2건"/);
+    assert.match(boardHtml, /data-sidebar-more-trigger[^>]*title="더보기 · 정원사 제안 2건"/);
+    assert.match(boardHtml, /data-sidebar-more-trigger[\s\S]*?>2<\/span>/);
   }
   for (const route of compactionRoutes) {
     location.hash = `#${route}`;

@@ -20,7 +20,7 @@ use tp_core::{
     build_compatibility_dismiss_key, chat_agent_select_effort, chat_agent_select_model,
     chat_agent_select_tool, compare_versions, evaluate_server_capabilities, is_loopback_url,
     mark_inbox_target_read, mark_multi_profile_all_read, mark_multi_profile_info_read,
-    merge_multi_profile_inbox, merge_scoped_inbox, normalize_profile_url,
+    merge_multi_profile_inbox, merge_scoped_inbox, normalize_profile_url, normalize_theme_id,
     normalize_ui_scale_percent, notification_kind_label, parse_global_chat_event, parse_semver,
     plan_open_inbox_item, profile_web_url, resolve_inbox_destination,
     resolve_notification_priority, sanitize_inbox_href, step_ui_scale_down, step_ui_scale_up,
@@ -1950,6 +1950,107 @@ fn ui_scale_normalization_stepping_and_persistence() {
 
     let reopened_again = ProfileStore::open(config, tokens).expect("reopen again");
     assert_eq!(reopened_again.ui_scale_percent(), 100);
+}
+
+#[test]
+fn theme_id_normalizes_and_persists_in_profile_store() {
+    assert_eq!(normalize_theme_id(None), None);
+    assert_eq!(normalize_theme_id(Some("")), None);
+    assert_eq!(normalize_theme_id(Some("  ")), None);
+    assert_eq!(normalize_theme_id(Some("auto")), None);
+    assert_eq!(normalize_theme_id(Some("AUTO")), None);
+    assert_eq!(normalize_theme_id(Some("dark")), Some("dark".to_string()));
+    assert_eq!(
+        normalize_theme_id(Some("  corp-dark  ")),
+        Some("corp-dark".to_string())
+    );
+
+    let config = Arc::new(MemoryConfigBackend::new());
+    let tokens = Arc::new(MemoryTokenStore::new());
+    let store = ProfileStore::open(config.clone(), tokens.clone()).expect("open");
+    assert_eq!(store.theme_id(), None);
+
+    assert_eq!(
+        store.set_theme_id(Some("corp-dark")).expect("set corp-dark"),
+        Some("corp-dark".to_string())
+    );
+    assert_eq!(store.theme_id(), Some("corp-dark".to_string()));
+
+    let reopened = ProfileStore::open(config.clone(), tokens.clone()).expect("reopen");
+    assert_eq!(reopened.theme_id(), Some("corp-dark".to_string()));
+
+    // Resetting to auto omits the default field from persisted JSON.
+    assert_eq!(reopened.set_theme_id(Some("auto")).expect("reset"), None);
+    assert_eq!(reopened.theme_id(), None);
+    let json = config.snapshot().expect("persisted json");
+    assert!(!json.contains("theme_id"));
+}
+
+#[tokio::test]
+async fn tp_client_fetches_and_filters_themes() {
+    let (base_url, _recorded, _handle) = spawn_mock_server(|req| {
+        if req.method == "GET" && req.path == "/api/themes" {
+            MockReply::json(
+                200,
+                serde_json::json!({
+                    "selected": "corp",
+                    "user_dir": "/home/user/tp-work/themes",
+                    "themes": [
+                        {
+                            "id": "light",
+                            "file": "light.json",
+                            "name": "Light",
+                            "base": "light",
+                            "builtin": true,
+                            "tokens": {},
+                            "warnings": [],
+                            "ok": true
+                        },
+                        {
+                            "id": "corp",
+                            "file": "corp.json",
+                            "name": "Corp Dark",
+                            "base": "dark",
+                            "builtin": false,
+                            "tokens": { "color-primary": "#112233" },
+                            "warnings": [],
+                            "ok": true
+                        },
+                        {
+                            "id": "broken",
+                            "file": "broken.json",
+                            "name": "broken",
+                            "base": "light",
+                            "builtin": false,
+                            "tokens": {},
+                            "warnings": ["JSON parse error"],
+                            "ok": false
+                        }
+                    ]
+                }),
+            )
+        } else {
+            MockReply::json(404, serde_json::json!({ "error": "not found" }))
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, None)).expect("client");
+    let list = client.get_themes().await.expect("get_themes");
+    assert_eq!(list.selected, "corp");
+    assert_eq!(list.user_dir, "/home/user/tp-work/themes");
+    assert_eq!(list.themes.len(), 3);
+    assert!(list.find_usable("corp").is_some());
+    assert!(list.find_usable("broken").is_none());
+
+    let custom: Vec<_> = list.custom_themes().collect();
+    assert_eq!(custom.len(), 1);
+    assert_eq!(custom[0].id, "corp");
+    assert!(custom[0].is_dark_base());
+
+    let warnings: Vec<_> = list.warning_themes().collect();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].id, "broken");
 }
 
 #[tokio::test]
@@ -6550,4 +6651,591 @@ async fn tp_client_model_eval_endpoints_send_expected_requests() {
     assert_eq!(stop_body["id"], 42);
 
     handle.abort();
+}
+
+#[test]
+fn stall_conf_defaults_and_normalization() {
+    use tp_core::{
+        DEFAULT_STALL_ENABLED, DEFAULT_STALL_IDLE_MIN, DEFAULT_STALL_REPEAT_COUNT,
+        DEFAULT_STALL_TOOL_MIN, GlobalStallConf, normalize_stall_conf,
+    };
+    let default_global: GlobalConf = serde_json::from_str("{}").expect("empty global");
+    assert_eq!(default_global.stall.enabled, DEFAULT_STALL_ENABLED);
+    assert_eq!(default_global.stall.idle_min, DEFAULT_STALL_IDLE_MIN);
+    assert_eq!(default_global.stall.tool_min, DEFAULT_STALL_TOOL_MIN);
+    assert_eq!(default_global.stall.repeat_count, DEFAULT_STALL_REPEAT_COUNT);
+
+    let null_stall: GlobalConf =
+        serde_json::from_str(r#"{"stall": null}"#).expect("null stall");
+    assert_eq!(null_stall.stall, GlobalStallConf::default());
+
+    let partial_stall: GlobalConf =
+        serde_json::from_str(r#"{"stall": {"enabled": false}}"#).expect("partial stall");
+    assert!(!partial_stall.stall.enabled);
+    assert_eq!(partial_stall.stall.idle_min, 10);
+    assert_eq!(partial_stall.stall.tool_min, 8);
+    assert_eq!(partial_stall.stall.repeat_count, 4);
+
+    let zero_stall: GlobalConf = serde_json::from_str(
+        r#"{"stall": {"enabled": true, "idle_min": 0, "tool_min": 0, "repeat_count": 0}}"#,
+    )
+    .expect("zero stall");
+    assert!(zero_stall.stall.enabled);
+    assert_eq!(zero_stall.stall.idle_min, 0);
+    assert_eq!(zero_stall.stall.tool_min, 0);
+    assert_eq!(zero_stall.stall.repeat_count, 0);
+
+    let normalized = normalize_stall_conf(None);
+    assert_eq!(normalized, GlobalStallConf::default());
+
+    let roundtrip = serde_json::to_value(&zero_stall.stall).expect("serialize");
+    assert_eq!(roundtrip["enabled"], true);
+    assert_eq!(roundtrip["idle_min"], 0);
+    assert_eq!(roundtrip["tool_min"], 0);
+    assert_eq!(roundtrip["repeat_count"], 0);
+}
+
+#[test]
+fn run_stall_deserializes_on_run() {
+    use serde_json::json;
+    use tp_core::Run;
+    let run: Run = serde_json::from_value(json!({
+        "id": 7,
+        "ticket_gid": "t-7",
+        "repo": "toothpaste",
+        "state": "active",
+        "stall": {
+            "kind": "idle",
+            "reason": "무활동",
+            "detail": "12분 동안 새 출력 없음",
+            "detected_at": "2026-12-29T09:00:00Z",
+            "terminal": "term-7"
+        }
+    }))
+    .expect("run with stall");
+    let stall = run.stall.expect("stall present");
+    assert_eq!(stall.kind, "idle");
+    assert_eq!(stall.reason, "무활동");
+    assert_eq!(stall.detail, "12분 동안 새 출력 없음");
+    assert_eq!(stall.terminal.as_deref(), Some("term-7"));
+}
+
+#[test]
+fn run_stream_event_parsing_and_reducer() {
+    use serde_json::json;
+    use tp_core::{
+        RunStreamConnection, RunStreamEvent, RunStreamState, SseFrame, format_agent_label,
+        format_elapsed_secs, format_relative_seconds, parse_run_stream_event,
+    };
+    let snap_frame = SseFrame {
+        id: Some("1".into()),
+        event: "snapshot".into(),
+        data: json!({
+            "run_id": 42,
+            "running": true,
+            "agent": "claude",
+            "model": "opus",
+            "started_at": 1000.0,
+            "last_event_at": 1005.0,
+            "total_tool_calls": 1,
+            "text": "hello ",
+            "tools": [
+                {"id": "t1", "name": "bash", "status": "running", "summary": "cargo test"}
+            ],
+            "log": "warn: x\n"
+        })
+        .to_string(),
+        retry: None,
+    };
+
+    let mut state = RunStreamState::new(42);
+    assert_eq!(state.connection, RunStreamConnection::Connecting);
+    state.apply_event(parse_run_stream_event(&snap_frame).expect("snapshot"));
+    assert_eq!(state.connection, RunStreamConnection::Live);
+    assert_eq!(state.agent, "claude");
+    assert_eq!(state.model.as_deref(), Some("opus"));
+    assert_eq!(state.total_tool_calls, 1);
+    assert_eq!(state.running_tool().map(|t| t.name.as_str()), Some("bash"));
+
+    // Event for another run_id must be ignored.
+    let foreign = parse_run_stream_event(&SseFrame {
+        id: Some("2".into()),
+        event: "delta".into(),
+        data: json!({"run_id": 999, "text": "IGNORE"}).to_string(),
+        retry: None,
+    })
+    .expect("foreign delta");
+    state.apply_event(foreign);
+    assert_eq!(state.text, "hello ");
+
+    // Status -> delta clears thinking phase.
+    state.apply_event(
+        parse_run_stream_event(&SseFrame {
+            id: Some("3".into()),
+            event: "status".into(),
+            data: json!({"run_id": 42, "phase": "thinking", "detail": "분석 중"}).to_string(),
+            retry: None,
+        })
+        .expect("status"),
+    );
+    assert_eq!(state.phase.as_deref(), Some("thinking"));
+
+    state.apply_event(
+        parse_run_stream_event(&SseFrame {
+            id: Some("4".into()),
+            event: "delta".into(),
+            data: json!({"run_id": 42, "text": "world", "last_event_at": 1010.0}).to_string(),
+            retry: None,
+        })
+        .expect("delta"),
+    );
+    assert_eq!(state.text, "hello world");
+    assert_eq!(state.phase, None);
+    assert_eq!(state.last_event_at, Some(1010.0));
+
+    // Tool update keeps existing id and adds new tool.
+    state.apply_event(
+        parse_run_stream_event(&SseFrame {
+            id: Some("5".into()),
+            event: "tool".into(),
+            data: json!({"run_id": 42, "id": "t1", "name": "bash", "status": "completed", "summary": "ok"}).to_string(),
+            retry: None,
+        })
+        .expect("tool update"),
+    );
+    assert_eq!(state.tools.len(), 1);
+    assert_eq!(state.tools[0].status, "completed");
+    assert_eq!(state.total_tool_calls, 1);
+
+    state.apply_event(
+        parse_run_stream_event(&SseFrame {
+            id: Some("6".into()),
+            event: "tool".into(),
+            data: json!({"run_id": 42, "id": "t2", "name": "read", "status": "failed", "summary": "missing"}).to_string(),
+            retry: None,
+        })
+        .expect("tool add"),
+    );
+    assert_eq!(state.tools.len(), 2);
+    assert_eq!(state.total_tool_calls, 2);
+
+    // Log append and done.
+    state.apply_event(
+        parse_run_stream_event(&SseFrame {
+            id: Some("7".into()),
+            event: "log".into(),
+            data: json!({"run_id": 42, "text": "err: y"}).to_string(),
+            retry: None,
+        })
+        .expect("log"),
+    );
+    assert_eq!(state.log, "warn: x\nerr: y");
+
+    state.apply_event(
+        parse_run_stream_event(&SseFrame {
+            id: Some("8".into()),
+            event: "done".into(),
+            data: json!({"run_id": 42, "state": "finished", "exit_code": 0}).to_string(),
+            retry: None,
+        })
+        .expect("done"),
+    );
+    assert!(!state.running);
+    assert_eq!(state.state.as_deref(), Some("finished"));
+    assert_eq!(state.exit_code, Some(0));
+    assert_eq!(state.connection, RunStreamConnection::Closed);
+
+    // Unknown event is harmless.
+    let unknown = parse_run_stream_event(&SseFrame {
+        id: None,
+        event: "ping".into(),
+        data: "{}".into(),
+        retry: None,
+    })
+    .expect("unknown");
+    assert!(matches!(unknown, RunStreamEvent::Unknown { .. }));
+
+    // Formatting helpers.
+    assert_eq!(format_agent_label(Some("claude"), Some("opus")), "claude · opus");
+    assert_eq!(format_agent_label(None, None), "에이전트");
+    assert_eq!(format_elapsed_secs(Some(100.0), 165.0), "1분 5초");
+    assert_eq!(format_relative_seconds(Some(100.0), 130.0), "30초 전");
+    assert_eq!(format_relative_seconds(None, 130.0), "대기 중");
+}
+
+#[tokio::test]
+async fn client_fetch_runs_activity_and_run_stream_validation() {
+    use serde_json::json;
+    use tp_core::RunStreamEvent;
+    let (base_url, recorded, handle) = spawn_mock_server(|req| {
+        if req.method == "GET" && req.path == "/api/runs/activity" {
+            MockReply::json(
+                200,
+                json!({
+                    "12": {
+                        "running": true,
+                        "agent": "claude",
+                        "model": "sonnet",
+                        "started_at": 100.0,
+                        "last_event_at": 120.0,
+                        "tool_count": 3,
+                        "current_tool": {
+                            "id": "t1",
+                            "name": "bash",
+                            "status": "running",
+                            "summary": "cargo test"
+                        },
+                        "recent_tools": []
+                    }
+                }),
+            )
+        } else if req.method == "GET" && req.path == "/api/runs/activity?ticket=t-12" {
+            MockReply::json(200, json!({}))
+        } else if req.method == "GET" && req.path == "/api/runs/stream?run_id=12" {
+            MockReply::sse(vec![
+                b"id: 1\nevent: snapshot\ndata: {\"run_id\":12,\"running\":false,\"agent\":\"claude\",\"tools\":[]}\n\n",
+                b"id: 2\nevent: done\ndata: {\"run_id\":12,\"state\":\"finished\",\"exit_code\":0}\n\n",
+            ])
+        } else {
+            MockReply::json(404, json!({"error": "not found"}))
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).expect("client");
+    let invalid = client.connect_run_stream(0).await;
+    assert!(invalid.is_err());
+
+    let map = client.fetch_runs_activity(None).await.expect("activity all");
+    assert_eq!(map.get("12").map(|a| a.tool_count), Some(3));
+    assert_eq!(
+        map.get("12").and_then(|a| a.current_tool.as_ref()).map(|t| t.name.as_str()),
+        Some("bash")
+    );
+
+    let by_ticket = client
+        .fetch_runs_activity(Some("t-12"))
+        .await
+        .expect("activity ticket");
+    assert!(by_ticket.is_empty());
+
+    let mut stream = client.connect_run_stream(12).await.expect("stream");
+    let ev1 = stream.next_event().await.expect("ev1").expect("ok");
+    assert!(matches!(ev1, RunStreamEvent::Snapshot(_)));
+    let ev2 = stream.next_event().await.expect("ev2").expect("ok");
+    assert!(matches!(ev2, RunStreamEvent::Done(_)));
+
+    let reqs = recorded.lock().expect("lock");
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0].path, "/api/runs/activity");
+    assert_eq!(reqs[1].path, "/api/runs/activity?ticket=t-12");
+    assert_eq!(reqs[2].path, "/api/runs/stream?run_id=12");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn ticket_intervention_request_serialization_and_client_roundtrip() {
+    use serde_json::json;
+    use tp_core::{TicketResumeRequest, TicketSwitchAgentRequest};
+
+    // 1. Pure request serialization checks
+    let resume_no_text = serde_json::to_value(TicketResumeRequest::new("g1", None)).unwrap();
+    assert_eq!(resume_no_text, json!({ "ticket": "g1" }));
+
+    let resume_blank_text =
+        serde_json::to_value(TicketResumeRequest::new("g1", Some("   "))).unwrap();
+    assert_eq!(resume_blank_text, json!({ "ticket": "g1" }));
+
+    let resume_with_text =
+        serde_json::to_value(TicketResumeRequest::new("g1", Some("  계속 진행해 주세요  ")))
+            .unwrap();
+    assert_eq!(
+        resume_with_text,
+        json!({ "ticket": "g1", "text": "계속 진행해 주세요" })
+    );
+
+    let switch_minimal = serde_json::to_value(TicketSwitchAgentRequest::new(
+        "g1",
+        "codex",
+        Some("  "),
+        None,
+        Some("  "),
+    ))
+    .unwrap();
+    assert_eq!(
+        switch_minimal,
+        json!({ "ticket": "g1", "agent": { "tool": "codex" }, "note": "" })
+    );
+
+    let switch_full = serde_json::to_value(TicketSwitchAgentRequest::new(
+        "g1",
+        "claude",
+        Some(" opus "),
+        Some(" high "),
+        Some(" PR 코멘트 먼저 확인 "),
+    ))
+    .unwrap();
+    assert_eq!(
+        switch_full,
+        json!({
+            "ticket": "g1",
+            "agent": { "tool": "claude", "model": "opus", "effort": "high" },
+            "note": "PR 코멘트 먼저 확인"
+        })
+    );
+
+    // 2. HTTP roundtrip via TpClient
+    let (base_url, recorded, handle) = spawn_mock_server(|req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/tickets/pause") => MockReply::json(
+                200,
+                json!({ "ok": true, "run_id": 10, "stopped": true }),
+            ),
+            ("POST", "/api/tickets/resume") => MockReply::json(
+                200,
+                json!({ "ok": true, "run_id": 10 }),
+            ),
+            ("POST", "/api/tickets/steer") => {
+                let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+                if body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
+                    MockReply::json(400, json!({ "error": "text가 필요해요" }))
+                } else {
+                    MockReply::json(
+                        200,
+                        json!({
+                            "ok": true,
+                            "run_id": 10,
+                            "mode": "session_resume",
+                            "terminal": "99999 /tmp/new.log"
+                        }),
+                    )
+                }
+            }
+            ("POST", "/api/tickets/switch-agent") => MockReply::json(
+                200,
+                json!({
+                    "ok": true,
+                    "run_id": 10,
+                    "agent": { "tool": "codex", "model": "gpt-5.4", "effort": "high", "manual": true },
+                    "terminal": "88888 /tmp/codex.log"
+                }),
+            ),
+            _ => MockReply::json(404, json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).expect("client");
+
+    let pause = client.pause_ticket("g1").await.expect("pause");
+    assert!(pause.ok);
+    assert_eq!(pause.run_id, Some(10));
+    assert!(pause.stopped);
+
+    let resume = client
+        .resume_ticket("g1", Some("테스트부터 확인"))
+        .await
+        .expect("resume");
+    assert!(resume.ok);
+    assert_eq!(resume.run_id, Some(10));
+
+    let steer = client
+        .steer_ticket("g1", "우선 린트를 통과시켜 주세요")
+        .await
+        .expect("steer");
+    assert!(steer.ok);
+    assert_eq!(steer.mode.as_deref(), Some("session_resume"));
+    assert_eq!(steer.terminal.as_deref(), Some("99999 /tmp/new.log"));
+
+    let steer_err = client.steer_ticket("g1", "   ").await.expect_err("blank steer");
+    assert!(steer_err.to_string().contains("text가 필요해요"));
+
+    let switch_req = TicketSwitchAgentRequest::new(
+        "g1",
+        "codex",
+        Some("gpt-5.4"),
+        Some("high"),
+        Some("남은 작업 이어서 진행"),
+    );
+    let switched = client
+        .switch_ticket_agent(&switch_req)
+        .await
+        .expect("switch agent");
+    assert!(switched.ok);
+    assert_eq!(switched.run_id, Some(10));
+    assert_eq!(switched.terminal.as_deref(), Some("88888 /tmp/codex.log"));
+
+    let reqs = recorded.lock().expect("lock");
+    assert_eq!(reqs.len(), 5);
+    assert_eq!(reqs[0].path, "/api/tickets/pause");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reqs[0].body).unwrap(),
+        json!({ "ticket": "g1" })
+    );
+    assert_eq!(reqs[1].path, "/api/tickets/resume");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reqs[1].body).unwrap(),
+        json!({ "ticket": "g1", "text": "테스트부터 확인" })
+    );
+    assert_eq!(reqs[2].path, "/api/tickets/steer");
+    assert_eq!(reqs[4].path, "/api/tickets/switch-agent");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reqs[4].body).unwrap(),
+        json!({
+            "ticket": "g1",
+            "agent": { "tool": "codex", "model": "gpt-5.4", "effort": "high" },
+            "note": "남은 작업 이어서 진행"
+        })
+    );
+
+    handle.abort();
+}
+
+#[test]
+fn ticket_intervention_capabilities_and_state_transitions() {
+    use chrono::Utc;
+    use tp_core::{
+        DashboardState, Run, Ticket, TicketTableFilter, build_ticket_table_rows,
+        compute_ticket_card_context, compute_ticket_intervention_capabilities, is_run_paused,
+    };
+
+    let active_run = Run {
+        id: 5,
+        ticket_gid: "g1".to_string(),
+        state: Some("active".to_string()),
+        block_reason: None,
+        ..Default::default()
+    };
+
+    // 1. Active in_progress run: pause, steer, switch-agent enabled; not paused / not resumable
+    let caps_active =
+        compute_ticket_intervention_capabilities("in_progress", Some(&active_run), false, false);
+    assert!(caps_active.can_intervene);
+    assert!(caps_active.is_active_stage);
+    assert!(!caps_active.is_paused);
+    assert!(caps_active.can_pause);
+    assert!(!caps_active.can_resume);
+    assert!(caps_active.can_steer);
+    assert!(caps_active.can_switch_agent);
+    assert_eq!(caps_active.active_run_id, Some(5));
+
+    // 2. Paused run: stage=blocked + block_reason=paused -> resume & switch-agent enabled; pause disabled
+    let paused_run = Run {
+        block_reason: Some("paused".to_string()),
+        ws_comment: Some("일시정지됨".to_string()),
+        ..active_run.clone()
+    };
+    assert!(is_run_paused("blocked", Some(&paused_run)));
+    assert!(!is_run_paused("in_progress", Some(&paused_run)));
+
+    let caps_paused_with_reply_form =
+        compute_ticket_intervention_capabilities("blocked", Some(&paused_run), false, true);
+    assert!(caps_paused_with_reply_form.can_intervene);
+    assert!(caps_paused_with_reply_form.is_paused);
+    assert!(!caps_paused_with_reply_form.can_pause);
+    assert!(caps_paused_with_reply_form.can_resume);
+    assert!(!caps_paused_with_reply_form.can_steer);
+    assert!(caps_paused_with_reply_form.can_switch_agent);
+
+    // 3. Paused run after resume queued (pending_reply=true): resume & steer disabled to avoid duplicates
+    let caps_pending =
+        compute_ticket_intervention_capabilities("blocked", Some(&paused_run), true, true);
+    assert!(caps_pending.can_intervene);
+    assert!(caps_pending.is_paused);
+    assert!(!caps_pending.can_resume);
+    assert!(!caps_pending.can_steer);
+    assert!(caps_pending.can_switch_agent);
+
+    // 4. Finished / abandoned runs cannot intervene or be treated as paused
+    let finished_run = Run {
+        state: Some("finished".to_string()),
+        block_reason: Some("paused".to_string()),
+        ..active_run.clone()
+    };
+    assert!(!is_run_paused("blocked", Some(&finished_run)));
+    let caps_finished =
+        compute_ticket_intervention_capabilities("blocked", Some(&finished_run), false, false);
+    assert!(!caps_finished.is_paused);
+    assert!(!caps_finished.can_intervene);
+    assert!(!caps_finished.can_pause);
+    assert!(!caps_finished.can_resume);
+    assert!(!caps_finished.can_steer);
+    assert!(!caps_finished.can_switch_agent);
+
+    // 5. Board card context and Tickets table rows mirror pause/resume state
+    let ticket_active = Ticket {
+        gid: "g1".to_string(),
+        key: "TP-1".to_string(),
+        name: "Running".to_string(),
+        stage: "in_progress".to_string(),
+        assigned: 1,
+        ..Default::default()
+    };
+    let ticket_paused = Ticket {
+        gid: "g2".to_string(),
+        key: "TP-2".to_string(),
+        name: "Paused".to_string(),
+        stage: "blocked".to_string(),
+        assigned: 1,
+        ..Default::default()
+    };
+    let ticket_paused_pending = Ticket {
+        gid: "g3".to_string(),
+        key: "TP-3".to_string(),
+        name: "Paused with pending resume".to_string(),
+        stage: "blocked".to_string(),
+        reply: Some("이어서 진행".to_string()),
+        assigned: 1,
+        ..Default::default()
+    };
+    let dash = DashboardState {
+        tickets: vec![
+            ticket_active.clone(),
+            ticket_paused.clone(),
+            ticket_paused_pending.clone(),
+        ],
+        runs: vec![
+            active_run,
+            Run {
+                id: 6,
+                ticket_gid: "g2".to_string(),
+                state: Some("active".to_string()),
+                block_reason: Some("paused".to_string()),
+                ..Default::default()
+            },
+            Run {
+                id: 7,
+                ticket_gid: "g3".to_string(),
+                state: Some("active".to_string()),
+                block_reason: Some("paused".to_string()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let ctx_active = compute_ticket_card_context(&dash, &ticket_active);
+    assert!(ctx_active.is_active_run);
+    assert!(ctx_active.can_pause);
+    assert!(!ctx_active.is_paused);
+    assert!(!ctx_active.can_resume);
+
+    let ctx_paused = compute_ticket_card_context(&dash, &ticket_paused);
+    assert!(!ctx_paused.is_active_run);
+    assert!(!ctx_paused.can_pause);
+    assert!(ctx_paused.is_paused);
+    assert!(ctx_paused.can_resume);
+
+    let ctx_paused_pending = compute_ticket_card_context(&dash, &ticket_paused_pending);
+    assert!(ctx_paused_pending.is_paused);
+    assert!(!ctx_paused_pending.can_resume);
+
+    let rows = build_ticket_table_rows(&dash, None, &TicketTableFilter::default(), Utc::now());
+    let row_g1 = rows.iter().find(|r| r.ticket.gid == "g1").unwrap();
+    let row_g2 = rows.iter().find(|r| r.ticket.gid == "g2").unwrap();
+    let row_g3 = rows.iter().find(|r| r.ticket.gid == "g3").unwrap();
+    assert!(row_g1.is_active_run && row_g1.can_pause && !row_g1.is_paused && !row_g1.can_resume);
+    assert!(!row_g2.is_active_run && !row_g2.can_pause && row_g2.is_paused && row_g2.can_resume);
+    assert!(!row_g3.is_active_run && row_g3.is_paused && !row_g3.can_resume);
 }

@@ -1186,6 +1186,31 @@ pub fn validate_draft_attachments(
     Ok(())
 }
 
+pub fn validate_replace_draft_attachment(
+    current_sizes: &[u64],
+    index: usize,
+    replacement_name: &str,
+    replacement_size: u64,
+) -> Result<(), String> {
+    if index >= current_sizes.len() {
+        return Err("대상 첨부를 찾을 수 없어요".to_string());
+    }
+    if replacement_size > COMPOSER_MAX_FILE_BYTES {
+        return Err(format!(
+            "{replacement_name}: 파일이 너무 커요 (파일당 20MB까지)"
+        ));
+    }
+    let total_without_index: u64 = current_sizes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| (i != index).then_some(*s))
+        .sum();
+    if total_without_index.saturating_add(replacement_size) > COMPOSER_MAX_TOTAL_BYTES {
+        return Err("첨부가 너무 커요 (한 메시지에 45MB까지)".to_string());
+    }
+    Ok(())
+}
+
 /// Standard RFC 4648 base64 encoder (zero extra dependencies).
 pub fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -2149,6 +2174,34 @@ mod tests {
         )
         .expect_err("should reject oversized total");
         assert!(err.contains("45MB"));
+
+        // Replacement subtracts replaced attachment's existing size before checking total cap.
+        assert!(validate_replace_draft_attachment(
+            &[15 * 1024 * 1024, 15 * 1024 * 1024, 14 * 1024 * 1024],
+            2,
+            "edited-annotated.png",
+            15 * 1024 * 1024,
+        )
+        .is_ok());
+        assert!(validate_replace_draft_attachment(
+            &[20 * 1024 * 1024, 20 * 1024 * 1024, 1024 * 1024],
+            2,
+            "over.png",
+            6 * 1024 * 1024,
+        )
+        .unwrap_err()
+        .contains("45MB"));
+        assert!(validate_replace_draft_attachment(
+            &[1024],
+            0,
+            "huge.png",
+            COMPOSER_MAX_FILE_BYTES + 1,
+        )
+        .unwrap_err()
+        .contains("20MB"));
+        assert!(validate_replace_draft_attachment(&[1024], 3, "x.png", 10)
+            .unwrap_err()
+            .contains("대상 첨부"));
     }
 
     #[test]

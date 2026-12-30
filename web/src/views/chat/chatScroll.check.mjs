@@ -247,3 +247,74 @@ test("onOlderPrepended unpins bottom auto-scroll and records new metrics", () =>
   assert.equal(tracker.isPinned(), false);
   assert.equal(tracker.onLiveContentChange(), false);
 });
+
+test("GlobalChat.tsx guards auto-scroll with isPinned on message updates and wires scroll tracker", () => {
+  const src = readFileSync(new URL("../GlobalChat.tsx", import.meta.url), "utf8");
+  assert.match(src, /createChatScrollTracker/);
+  assert.match(src, /useLayoutEffect\(/);
+  assert.match(src, /new ResizeObserver\(/);
+  assert.match(src, /onLoadCapture=\{handleMediaLoad\}/);
+  assert.match(
+    src,
+    /if \(sentNewMessage \|\| initialMessagesLoaded \|\| \(messagesChanged && scrollTracker\.current\.isPinned\(\)\)\)/,
+  );
+  assert.match(src, /const sentNewMessage = chat\.sending !== null && prevSendingRef\.current === null;/);
+});
+
+test("GlobalChat scroll logic keeps position when scrolled up on poll/new message and scrolls on send/switch", () => {
+  const tracker = createChatScrollTracker();
+  let prevMessageCount = 0;
+  let prevSending = null;
+  let scrollCalls = 0;
+
+  const runEffect = (selectedId, messageCount, sending) => {
+    const changedConversation = tracker.onConversationChange(selectedId || "empty");
+    const savedPrevMessageCount = prevMessageCount;
+    const sentNewMessage = sending !== null && prevSending === null;
+    prevMessageCount = messageCount;
+    prevSending = sending;
+    if (changedConversation) {
+      scrollCalls += 1;
+      tracker.onProgrammaticScrollToBottom({ scrollTop: 1400, clientHeight: 600, scrollHeight: 2000 });
+      return;
+    }
+    const initialMessagesLoaded = savedPrevMessageCount === 0 && messageCount > 0;
+    const messagesChanged = messageCount !== savedPrevMessageCount;
+    if (sentNewMessage || initialMessagesLoaded || (messagesChanged && tracker.isPinned())) {
+      tracker.onMessageCountOrSendingChange();
+      scrollCalls += 1;
+      tracker.onProgrammaticScrollToBottom({ scrollTop: 1400, clientHeight: 600, scrollHeight: 2000 });
+    }
+  };
+
+  // Initial enter & load
+  runEffect("main", 5, null);
+  assert.equal(scrollCalls, 1);
+
+  // User scrolls up to read history
+  tracker.onScroll({ scrollTop: 200, clientHeight: 600, scrollHeight: 2000 });
+  assert.equal(tracker.isPinned(), false);
+
+  // Idle poll with same message count -> no scroll
+  runEffect("main", 5, null);
+  assert.equal(scrollCalls, 1);
+
+  // New message arrives while scrolled up -> no scroll
+  runEffect("main", 6, null);
+  assert.equal(scrollCalls, 1);
+
+  // Send completes (sending -> null) while scrolled up -> no scroll
+  prevSending = { text: "hi" };
+  runEffect("main", 6, null);
+  assert.equal(scrollCalls, 1);
+
+  // User sends a new message (null -> draft) -> scrolls to bottom and re-pins
+  runEffect("main", 6, { text: "new" });
+  assert.equal(scrollCalls, 2);
+  assert.equal(tracker.isPinned(), true);
+
+  // Switch conversation -> scrolls to bottom
+  runEffect("archive-1", 3, null);
+  assert.equal(scrollCalls, 3);
+  assert.equal(tracker.isPinned(), true);
+});

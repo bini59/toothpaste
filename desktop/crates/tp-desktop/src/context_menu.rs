@@ -75,6 +75,8 @@ pub enum TextInputTarget {
     BoardReply,
     BoardOverride,
     BlockedReply,
+    BlockedSteer,
+    BlockedSwitchNote,
     CommandPalette,
     TicketsSearch,
     ProfileUrl,
@@ -121,6 +123,7 @@ pub struct TicketDetailMenuPayload {
     pub ticket_url: String,
     pub project_id: Option<String>,
     pub is_blocked: bool,
+    pub is_active_run: bool,
     pub review_pr: Option<TicketReviewPrInfo>,
 }
 
@@ -221,6 +224,12 @@ pub enum ContextMenuAction {
     RequestDropTicket {
         ticket_gid: String,
         ticket_key: String,
+    },
+    PauseTicket {
+        ticket_gid: String,
+    },
+    ResumeTicket {
+        ticket_gid: String,
     },
     OpenMilestoneDetail {
         parent_gid: String,
@@ -745,6 +754,10 @@ pub struct TicketMenuContext {
     pub can_unskip: bool,
     pub can_drop: bool,
     pub is_blocked: bool,
+    pub is_active_run: bool,
+    pub is_paused: bool,
+    pub can_pause: bool,
+    pub can_resume: bool,
     pub worktree_path: Option<String>,
     pub project_id: Option<String>,
     pub busy: bool,
@@ -797,6 +810,10 @@ impl TicketMenuContext {
             can_unskip: card_ctx.can_unskip,
             can_drop: card_ctx.can_drop,
             is_blocked: card_ctx.is_blocked,
+            is_active_run: card_ctx.is_active_run,
+            is_paused: card_ctx.is_paused,
+            can_pause: card_ctx.can_pause,
+            can_resume: card_ctx.can_resume,
             worktree_path: active_worktree_path(card_ctx.latest_run.as_ref()),
             project_id,
             busy,
@@ -819,6 +836,7 @@ pub fn build_ticket_menu_items(ctx: &TicketMenuContext) -> Vec<ContextMenuItem> 
                 ticket_url: ctx.ticket_url.clone(),
                 project_id: ctx.project_id.clone(),
                 is_blocked: ctx.is_blocked,
+                is_active_run: ctx.is_active_run,
                 review_pr: ctx.review_pr.clone(),
             })),
         ),
@@ -924,6 +942,34 @@ pub fn build_ticket_menu_items(ctx: &TicketMenuContext) -> Vec<ContextMenuItem> 
                 ContextMenuAction::SetTicketSkipped {
                     ticket_gid: ctx.ticket_gid.clone(),
                     skip: true,
+                },
+            )
+            .with_disabled(ctx.busy),
+        );
+    }
+
+    if ctx.can_resume {
+        status_items.push(
+            ContextMenuItem::action(
+                "ctx-ticket-resume",
+                "이어서 실행",
+                Some(ContextMenuIcon::Unskip),
+                ContextMenuAction::ResumeTicket {
+                    ticket_gid: ctx.ticket_gid.clone(),
+                },
+            )
+            .with_disabled(ctx.busy),
+        );
+    }
+
+    if ctx.can_pause {
+        status_items.push(
+            ContextMenuItem::action(
+                "ctx-ticket-pause",
+                "일시정지",
+                Some(ContextMenuIcon::Detail),
+                ContextMenuAction::PauseTicket {
+                    ticket_gid: ctx.ticket_gid.clone(),
                 },
             )
             .with_disabled(ctx.busy),
@@ -1938,6 +1984,7 @@ mod tests {
             worktree_path: Some("/tmp/worktrees/app/638".to_string()),
             project_id: Some("proj-app".to_string()),
             busy: false,
+            ..Default::default()
         };
         let items = build_ticket_menu_items(&reviewed);
         assert_eq!(
@@ -2011,6 +2058,7 @@ mod tests {
             worktree_path: None,
             project_id: None,
             busy: false,
+            ..Default::default()
         };
         let queued_items = build_ticket_menu_items(&queued);
         assert_eq!(
@@ -2075,6 +2123,52 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(active_worktree_path(Some(&abandoned_run)), None);
+    }
+
+    #[test]
+    fn ticket_menu_builder_includes_pause_resume_and_active_detail() {
+        let active = TicketMenuContext {
+            ticket_gid: "g-active".to_string(),
+            ticket_key: "TP-699".to_string(),
+            ticket_name: "Active run".to_string(),
+            stage: "in_progress".to_string(),
+            is_active_run: true,
+            can_pause: true,
+            can_drop: true,
+            ..Default::default()
+        };
+        let active_items = build_ticket_menu_items(&active);
+        let (pause_disabled, _, pause_action) = find_action(&active_items, "일시정지").unwrap();
+        assert!(!pause_disabled);
+        assert!(matches!(
+            pause_action,
+            ContextMenuAction::PauseTicket { ticket_gid } if ticket_gid == "g-active"
+        ));
+        let (_, _, detail_action) = find_action(&active_items, "상세 열기").unwrap();
+        assert!(matches!(
+            detail_action,
+            ContextMenuAction::OpenTicketDetail(payload)
+                if payload.is_active_run && payload.ticket_gid == "g-active"
+        ));
+
+        let paused = TicketMenuContext {
+            ticket_gid: "g-paused".to_string(),
+            ticket_key: "TP-700".to_string(),
+            stage: "blocked".to_string(),
+            is_blocked: true,
+            is_paused: true,
+            can_resume: true,
+            busy: true,
+            ..Default::default()
+        };
+        let paused_items = build_ticket_menu_items(&paused);
+        let (resume_disabled, _, resume_action) =
+            find_action(&paused_items, "이어서 실행").unwrap();
+        assert!(resume_disabled);
+        assert!(matches!(
+            resume_action,
+            ContextMenuAction::ResumeTicket { ticket_gid } if ticket_gid == "g-paused"
+        ));
     }
 
     #[test]
