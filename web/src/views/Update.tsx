@@ -30,6 +30,7 @@ export function Update({ onDone }: { onDone: () => void }) {
   const [checking, setChecking] = useState(false);
   const [starting, setStarting] = useState(false);
   const [job, setJob] = useState<string | null>(null);
+  const [dockerDone, setDockerDone] = useState(false);
   const dockerUpdate = info?.docker_update;
   const dockerRunning = !!job || ["queued", "pulling", "switching"].includes(dockerUpdate?.state ?? "");
 
@@ -65,6 +66,7 @@ export function Update({ onDone }: { onDone: () => void }) {
         setInfo(d);
         const state = d.docker_update?.state;
         if (state === "done" || state === "failed") {
+          if (state === "done") setDockerDone(true);
           setJob(null);
           void invalidateConfigQueries(queryClient, { state: true });
           onDone();
@@ -80,7 +82,7 @@ export function Update({ onDone }: { onDone: () => void }) {
   }, [dockerRunning, job, onDone, queryClient, setInfo]);
 
   const start = () => {
-    setActionErr(""); setLines([]); setResult(""); setStarting(true);
+    setActionErr(""); setLines([]); setResult(""); setDockerDone(false); setStarting(true);
     postJson<{ since?: number; job?: { id: string; tag: string } }>("/api/update", {}).then((r) => {
       if (r.job) {
         const started = r.job;
@@ -93,7 +95,7 @@ export function Update({ onDone }: { onDone: () => void }) {
   };
 
   const check = () => {
-    setActionErr(""); setSince(null); setResult(""); setLines([]); setChecking(true);
+    setActionErr(""); setSince(null); setResult(""); setDockerDone(false); setLines([]); setChecking(true);
     postJson<UpdateInfo>("/api/update/check", {}).then((d) => {
       setInfo(d);
       void invalidateConfigQueries(queryClient, { state: true });
@@ -114,6 +116,9 @@ export function Update({ onDone }: { onDone: () => void }) {
   );
   const running = starting || dockerRunning || (since != null && !result);
   const hasNew = info.available;
+  const staleDockerDone = dockerUpdate?.state === "done" && !dockerDone;
+  const showDockerMessage = !!dockerUpdate?.message && !staleDockerDone;
+  const showReload = result === "ok" || (dockerUpdate?.state === "done" && dockerDone);
   return (
     <div className="flex max-w-3xl flex-col gap-4">
       <Card className="p-5">
@@ -134,9 +139,9 @@ export function Update({ onDone }: { onDone: () => void }) {
           <p className="mt-3 text-sm text-danger-700">업데이트하지 못했어요: {lines.at(-1) ?? "update.log에 기록이 없어요"}</p>
         )}
         {err && <p className="mt-3 text-sm text-danger-700">{err}</p>}
-        {dockerUpdate?.message && (
-          <p role="status" className={dockerUpdate.state === "failed" ? "mt-3 text-sm text-danger-700" : "mt-3 text-sm text-text-main"}>
-            {dockerUpdate.message}
+        {showDockerMessage && (
+          <p role="status" className={dockerUpdate?.state === "failed" ? "mt-3 text-sm text-danger-700" : "mt-3 text-sm text-text-main"}>
+            {dockerUpdate?.message}
           </p>
         )}
         {hasNew && !result && (
@@ -149,7 +154,7 @@ export function Update({ onDone }: { onDone: () => void }) {
             ? <p className="mt-3 text-sm text-warning-700">업데이트할 수 없어요: {info.blocked}</p>
             : <Button className="mt-3" onClick={start} loading={running}>업데이트</Button>
         )}
-        {(result === "ok" || dockerUpdate?.state === "done") && <Button className="mt-3" variant="secondary" onClick={() => location.reload()}>새로고침</Button>}
+        {showReload && <Button className="mt-3" variant="secondary" onClick={() => location.reload()}>새로고침</Button>}
       </Card>
       {lines.length > 0 && (
         <Card className="p-5">

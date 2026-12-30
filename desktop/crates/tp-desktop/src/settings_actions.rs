@@ -2174,6 +2174,7 @@ impl DesktopShell {
                         .and_then(|d| d.state.as_deref())
                         .unwrap_or("");
                     let finished = st == "done" || st == "failed";
+                    let done_state = st.to_string();
                     let info_clone = info.clone();
                     let pid = profile_id.clone();
                     let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(Box::new(move |this, cx| {
@@ -2183,6 +2184,11 @@ impl DesktopShell {
                         this.global_settings_state.server_update = Some(info_clone);
                         if finished {
                             this.global_settings_state.server_update_job_id = None;
+                            this.global_settings_state.server_update_result = Some(if done_state == "done" {
+                                "ok".to_string()
+                            } else {
+                                "fail".to_string()
+                            });
                             this.refresh_board_state(cx);
                         }
                         cx.notify();
