@@ -593,3 +593,70 @@ async fn tp_client_lan_me_handles_docker_200_null_login_contract() {
     let outcome = client.lan_me().await.expect("lan_me");
     assert_eq!(outcome, LanMeOutcome::Unauthenticated);
 }
+
+#[test]
+fn gardener_overview_contract_handles_float_observed_days_and_nullables() {
+    let payload = serde_json::json!({
+        "global_enabled": true,
+        "repos": [{
+            "repo": "example/demo-app",
+            "eligible": true,
+            "open_gardener_tickets": [{
+                "gid": "gh:example/demo-app#1",
+                "key": null,
+                "name": null,
+                "url": null,
+                "stage": "in-progress"
+            }],
+            "open_gardener_prs": [{
+                "url": "https://github.com/example/demo-app/pull/10",
+                "number": null,
+                "title": null,
+                "ticket_gid": null
+            }]
+        }],
+        "recurrence": {
+            "window_days": 30,
+            "tickets": [
+                {
+                    "proposal_id": null,
+                    "repo": "example/demo-app",
+                    "title": "Auto-ticketed check",
+                    "category": "dead-code",
+                    "observed_after_days": 3.2,
+                    "window_days": 30,
+                    "status": "observing"
+                },
+                {
+                    "proposal_id": 12,
+                    "repo": "example/demo-app",
+                    "title": "Approved proposal",
+                    "category": "boundary",
+                    "observed_after_days": 30.0,
+                    "window_days": 30,
+                    "status": "no_recurrence"
+                }
+            ]
+        }
+    });
+    let overview: tp_core::GardenerOverviewResponse =
+        serde_json::from_value(payload).expect("GardenerOverviewResponse contract");
+    let rec = overview.recurrence.expect("recurrence");
+    assert_eq!(rec.tickets[0].proposal_id, None);
+    assert_eq!(rec.tickets[0].observed_after_days, 3.2);
+    assert_eq!(rec.tickets[1].proposal_id, Some(12));
+    assert_eq!(rec.tickets[1].observed_after_days, 30.0);
+    assert_eq!(overview.repos[0].open_gardener_tickets[0].key, "");
+    assert_eq!(overview.repos[0].open_gardener_tickets[0].name, "");
+    assert_eq!(overview.repos[0].open_gardener_prs[0].number, 0);
+
+    let ref_payload = serde_json::json!({
+        "key": "DEMO-1",
+        "gid": "gh:example/demo-app#1",
+        "url": null,
+        "source": "github"
+    });
+    let ticket_ref: tp_core::GardenerTicketRef =
+        serde_json::from_value(ref_payload).expect("GardenerTicketRef contract");
+    assert_eq!(ticket_ref.url, "");
+}

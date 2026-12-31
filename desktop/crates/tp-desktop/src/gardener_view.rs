@@ -2,8 +2,8 @@ use crate::board_view::tone_to_pill;
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
-    PillTone, format_relative_time, pill_badge, server_color_badge, text_badge_size,
-    text_secondary_size, toggle_switch, toggle_switch_disabled,
+    PendingInputSync, PillTone, format_relative_time, pill_badge, server_color_badge,
+    text_badge_size, text_secondary_size, toggle_switch, toggle_switch_disabled,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -17,11 +17,13 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, rems,
 };
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 use tp_core::{
     FINDING_CATEGORIES, GardenMode, GardenerFindingsResponse, GardenerOverviewResponse,
     GardenerProposalStatus, GardenerRun, GardenerRunLogResponse, GardenerRunStatus,
     ReviewFindingStatus, ServerProfile, finding_category_label, format_duration_korean,
-    format_gardener_target, format_pr_label, format_recurrence_change, format_recurrence_rate,
+    format_gardener_target, format_observed_days, format_pr_label, format_recurrence_change,
+    format_recurrence_rate,
     summarize_recurrence,
 };
 
@@ -107,6 +109,8 @@ pub struct GardenerViewState {
     pub run_log_loading: bool,
     pub run_log_error: Option<String>,
 
+    pub overview_retry_after: Option<Instant>,
+    pub dismiss_input_sync: PendingInputSync,
     // Findings
     pub finding_status_filter: FindingFilter,
     pub finding_category_filter: String,
@@ -126,6 +130,30 @@ impl GardenerViewState {
             .as_ref()
             .map(|o| o.pending_proposals_count)
             .unwrap_or(0)
+    }
+
+    pub fn has_running(&self) -> bool {
+        self.overview
+            .as_ref()
+            .is_some_and(|ov| ov.repos.iter().any(|r| r.running_run.is_some()))
+            || self
+                .runs
+                .iter()
+                .any(|r| r.status == GardenerRunStatus::Running)
+            || self
+                .run_log
+                .as_ref()
+                .is_some_and(|log| log.run.status == GardenerRunStatus::Running)
+    }
+
+    pub fn should_auto_fetch_overview(&self, now: Instant) -> bool {
+        if self.overview.is_some() || self.overview_loading {
+            return false;
+        }
+        if self.overview_error.is_none() {
+            return true;
+        }
+        self.overview_retry_after.is_some_and(|at| now >= at)
     }
 }
 
@@ -1580,7 +1608,11 @@ fn render_recurrence_section(shell: &DesktopShell, palette: &TpPalette) -> AnyEl
         let key_label = item
             .ticket_key
             .clone()
-            .unwrap_or_else(|| format!("제안 #{}", item.proposal_id));
+            .unwrap_or_else(|| {
+                item.proposal_id
+                    .map(|id| format!("제안 #{id}"))
+                    .unwrap_or_else(|| "자동 티켓".to_string())
+            });
         rows = rows.child(
             h_flex()
                 .justify_between()
@@ -1623,8 +1655,9 @@ fn render_recurrence_section(shell: &DesktopShell, palette: &TpPalette) -> AnyEl
                                 .child(item.repo.clone())
                                 .child(finding_category_label(&item.category).to_string())
                                 .child(format!(
-                                    "관찰 {}일/{}일",
-                                    item.observed_after_days, item.window_days
+                                    "관찰 {}/{}일",
+                                    format_observed_days(item.observed_after_days),
+                                    item.window_days
                                 )),
                         ),
                 )
@@ -2304,4 +2337,76 @@ fn render_gardener_findings(
     }
 
     root.child(list).into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tp_core::GardenerRepoStatus;
+
+    #[test]
+    fn has_running_checks_overview_runs_and_open_run_log() {
+        let mut st = GardenerViewState::default();
+        assert!(!st.has_running());
+
+        // 1. overview running_run
+        st.overview = Some(GardenerOverviewResponse {
+            repos: vec![GardenerRepoStatus {
+                repo: "acme/app".to_string(),
+                running_run: Some(GardenerRun {
+                    id: 1,
+                    status: GardenerRunStatus::Running,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(st.has_running());
+
+        // 2. runs list contains Running
+        st.overview = None;
+        st.runs = vec![GardenerRun {
+            id: 2,
+            status: GardenerRunStatus::Running,
+            ..Default::default()
+        }];
+        assert!(st.has_running());
+
+        // 3. open run_log is Running
+        st.runs.clear();
+        st.run_log = Some(GardenerRunLogResponse {
+            run: GardenerRun {
+                id: 3,
+                status: GardenerRunStatus::Running,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(st.has_running());
+
+        // Completed run_log stops polling
+        st.run_log.as_mut().unwrap().run.status = GardenerRunStatus::Noop;
+        assert!(!st.has_running());
+    }
+
+    #[test]
+    fn should_auto_fetch_overview_recovers_after_error_cooldown() {
+        let now = Instant::now();
+        let mut st = GardenerViewState::default();
+        assert!(st.should_auto_fetch_overview(now));
+
+        st.overview_loading = true;
+        assert!(!st.should_auto_fetch_overview(now));
+
+        st.overview_loading = false;
+        st.overview_error = Some("network timeout".to_string());
+        st.overview_retry_after = Some(now + Duration::from_secs(15));
+        assert!(!st.should_auto_fetch_overview(now));
+        assert!(st.should_auto_fetch_overview(now + Duration::from_secs(16)));
+
+        st.overview = Some(GardenerOverviewResponse::default());
+        assert!(!st.should_auto_fetch_overview(now + Duration::from_secs(30)));
+    }
 }

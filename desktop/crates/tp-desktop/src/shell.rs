@@ -967,6 +967,9 @@ pub(crate) enum ShellAsyncEvent {
         run_id: i64,
         result: Result<GardenerRunLogResponse, String>,
     },
+    GardenerPollTick {
+        profile_id: String,
+    },
     GardenerFindingsLoaded {
         profile_id: String,
         repo: String,
@@ -1153,6 +1156,7 @@ pub struct DesktopShell {
     dev_poll_abort: Option<tokio::task::AbortHandle>,
     run_stream_abort: Option<tokio::task::AbortHandle>,
     run_activity_poll_abort: Option<tokio::task::AbortHandle>,
+    gardener_poll_abort: Option<tokio::task::AbortHandle>,
 
     pub(crate) dashboard_state: Option<DashboardState>,
     active_stream_connected: bool,
@@ -1258,6 +1262,9 @@ impl Drop for DesktopShell {
             handle.abort();
         }
         if let Some(handle) = self.run_activity_poll_abort.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.gardener_poll_abort.take() {
             handle.abort();
         }
         let hub = self.inbox_hub.clone();
@@ -1987,6 +1994,7 @@ impl DesktopShell {
             dev_poll_abort: None,
             run_stream_abort: None,
             run_activity_poll_abort: None,
+            gardener_poll_abort: None,
             dashboard_state: None,
             active_stream_connected: false,
             active_status_error: None,
@@ -2318,9 +2326,9 @@ impl DesktopShell {
                         {
                             self.load_agent_usage(cx);
                         }
-                        if self.gardener_state.overview.is_none()
-                            && !self.gardener_state.overview_loading
-                            && self.gardener_state.overview_error.is_none()
+                        if self
+                            .gardener_state
+                            .should_auto_fetch_overview(std::time::Instant::now())
                         {
                             self.fetch_gardener_overview_data(cx);
                         }
@@ -4502,11 +4510,15 @@ impl DesktopShell {
                     Ok(ov) => {
                         self.gardener_state.overview = Some(ov);
                         self.gardener_state.overview_error = None;
+                        self.gardener_state.overview_retry_after = None;
                     }
                     Err(err) => {
                         self.gardener_state.overview_error = Some(err);
+                        self.gardener_state.overview_retry_after =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(15));
                     }
                 }
+                self.sync_gardener_poll();
                 cx.notify();
             }
             ShellAsyncEvent::GardenerRunsLoaded {
@@ -4532,6 +4544,7 @@ impl DesktopShell {
                         self.gardener_state.runs_error = Some(err);
                     }
                 }
+                self.sync_gardener_poll();
                 cx.notify();
             }
             ShellAsyncEvent::GardenerRunLogLoaded {
@@ -4554,7 +4567,28 @@ impl DesktopShell {
                         }
                     }
                 }
+                self.sync_gardener_poll();
                 cx.notify();
+            }
+            ShellAsyncEvent::GardenerPollTick { profile_id } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                if !matches!(self.route, NavRoute::Gardener) || !self.gardener_state.has_running() {
+                    self.sync_gardener_poll();
+                    return;
+                }
+                if !self.gardener_state.overview_loading {
+                    self.fetch_gardener_overview_data(cx);
+                }
+                if !self.gardener_state.runs_loading {
+                    self.fetch_gardener_runs_list(cx);
+                }
+                if let Some(run_id) = self.gardener_state.selected_run_log_id
+                    && !self.gardener_state.run_log_loading
+                {
+                    self.open_gardener_run_log(run_id, cx);
+                }
             }
             ShellAsyncEvent::GardenerFindingsLoaded {
                 profile_id,
@@ -4745,10 +4779,11 @@ impl DesktopShell {
                     return;
                 }
                 self.gardener_state.busy_proposal_id = None;
-                self.gardener_state.dismiss_open_id = None;
-                self.gardener_state.dismiss_wontfix = false;
                 match result {
                     Ok(resp) => {
+                        self.gardener_state.dismiss_open_id = None;
+                        self.gardener_state.dismiss_wontfix = false;
+                        self.gardener_state.dismiss_input_sync.mark_pending();
                         self.gardener_state.proposal_errors.remove(&proposal_id);
                         let wf = resp.wontfix_finding_ids.len();
                         let msg = if wf > 0 {
@@ -5437,6 +5472,9 @@ impl DesktopShell {
         if let Some(handle) = self.run_activity_poll_abort.take() {
             handle.abort();
         }
+        if let Some(handle) = self.gardener_poll_abort.take() {
+            handle.abort();
+        }
         self.active_session.invalidate();
         let input = profile_id.and_then(|id| {
             self.cached_profile_inputs
@@ -5975,6 +6013,7 @@ impl DesktopShell {
         self.sync_dev_server_poll();
         self.sync_office_animation();
         self.sync_run_activity_poll();
+        self.sync_gardener_poll();
         self.sync_blocked_run_stream(cx);
         self.run_route_entry_load(entry_load, cx);
         self.sync_app_menus(cx);
@@ -6136,6 +6175,38 @@ impl DesktopShell {
             }
         });
         self.run_activity_poll_abort = Some(handle.abort_handle());
+    }
+
+    fn sync_gardener_poll(&mut self) {
+        let needs_poll =
+            matches!(self.route, NavRoute::Gardener) && self.gardener_state.has_running();
+        if !needs_poll {
+            if let Some(handle) = self.gardener_poll_abort.take() {
+                handle.abort();
+            }
+            return;
+        }
+        if self.gardener_poll_abort.is_some() {
+            return;
+        }
+        let Some(profile_id) = self.active_profile_id.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let handle = self.runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                if tx
+                    .send(ShellAsyncEvent::GardenerPollTick {
+                        profile_id: profile_id.clone(),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.gardener_poll_abort = Some(handle.abort_handle());
     }
 
     pub(crate) fn abort_blocked_run_stream(&mut self) {
@@ -13290,7 +13361,7 @@ impl DesktopShell {
         proposal_id: i64,
         reason: String,
         mark_findings_wontfix: bool,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Ok((profile_id, client)) = self.active_client() else {
@@ -13298,8 +13369,6 @@ impl DesktopShell {
         };
         self.gardener_state.busy_proposal_id = Some(proposal_id);
         self.gardener_state.proposal_errors.remove(&proposal_id);
-        self.gardener_dismiss_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let result = client
@@ -14040,6 +14109,10 @@ impl DesktopShell {
         }
         if self.monitoring_state.mark_input_sync.take_pending() {
             self.monitoring_mark_label_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if self.gardener_state.dismiss_input_sync.take_pending() {
+            self.gardener_dismiss_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         if self.chat_state.search_input_sync.take_pending() {
