@@ -15,7 +15,7 @@ use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
     div, prelude::FluentBuilder as _, rems,
 };
-use tp_core::{DEFAULT_OWNER_NAME, ServerProfile};
+use tp_core::{DEFAULT_OWNER_NAME, ServerProfile, ServerUpdateInfo};
 
 pub fn render_start_view(
     shell: &DesktopShell,
@@ -212,6 +212,84 @@ pub fn render_start_view(
         .into_any_element()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServerUpdateDisplayState {
+    docker_state: String,
+    docker_running: bool,
+    running: bool,
+    done_ok: bool,
+    show_check_now: bool,
+    show_docker_message: bool,
+    show_action_section: bool,
+    show_release_notes: bool,
+    heading: String,
+    badge_label: &'static str,
+}
+
+fn compute_server_update_display_state(
+    info: &ServerUpdateInfo,
+    server_update_job_id: Option<&str>,
+    server_update_starting: bool,
+    server_update_since: Option<u64>,
+    server_update_result: Option<&str>,
+) -> ServerUpdateDisplayState {
+    let docker_state = info
+        .docker_update
+        .as_ref()
+        .and_then(|d| d.state.as_deref())
+        .unwrap_or("")
+        .to_string();
+    let docker_running = server_update_job_id.is_some()
+        || matches!(docker_state.as_str(), "queued" | "pulling" | "switching");
+    let running = server_update_starting
+        || docker_running
+        || (server_update_since.is_some() && server_update_result.is_none());
+    let done_ok = server_update_result == Some("ok");
+    let heading = if done_ok {
+        "서버 업데이트를 완료했어요".to_string()
+    } else if info.available {
+        format!(
+            "{} → {}",
+            info.current,
+            info.latest.as_deref().unwrap_or("새 버전")
+        )
+    } else {
+        "서버가 최신 버전이에요".to_string()
+    };
+    let badge_label = if done_ok {
+        "완료"
+    } else if running {
+        "진행 중"
+    } else if info.available {
+        "새 버전"
+    } else {
+        "최신"
+    };
+    let has_docker_message = info
+        .docker_update
+        .as_ref()
+        .and_then(|d| d.message.as_deref())
+        .is_some_and(|m| !m.is_empty());
+    let stale_docker_done = docker_state == "done" && !done_ok;
+    let show_docker_message = has_docker_message && !stale_docker_done;
+    let show_check_now = !running;
+    let show_action_section = info.available && !done_ok;
+    let show_release_notes = info.available && !info.notes.is_empty() && !done_ok;
+
+    ServerUpdateDisplayState {
+        docker_state,
+        docker_running,
+        running,
+        done_ok,
+        show_check_now,
+        show_docker_message,
+        show_action_section,
+        show_release_notes,
+        heading,
+        badge_label,
+    }
+}
+
 pub fn render_server_update_card(
     shell: &DesktopShell,
     theme: &TpTheme,
@@ -254,29 +332,18 @@ pub fn render_server_update_card(
             .into_any_element();
     };
 
-    let docker_state = info
-        .docker_update
-        .as_ref()
-        .and_then(|d| d.state.as_deref())
-        .unwrap_or("");
-    let docker_running = st.server_update_job_id.is_some()
-        || matches!(docker_state, "queued" | "pulling" | "switching");
-    let running = st.server_update_starting
-        || docker_running
-        || (st.server_update_since.is_some() && st.server_update_result.is_none());
-    let done_ok = st.server_update_result.as_deref() == Some("ok") || docker_state == "done";
-
-    let heading = if done_ok {
-        "서버 업데이트를 완료했어요".to_string()
-    } else if info.available {
-        format!(
-            "{} → {}",
-            info.current,
-            info.latest.as_deref().unwrap_or("새 버전")
-        )
-    } else {
-        "서버가 최신 버전이에요".to_string()
-    };
+    let view_state = compute_server_update_display_state(
+        info,
+        st.server_update_job_id.as_deref(),
+        st.server_update_starting,
+        st.server_update_since,
+        st.server_update_result.as_deref(),
+    );
+    let docker_state = view_state.docker_state.as_str();
+    let docker_running = view_state.docker_running;
+    let running = view_state.running;
+    let done_ok = view_state.done_ok;
+    let heading = view_state.heading;
 
     let checked_text = info
         .checked_at
@@ -309,15 +376,7 @@ pub fn render_server_update_card(
                                 .child(heading),
                         )
                         .child(pill_badge(
-                            if done_ok {
-                                "완료"
-                            } else if running {
-                                "진행 중"
-                            } else if info.available {
-                                "새 버전"
-                            } else {
-                                "최신"
-                            },
+                            view_state.badge_label,
                             if done_ok {
                                 PillTone::Success
                             } else if running || info.available {
@@ -329,7 +388,7 @@ pub fn render_server_update_card(
                             None,
                         )),
                 )
-                .when(!running && !done_ok, |row| {
+                .when(view_state.show_check_now, |row| {
                     row.child(
                         Button::new("srv-upd-check-now")
                             .secondary()
@@ -362,7 +421,8 @@ pub fn render_server_update_card(
         );
     }
 
-    if let Some(du) = &info.docker_update
+    if view_state.show_docker_message
+        && let Some(du) = &info.docker_update
         && let Some(msg) = &du.message
         && !msg.is_empty()
     {
@@ -378,7 +438,7 @@ pub fn render_server_update_card(
         );
     }
 
-    if info.available && !done_ok {
+    if view_state.show_action_section {
         if let Some(cmd) = &info.command {
             card = card.child(
                 v_flex()
@@ -453,7 +513,7 @@ pub fn render_server_update_card(
         );
     }
 
-    if info.available && !info.notes.is_empty() && !done_ok {
+    if view_state.show_release_notes {
         card = card.child(
             v_flex()
                 .gap_2()
@@ -520,4 +580,92 @@ pub fn render_server_update_view(
                 .child(render_server_update_card(shell, theme, cx)),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tp_core::{DockerUpdateState, UpdateReleaseNote};
+
+    fn sample_info(available: bool, docker_state: Option<&str>, docker_message: Option<&str>) -> ServerUpdateInfo {
+        ServerUpdateInfo {
+            current: "v0.15.0".to_string(),
+            latest: Some("v0.16.0".to_string()),
+            checked_at: None,
+            blocked: None,
+            available,
+            command: None,
+            notes: vec![UpdateReleaseNote {
+                tag: "v0.16.0".to_string(),
+                items: vec!["fix bug".to_string()],
+            }],
+            log: None,
+            docker_update: docker_state.map(|s| DockerUpdateState {
+                id: Some("job-prev".to_string()),
+                tag: Some("v0.15.0".to_string()),
+                state: Some(s.to_string()),
+                message: docker_message.map(str::to_string),
+            }),
+        }
+    }
+
+    #[test]
+    fn stale_docker_done_with_new_release_shows_update_ui() {
+        let info = sample_info(true, Some("done"), Some("v0.15.0 업데이트를 완료했어요"));
+        let state = compute_server_update_display_state(&info, None, false, None, None);
+        assert!(!state.done_ok);
+        assert!(!state.running);
+        assert_eq!(state.heading, "v0.15.0 → v0.16.0");
+        assert_eq!(state.badge_label, "새 버전");
+        assert!(state.show_check_now);
+        assert!(!state.show_docker_message);
+        assert!(state.show_action_section);
+        assert!(state.show_release_notes);
+    }
+
+    #[test]
+    fn stale_docker_done_when_up_to_date_keeps_check_now_visible() {
+        let info = sample_info(false, Some("done"), Some("v0.15.0 업데이트를 완료했어요"));
+        let state = compute_server_update_display_state(&info, None, false, None, None);
+        assert!(!state.done_ok);
+        assert!(!state.running);
+        assert_eq!(state.heading, "서버가 최신 버전이에요");
+        assert_eq!(state.badge_label, "최신");
+        assert!(state.show_check_now);
+        assert!(!state.show_docker_message);
+        assert!(!state.show_action_section);
+        assert!(!state.show_release_notes);
+    }
+
+    #[test]
+    fn session_docker_done_shows_completed_state() {
+        let info = sample_info(false, Some("done"), Some("v0.16.0 업데이트를 완료했어요"));
+        let state = compute_server_update_display_state(&info, None, false, None, Some("ok"));
+        assert!(state.done_ok);
+        assert!(!state.running);
+        assert_eq!(state.heading, "서버 업데이트를 완료했어요");
+        assert_eq!(state.badge_label, "완료");
+        assert!(state.show_check_now);
+        assert!(state.show_docker_message);
+        assert!(!state.show_action_section);
+        assert!(!state.show_release_notes);
+    }
+
+    #[test]
+    fn docker_failed_and_running_states_keep_expected_controls() {
+        let failed_info = sample_info(true, Some("failed"), Some("이미지를 받지 못했어요"));
+        let failed = compute_server_update_display_state(&failed_info, None, false, None, Some("fail"));
+        assert!(!failed.done_ok);
+        assert!(!failed.running);
+        assert!(failed.show_check_now);
+        assert!(failed.show_docker_message);
+        assert!(failed.show_action_section);
+
+        let running_info = sample_info(true, Some("pulling"), Some("v0.16.0 이미지를 받는 중이에요"));
+        let running = compute_server_update_display_state(&running_info, Some("job-new"), false, None, None);
+        assert!(running.running);
+        assert!(running.docker_running);
+        assert!(!running.show_check_now);
+        assert!(running.show_docker_message);
+    }
 }

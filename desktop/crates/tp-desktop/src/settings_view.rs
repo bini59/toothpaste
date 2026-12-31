@@ -2,8 +2,9 @@ use crate::shell::{DesktopShell, display_app_version};
 use crate::start_update_view::render_server_update_card;
 use crate::theme::{ThemePreference, TpPalette, TpTheme, palette_from_theme};
 use crate::ui::{
-    PillTone, SegmentedOption, format_relative_time, pill_badge, segmented_control,
-    server_color_badge, text_secondary_size, toggle_switch, toggle_switch_disabled,
+    AgentPriorityTier, PillTone, SegmentedOption, agent_priority_chips, code_expiry_bar,
+    copy_command_chip, format_relative_time, help_tooltip_badge, pill_badge, segmented_control,
+    server_color_badge, text_secondary_size, toggle_switch, toggle_switch_disabled, unit_input_row,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -598,6 +599,7 @@ pub struct GlobalSettingsState {
     pub agent_models_loading: bool,
     pub active_login_tool: Option<String>,
     pub login_state: Option<AgentLoginState>,
+    pub login_started_at: Option<std::time::Instant>,
     pub login_secret_kind: Option<String>,
     pub login_busy: bool,
     pub login_error: Option<String>,
@@ -632,6 +634,7 @@ pub struct GlobalSettingsState {
     // GitHub / Asana / Notion
     pub github: Option<GitHubStatus>,
     pub github_device: Option<GitHubDevice>,
+    pub github_device_started_at: Option<std::time::Instant>,
     pub github_busy: bool,
     pub github_error: Option<String>,
 
@@ -703,6 +706,7 @@ impl GlobalSettingsState {
             agent_models_loading: false,
             active_login_tool: None,
             login_state: None,
+            login_started_at: None,
             login_secret_kind: None,
             login_busy: false,
             login_error: None,
@@ -731,6 +735,7 @@ impl GlobalSettingsState {
             mcp_notice: None,
             github: None,
             github_device: None,
+            github_device_started_at: None,
             github_busy: false,
             github_error: None,
             asana: None,
@@ -789,6 +794,7 @@ impl GlobalSettingsState {
         self.agent_models_loading = false;
         self.active_login_tool = None;
         self.login_state = None;
+        self.login_started_at = None;
         self.login_secret_kind = None;
         self.login_error = None;
         self.fallback_clear_busy = None;
@@ -802,6 +808,7 @@ impl GlobalSettingsState {
         self.mcp_editor_action = None;
         self.github = None;
         self.github_device = None;
+        self.github_device_started_at = None;
         self.github_error = None;
         self.asana = None;
         self.asana_replacing = false;
@@ -910,6 +917,16 @@ pub fn setting_row(
     control: AnyElement,
     palette: &TpPalette,
 ) -> gpui_kit::Div {
+    setting_row_with_tip(label, desc, None, control, palette)
+}
+
+pub fn setting_row_with_tip(
+    label: impl Into<String>,
+    desc: Option<String>,
+    tip: Option<(&'static str, &'static str)>,
+    control: AnyElement,
+    palette: &TpPalette,
+) -> gpui_kit::Div {
     let label_str = label.into();
     h_flex()
         .w_full()
@@ -925,11 +942,19 @@ pub fn setting_row(
                 .flex_shrink_0()
                 .gap_0p5()
                 .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(palette.text_main)
-                        .child(label_str),
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child(label_str),
+                        )
+                        .when_some(tip, |row, (tip_id, tip_text)| {
+                            row.child(help_tooltip_badge(tip_id, tip_text, palette))
+                        }),
                 )
                 .when_some(desc, |col, d| {
                     col.child(
@@ -1190,10 +1215,7 @@ pub fn render_agent_accounts_card(
     let st = &shell.global_settings_state;
     let mut card = section_card(
         "활성 계정",
-        Some(
-            "서버의 Claude, Codex, Antigravity 계정을 확인하고 로그인해요. 하나만 연결해도 티켓 작업을 시작할 수 있어요."
-                .to_string(),
-        ),
+        Some("Claude · Codex · Antigravity CLI 연결 상태".to_string()),
         Some(
             Button::new("settings-accounts-refresh")
                 .secondary()
@@ -1238,35 +1260,60 @@ pub fn render_agent_accounts_card(
                 ("설치 안 됨", PillTone::Danger)
             };
             let is_active_login = st.active_login_tool.as_deref() == Some(tool.as_str());
-            let mut body = v_flex().gap_2().child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .flex_wrap()
-                    .child(pill_badge(badge_label, badge_tone, palette, None))
-                    .when_some(t.method.clone(), |row, m| {
-                        let m_label = match m.as_str() {
-                            "cli" => "CLI 로그인",
-                            "oauth_token" => "tp 토큰",
-                            "api_key" => "API 키",
-                            other => other,
+            let cli_ok = t.method.as_deref() == Some("cli");
+            let mut status_row = h_flex()
+                .gap_1p5()
+                .items_center()
+                .flex_wrap()
+                .child(pill_badge(badge_label, badge_tone, palette, None));
+
+            if let Some(m) = t.method.as_deref() {
+                if tool == "claude" && cli_ok {
+                    status_row = status_row.child(pill_badge(
+                        "CLI 로그인 우선",
+                        PillTone::Info,
+                        palette,
+                        None,
+                    ));
+                    if let Some(saved_kind) = t.saved.as_deref() {
+                        let unused_label = if saved_kind == "api_key" {
+                            "API 키 미사용"
+                        } else {
+                            "tp 토큰 미사용"
                         };
-                        row.child(
-                            div()
-                                .text_size(text_secondary_size())
-                                .text_color(palette.text_muted)
-                                .child(m_label.to_string()),
-                        )
-                    })
-                    .when(!t.account.is_empty(), |row| {
-                        row.child(
-                            div()
-                                .text_size(text_secondary_size())
-                                .text_color(palette.text_main)
-                                .child(t.account.join(" · ")),
-                        )
-                    }),
-            );
+                        status_row = status_row.child(pill_badge(
+                            unused_label,
+                            PillTone::Neutral,
+                            palette,
+                            None,
+                        ));
+                    }
+                } else if tool == "agy" && cli_ok {
+                    status_row = status_row.child(pill_badge("OAuth", PillTone::Info, palette, None));
+                } else if tool == "agy" && m == "api_key" && t.saved.is_none() {
+                    status_row = status_row
+                        .child(pill_badge("API 키", PillTone::Info, palette, None))
+                        .child(pill_badge("GEMINI_API_KEY", PillTone::Neutral, palette, None));
+                } else {
+                    let m_label = match m {
+                        "cli" => "CLI 로그인",
+                        "oauth_token" => "OAuth",
+                        "api_key" => "API 키",
+                        other => other,
+                    };
+                    status_row = status_row.child(pill_badge(m_label, PillTone::Info, palette, None));
+                }
+            }
+            if !t.account.is_empty() {
+                status_row = status_row.child(
+                    div()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.text_main)
+                        .child(t.account.join(" · ")),
+                );
+            }
+
+            let mut body = v_flex().gap_2().child(status_row);
 
             if t.installed && acc.admin {
                 let can_logout = if tool == "codex" {
@@ -1327,6 +1374,31 @@ pub fn render_agent_accounts_card(
                             );
                         }
                     }
+                    if tool == "agy" && cli_ok {
+                        btns = btns.child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child("로그아웃:"),
+                                )
+                                .child(copy_command_chip(
+                                    "agent-agy-logout-cmd",
+                                    "agy /logout",
+                                    theme,
+                                )),
+                        );
+                    }
+                    if tool == "agy" && t.method.as_deref() == Some("api_key") && t.saved.is_none() {
+                        btns = btns.child(help_tooltip_badge(
+                            "agent-agy-env-apikey-tip",
+                            "실행 환경의 GEMINI_API_KEY를 사용 중이에요. 해제하려면 agy 설정에서 modelProvider를 지우세요.",
+                            palette,
+                        ));
+                    }
                     body = body.child(btns);
                 } else {
                     if let Some(ls) = &st.login_state {
@@ -1334,6 +1406,11 @@ pub fn render_agent_accounts_card(
                             let url = ls.url.clone().unwrap_or_default();
                             let code_copy = code.clone();
                             let t_cancel = tool.clone();
+                            let total_secs = ls.expires_in.unwrap_or(900).max(1);
+                            let elapsed = st
+                                .login_started_at
+                                .map_or(0, |started| started.elapsed().as_secs());
+                            let remaining_secs = total_secs.saturating_sub(elapsed);
                             body = body.child(
                                 v_flex()
                                     .gap_2()
@@ -1342,12 +1419,6 @@ pub fn render_agent_accounts_card(
                                     .border_color(palette.border)
                                     .bg(palette.grey.s50)
                                     .p_3()
-                                    .child(
-                                        div()
-                                            .text_size(text_secondary_size())
-                                            .text_color(palette.text_main)
-                                            .child("브라우저에서 아래 코드를 입력하면 자동으로 로그인돼요."),
-                                    )
                                     .child(
                                         h_flex()
                                             .gap_2()
@@ -1378,7 +1449,7 @@ pub fn render_agent_accounts_card(
                                                     Button::new(format!("agent-code-open-{tool}"))
                                                         .primary()
                                                         .icon(IconName::ExternalLink)
-                                                        .label("열기")
+                                                        .label("인증 페이지 열기")
                                                         .on_click(move |_, _, cx| {
                                                             cx.open_url(&url);
                                                         }),
@@ -1392,7 +1463,13 @@ pub fn render_agent_accounts_card(
                                                         this.cancel_agent_tool_login(&t_cancel, cx);
                                                     })),
                                             ),
-                                    ),
+                                    )
+                                    .child(code_expiry_bar(
+                                        remaining_secs,
+                                        total_secs,
+                                        palette,
+                                        &theme.typography.mono_family,
+                                    )),
                             );
                         } else if let Some(url) = ls.url.clone() {
                             let t_sub = tool.clone();
@@ -1450,30 +1527,59 @@ pub fn render_agent_accounts_card(
                     } else if let Some(kind) = st.login_secret_kind.clone() {
                         let t_sub = tool.clone();
                         let k_sub = kind.clone();
+                        let is_claude_token = tool == "claude" && kind == "token";
                         body = body.child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(div().flex_1().child(Input::new(&st.inputs.login_secret)))
+                            v_flex()
+                                .gap_1p5()
+                                .when(is_claude_token, |col| {
+                                    col.child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.text_muted)
+                                                    .child("터미널 실행:"),
+                                            )
+                                            .child(copy_command_chip(
+                                                "agent-claude-setup-token-cmd",
+                                                "claude setup-token",
+                                                theme,
+                                            )),
+                                    )
+                                })
                                 .child(
-                                    Button::new(format!("agent-secret-save-{tool}"))
-                                        .primary()
-                                        .loading(st.login_busy)
-                                        .label("저장")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.submit_agent_secret(&t_sub, &k_sub, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new(format!("agent-secret-cancel-{tool}"))
-                                        .secondary()
-                                        .label("취소")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.global_settings_state.active_login_tool = None;
-                                            this.global_settings_state.login_secret_kind = None;
-                                            this.global_settings_state.login_error = None;
-                                            cx.notify();
-                                        })),
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(Input::new(&st.inputs.login_secret)),
+                                        )
+                                        .child(
+                                            Button::new(format!("agent-secret-save-{tool}"))
+                                                .primary()
+                                                .loading(st.login_busy)
+                                                .label("저장")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.submit_agent_secret(&t_sub, &k_sub, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(format!("agent-secret-cancel-{tool}"))
+                                                .secondary()
+                                                .label("취소")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.global_settings_state.active_login_tool =
+                                                        None;
+                                                    this.global_settings_state.login_secret_kind =
+                                                        None;
+                                                    this.global_settings_state.login_error = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 ),
                         );
                     }
@@ -1501,22 +1607,46 @@ pub fn render_agent_accounts_card(
     if show_default_tool && let Some(cfg) = &st.config {
         let current = st.draft.agent.clone();
         let agents = cfg.agents.clone();
-        card = card.child(setting_row(
+        let work_pool_len = st
+            .draft
+            .work_agent_conf()
+            .filter(|c| c.is_pool_mode())
+            .map_or(0, |c| c.pool.len());
+        card = card.child(setting_row_with_tip(
             "기본 도구",
-            Some("역할별 설정에서 도구를 비우면 이 도구를 써요.".to_string()),
-            h_flex()
+            None,
+            Some((
+                "global-default-tool-tip",
+                "역할별 설정에서 도구를 비우면 이 기본 도구를 사용해요.",
+            )),
+            v_flex()
                 .gap_2()
-                .flex_wrap()
-                .children(agents.into_iter().map(|a| {
-                    let selected = current == a;
-                    let val = a.clone();
-                    let btn = Button::new(format!("global-default-agent-{a}")).label(a);
-                    let btn = if selected { btn.primary() } else { btn.secondary() };
-                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                        this.global_settings_state.draft.agent = val.clone();
-                        cx.notify();
-                    }))
-                }))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .children(agents.into_iter().map(|a| {
+                            let selected = current == a;
+                            let val = a.clone();
+                            let btn = Button::new(format!("global-default-agent-{a}")).label(a);
+                            let btn = if selected {
+                                btn.primary()
+                            } else {
+                                btn.secondary()
+                            };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.global_settings_state.draft.agent = val.clone();
+                                cx.notify();
+                            }))
+                        })),
+                )
+                .child(agent_priority_chips(
+                    "global-default",
+                    work_pool_len,
+                    AgentPriorityTier::Global,
+                    Some("오른쪽 단계에 설정이 있으면 왼쪽 전역 설정보다 우선 적용돼요."),
+                    palette,
+                ))
                 .into_any_element(),
             palette,
         ));
@@ -1559,7 +1689,7 @@ pub fn render_github_connect_card(
 
     let mut card = section_card(
         "GitHub 연결",
-        Some("tp와 티켓 에이전트가 PR·검사·머지·git push에 사용하는 OAuth 토큰이에요.".to_string()),
+        Some("PR · 검사 · 머지 · git push 인증".to_string()),
         Some(aside),
         palette,
     );
@@ -1571,10 +1701,11 @@ pub fn render_github_connect_card(
             .child("확인하는 중…")
             .into_any_element(),
         Some(gh) if gh.connected => h_flex()
-            .gap_2()
+            .gap_1p5()
             .items_center()
             .flex_wrap()
             .child(pill_badge("연결됨", PillTone::Success, palette, None))
+            .child(pill_badge("OAuth", PillTone::Info, palette, None))
             .when_some(gh.login.clone(), |row, login| {
                 row.child(
                     div()
@@ -1597,12 +1728,11 @@ pub fn render_github_connect_card(
             .gap_2()
             .items_center()
             .child(pill_badge("연결 안 됨", PillTone::Neutral, palette, None))
-            .child(
-                div()
-                    .text_size(text_secondary_size())
-                    .text_color(palette.text_muted)
-                    .child("연결하기 전에는 GitHub 단계가 멈춰요."),
-            )
+            .child(help_tooltip_badge(
+                "gh-disconnected-tip",
+                "GitHub OAuth를 연결하기 전에는 PR·검사·머지 단계가 실행되지 않아요.",
+                palette,
+            ))
             .into_any_element(),
     };
     card = card.child(status_row);
@@ -1610,6 +1740,11 @@ pub fn render_github_connect_card(
     if let Some(dev) = &st.github_device {
         let code_copy = dev.user_code.clone();
         let verify_url = dev.verification_uri.clone();
+        let total_secs = dev.expires_in.max(1);
+        let elapsed = st
+            .github_device_started_at
+            .map_or(0, |started| started.elapsed().as_secs());
+        let remaining_secs = total_secs.saturating_sub(elapsed);
         card = card.child(
             v_flex()
                 .gap_2()
@@ -1618,12 +1753,6 @@ pub fn render_github_connect_card(
                 .border_color(palette.border)
                 .bg(palette.grey.s50)
                 .p_3()
-                .child(
-                    div()
-                        .text_size(text_secondary_size())
-                        .text_color(palette.text_main)
-                        .child("GitHub에서 이 코드를 입력하면 자동으로 연결돼요."),
-                )
                 .child(
                     h_flex()
                         .gap_2()
@@ -1656,7 +1785,13 @@ pub fn render_github_connect_card(
                                     cx.open_url(&verify_url);
                                 }),
                         ),
-                ),
+                )
+                .child(code_expiry_bar(
+                    remaining_secs,
+                    total_secs,
+                    palette,
+                    &theme.typography.mono_family,
+                )),
         );
     }
 
@@ -1726,7 +1861,7 @@ pub fn render_asana_connect_card(
 
     let mut card = section_card(
         "Asana 연결",
-        Some("Asana를 꺼도 GitHub 이슈와 Notion 동기화는 계속돼요.".to_string()),
+        None,
         aside,
         palette,
     );
@@ -1819,12 +1954,7 @@ pub fn render_asana_connect_card(
                     .gap_2()
                     .items_center()
                     .child(pill_badge("연결 안 됨", PillTone::Neutral, palette, None))
-                    .child(
-                        div()
-                            .text_size(text_secondary_size())
-                            .text_color(palette.text_muted)
-                            .child("Asana PAT를 등록하면 Asana 프로젝트 티켓을 가져와요."),
-                    ),
+                    .child(pill_badge("PAT 필요", PillTone::Warning, palette, None)),
             );
         }
     }
@@ -2607,20 +2737,18 @@ fn render_agent_fallback_card(
 
     let mut card = section_card(
         "한도 도달 시 다른 제공사로 자동 폴백",
-        Some(
-            "주 에이전트가 사용량 한도(rate limit / quota)에 도달하면 로그인된 다른 제공사로 자동 전환해요. 기본값은 꺼짐이에요."
-                .to_string(),
-        ),
+        None,
         None,
         palette,
     );
 
-    card = card.child(setting_row(
+    card = card.child(setting_row_with_tip(
         "자동 폴백 활성화",
-        Some(
-            "켜면 주 제공사가 쿨다운 중이거나 사용량이 임계치에 도달했을 때 아래 우선순위의 다음 제공사로 자동 전환해요."
-                .to_string(),
-        ),
+        None,
+        Some((
+            "fallback-enabled-tip",
+            "주 제공사가 쿨다운 중이거나 사용량이 임계치에 도달하면 아래 우선순위의 다음 제공사로 자동 전환해요.",
+        )),
         toggle_switch(
             "global-agent-fallback-toggle",
             enabled,
@@ -2721,36 +2849,48 @@ fn render_agent_fallback_card(
         },
     ));
 
-    card = card.child(setting_row(
+    card = card.child(setting_row_with_tip(
         "폴백 우선순위 순서",
-        Some("위에서 아래 순서대로 로그인된 제공사를 선택해요.".to_string()),
+        None,
+        Some((
+            "fallback-order-tip",
+            "위에서 아래 순서대로 로그인된 제공사를 선택해요.",
+        )),
         order_list.into_any_element(),
         palette,
     ));
 
-    card = card.child(setting_row(
-        "사전 회피 임계치 (%)",
-        Some(
-            "캐시된 5시간·7일 사용량이 이 값 이상이면 실행 전 미리 다음 제공사로 전환해요 · 50~100 (기본 98)"
-                .to_string(),
+    card = card.child(setting_row_with_tip(
+        "사전 회피 임계치",
+        None,
+        Some((
+            "fallback-threshold-tip",
+            "캐시된 5시간·7일 사용량이 이 값 이상이면 실행 전 미리 다음 제공사로 전환해요.",
+        )),
+        unit_input_row(
+            Input::new(&st.inputs.agent_fallback_threshold).into_any_element(),
+            100.0,
+            "%",
+            Some("50–100 · 기본 98"),
+            palette,
         ),
-        div()
-            .w(px(120.0))
-            .child(Input::new(&st.inputs.agent_fallback_threshold))
-            .into_any_element(),
         palette,
     ));
 
-    card = card.child(setting_row(
-        "기본 쿨다운 (분)",
-        Some(
-            "한도 초과 시 리셋 시각을 알 수 없을 때 이 시간 동안 해당 제공사를 건너뛰어요 · 5~720 (기본 30)"
-                .to_string(),
+    card = card.child(setting_row_with_tip(
+        "기본 쿨다운",
+        None,
+        Some((
+            "fallback-cooldown-tip",
+            "한도 초과 시 리셋 시각을 알 수 없을 때 이 시간 동안 해당 제공사를 건너뛰어요.",
+        )),
+        unit_input_row(
+            Input::new(&st.inputs.agent_fallback_cooldown_min).into_any_element(),
+            100.0,
+            "분",
+            Some("5–720 · 기본 30"),
+            palette,
         ),
-        div()
-            .w(px(120.0))
-            .child(Input::new(&st.inputs.agent_fallback_cooldown_min))
-            .into_any_element(),
         palette,
     ));
 
@@ -2862,12 +3002,13 @@ fn render_agent_fallback_card(
         );
     }
 
-    card = card.child(setting_row(
+    card = card.child(setting_row_with_tip(
         "활성 쿨다운 상태",
-        Some(
-            "한도 도달로 건너뛰고 있는 제공사와 해제 예정 시각이에요. 필요하면 수동으로 바로 해제할 수 있어요."
-                .to_string(),
-        ),
+        None,
+        Some((
+            "fallback-active-cooldown-tip",
+            "한도 도달로 건너뛰고 있는 제공사와 해제 예정 시각이에요. 필요하면 수동으로 바로 해제할 수 있어요.",
+        )),
         cooldown_box.into_any_element(),
         palette,
     ));
@@ -3409,11 +3550,6 @@ pub fn render_agent_preview_card(
     palette: &TpPalette,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
-    let desc = if is_repo {
-        "이 레포의 티켓 작업에 적용돼요."
-    } else {
-        "투입은 레포별 설정이 비어 있을 때, 대화는 대화별 설정이 비어 있을 때 적용돼요."
-    };
     let action_label = if state.response.is_some() {
         "미리보기 갱신"
     } else {
@@ -3421,7 +3557,7 @@ pub fn render_agent_preview_card(
     };
     let mut card = section_card(
         "적용 설정 미리보기",
-        Some(desc.to_string()),
+        None,
         Some(
             Button::new(format!("{id_prefix}-run"))
                 .secondary()
@@ -3439,6 +3575,16 @@ pub fn render_agent_preview_card(
         ),
         palette,
     );
+
+    if !is_repo {
+        card = card.child(agent_priority_chips(
+            id_prefix,
+            global_work_pool_len,
+            AgentPriorityTier::Global,
+            Some("투입은 레포별 설정이 비어 있을 때, 대화는 대화별 설정이 비어 있을 때 전역 설정이 적용돼요."),
+            palette,
+        ));
+    }
 
     if !is_repo {
         let selected = state.selected_role.as_deref();
@@ -4686,31 +4832,71 @@ pub fn render_settings_view(
                     vec![
                         setting_row(
                             "동시 실행 수",
-                            Some("1~10".to_string()),
-                            div().w(px(120.0)).child(Input::new(&st.inputs.max_active_runs)).into_any_element(),
+                            None,
+                            unit_input_row(
+                                Input::new(&st.inputs.max_active_runs).into_any_element(),
+                                100.0,
+                                "개",
+                                Some("1–10"),
+                                palette,
+                            ),
                             palette,
                         ),
-                        setting_row(
-                            "최대 실행 시간 (분)",
-                            Some("0 = 제한 없음".to_string()),
-                            div().w(px(120.0)).child(Input::new(&st.inputs.agent_max_min)).into_any_element(),
+                        setting_row_with_tip(
+                            "최대 실행 시간",
+                            None,
+                            Some((
+                                "agent-max-min-tip",
+                                "이 시간을 넘기면 작업을 멈추고 막힘으로 보내요.",
+                            )),
+                            unit_input_row(
+                                Input::new(&st.inputs.agent_max_min).into_any_element(),
+                                100.0,
+                                "분",
+                                Some("0 = 제한 없음"),
+                                palette,
+                            ),
                             palette,
                         ),
-                        setting_row(
+                        setting_row_with_tip(
                             "최대 툴콜 수",
-                            Some("0 = 제한 없음".to_string()),
-                            div().w(px(140.0)).child(Input::new(&st.inputs.agent_max_tool_calls)).into_any_element(),
+                            None,
+                            Some((
+                                "agent-max-tool-calls-tip",
+                                "누적 툴콜이 이 값을 넘기면 멈추고 막힘으로 보내요.",
+                            )),
+                            unit_input_row(
+                                Input::new(&st.inputs.agent_max_tool_calls).into_any_element(),
+                                120.0,
+                                "회",
+                                Some("0 = 제한 없음"),
+                                palette,
+                            ),
                             palette,
                         ),
-                        setting_row(
+                        setting_row_with_tip(
                             "최대 토큰 수",
-                            Some("0 = 제한 없음".to_string()),
-                            div().w(px(160.0)).child(Input::new(&st.inputs.agent_max_tokens)).into_any_element(),
+                            None,
+                            Some((
+                                "agent-max-tokens-tip",
+                                "누적 토큰이 이 값을 넘기면 멈추고 막힘으로 보내요.",
+                            )),
+                            unit_input_row(
+                                Input::new(&st.inputs.agent_max_tokens).into_any_element(),
+                                140.0,
+                                "",
+                                Some("0 = 제한 없음"),
+                                palette,
+                            ),
                             palette,
                         ),
-                        setting_row(
+                        setting_row_with_tip(
                             "에이전트 정체 감지 알림",
-                            Some("무활동·단일 도구 지연·반복 명령/오류를 감지해 알림과 경고 배지로 알려요 (자동 종료 안 함 · stall.enabled).".to_string()),
+                            None,
+                            Some((
+                                "stall-enabled-tip",
+                                "무활동·단일 도구 지연·반복 명령/오류를 감지해 알림과 경고 배지로 알려요 (자동 종료 안 함).",
+                            )),
                             toggle_switch(
                                 "global-stall-enabled-toggle",
                                 st.draft.stall.enabled,
@@ -4724,27 +4910,61 @@ pub fn render_settings_view(
                             ),
                             palette,
                         ),
-                        setting_row(
-                            "정체 감지: 무활동 (분)",
-                            Some("새 에이전트 활동이 이 시간 동안 없으면 알림 · 0 = 비활성 (stall.idle_min)".to_string()),
-                            div().w(px(120.0)).child(Input::new(&st.inputs.stall_idle_min)).into_any_element(),
+                        setting_row_with_tip(
+                            "정체 감지: 무활동",
+                            None,
+                            Some((
+                                "stall-idle-min-tip",
+                                "새 에이전트 활동이 이 시간 동안 없으면 알림을 보내요.",
+                            )),
+                            unit_input_row(
+                                Input::new(&st.inputs.stall_idle_min).into_any_element(),
+                                100.0,
+                                "분",
+                                Some("0 = 비활성"),
+                                palette,
+                            ),
                             palette,
                         ),
-                        setting_row(
-                            "정체 감지: 단일 도구 (분)",
-                            Some("실행 중인 단일 도구가 이 시간을 넘기면 알림 · 0 = 비활성 (stall.tool_min)".to_string()),
-                            div().w(px(120.0)).child(Input::new(&st.inputs.stall_tool_min)).into_any_element(),
+                        setting_row_with_tip(
+                            "정체 감지: 단일 도구",
+                            None,
+                            Some((
+                                "stall-tool-min-tip",
+                                "실행 중인 단일 도구가 이 시간을 넘기면 알림을 보내요.",
+                            )),
+                            unit_input_row(
+                                Input::new(&st.inputs.stall_tool_min).into_any_element(),
+                                100.0,
+                                "분",
+                                Some("0 = 비활성"),
+                                palette,
+                            ),
                             palette,
                         ),
-                        setting_row(
+                        setting_row_with_tip(
                             "정체 감지: 반복 횟수",
-                            Some("동일 명령 연속 반복 또는 동일 오류 반복 임계치 · 0 = 비활성 (stall.repeat_count)".to_string()),
-                            div().w(px(120.0)).child(Input::new(&st.inputs.stall_repeat_count)).into_any_element(),
+                            None,
+                            Some((
+                                "stall-repeat-count-tip",
+                                "동일 명령 연속 반복 또는 동일 오류 반복 임계치예요.",
+                            )),
+                            unit_input_row(
+                                Input::new(&st.inputs.stall_repeat_count).into_any_element(),
+                                100.0,
+                                "회",
+                                Some("0 = 비활성"),
+                                palette,
+                            ),
                             palette,
                         ),
-                        setting_row(
+                        setting_row_with_tip(
                             "Asana 쓰기 허용",
-                            Some("끄면 채팅·티켓 에이전트가 Asana를 읽기 전용으로만 써요.".to_string()),
+                            None,
+                            Some((
+                                "asana-write-tip",
+                                "끄면 채팅·티켓 에이전트가 Asana를 읽기 전용으로만 써요.",
+                            )),
                             toggle_switch(
                                 "global-asana-write-toggle",
                                 asana_write,
@@ -4770,14 +4990,30 @@ pub fn render_settings_view(
                     vec![
                         setting_row(
                             "동시 리뷰 PR 수",
-                            Some("1~8".to_string()),
-                            div().w(px(120.0)).child(Input::new(&st.inputs.review_max_parallel)).into_any_element(),
+                            None,
+                            unit_input_row(
+                                Input::new(&st.inputs.review_max_parallel).into_any_element(),
+                                100.0,
+                                "개",
+                                Some("1–8"),
+                                palette,
+                            ),
                             palette,
                         ),
-                        setting_row(
+                        setting_row_with_tip(
                             "수정 왕복 한도",
-                            Some("0 = 제한 없음 · 레포별로 덮어쓸 수 있어요.".to_string()),
-                            div().w(px(120.0)).child(Input::new(&st.inputs.review_max_rework_rounds)).into_any_element(),
+                            None,
+                            Some((
+                                "review-max-rework-tip",
+                                "레포별로 덮어쓸 수 있어요.",
+                            )),
+                            unit_input_row(
+                                Input::new(&st.inputs.review_max_rework_rounds).into_any_element(),
+                                100.0,
+                                "회",
+                                Some("0 = 제한 없음"),
+                                palette,
+                            ),
                             palette,
                         ),
                     ],
@@ -4792,15 +5028,27 @@ pub fn render_settings_view(
                     palette,
                     vec![
                         setting_row(
-                            "검사 제한 시간 (분)",
+                            "검사 제한 시간",
                             None,
-                            div().w(px(120.0)).child(Input::new(&st.inputs.check_timeout_min)).into_any_element(),
+                            unit_input_row(
+                                Input::new(&st.inputs.check_timeout_min).into_any_element(),
+                                100.0,
+                                "분",
+                                None,
+                                palette,
+                            ),
                             palette,
                         ),
                         setting_row(
                             "동시 검사 PR 수",
                             None,
-                            div().w(px(120.0)).child(Input::new(&st.inputs.check_max_parallel)).into_any_element(),
+                            unit_input_row(
+                                Input::new(&st.inputs.check_max_parallel).into_any_element(),
+                                100.0,
+                                "개",
+                                None,
+                                palette,
+                            ),
                             palette,
                         ),
                     ],
@@ -4820,7 +5068,10 @@ pub fn render_settings_view(
                     "global-agent-preview",
                     &st.agent_preview,
                     false,
-                    0,
+                    st.draft
+                        .work_agent_conf()
+                        .filter(|c| c.is_pool_mode())
+                        .map_or(0, |c| c.pool.len()),
                     false,
                     palette,
                     cx,
@@ -5496,10 +5747,20 @@ pub fn render_settings_view(
             div().w(px(140.0)).child(Input::new(&st.inputs.release_at)).into_any_element(),
             palette,
         ))
-        .child(setting_row(
-            "창 (분)",
-            Some("시작 시각부터 이 시간 안에만 출발해요.".to_string()),
-            div().w(px(120.0)).child(Input::new(&st.inputs.release_window_min)).into_any_element(),
+        .child(setting_row_with_tip(
+            "출발 창",
+            None,
+            Some((
+                "release-window-tip",
+                "시작 시각부터 이 시간 안에만 배포 열차가 출발해요.",
+            )),
+            unit_input_row(
+                Input::new(&st.inputs.release_window_min).into_any_element(),
+                100.0,
+                "분",
+                None,
+                palette,
+            ),
             palette,
         ))
         .child(setting_row(
@@ -5520,10 +5781,20 @@ pub fn render_settings_view(
             Input::new(&st.inputs.release_main_branch).into_any_element(),
             palette,
         ))
-        .child(setting_row(
-            "배포 확인 제한 시간 (분)",
-            Some("5~240".to_string()),
-            div().w(px(120.0)).child(Input::new(&st.inputs.deploy_timeout_min)).into_any_element(),
+        .child(setting_row_with_tip(
+            "배포 확인 제한 시간",
+            None,
+            Some((
+                "deploy-timeout-tip",
+                "열차와 배포 페이지에서 요청한 배포 둘 다 머지와 프로덕션 반영을 이 시간까지 기다려요.",
+            )),
+            unit_input_row(
+                Input::new(&st.inputs.deploy_timeout_min).into_any_element(),
+                100.0,
+                "분",
+                Some("5–240"),
+                palette,
+            ),
             palette,
         ))
         .into_any_element(),
@@ -5531,13 +5802,17 @@ pub fn render_settings_view(
             let enabled = st.draft.garden.enabled;
             section_card(
                 "코드베이스 정원사 (Gardener)",
-                Some("반복 실수를 주기적으로 분석해 구조적 강제 장치 도입 티켓을 발행해요.".to_string()),
+                None,
                 None,
                 palette,
             )
-            .child(setting_row(
+            .child(setting_row_with_tip(
                 "정원사 자동화 활성화",
-                Some("켜면 각 레포 설정에서 개별적으로 켠 레포만 주기적으로 분석해요.".to_string()),
+                None,
+                Some((
+                    "global-garden-tip",
+                    "켜면 각 레포 설정에서 개별적으로 켠 레포만 주기적으로 분석해 구조적 강제 장치 도입 티켓을 발행해요.",
+                )),
                 toggle_switch(
                     "global-garden-toggle",
                     enabled,
@@ -5558,9 +5833,13 @@ pub fn render_settings_view(
             v_flex()
                 .gap_4()
                 .child(
-                    section_card("사용자", None, None, palette).child(setting_row(
+                    section_card("사용자", None, None, palette).child(setting_row_with_tip(
                         "사용자 이름",
-                        Some("에이전트 프롬프트에서 이 이름으로 불러요.".to_string()),
+                        None,
+                        Some((
+                            "owner-name-tip",
+                            "에이전트 프롬프트에서 이 이름으로 불러요 (기본값 the user).",
+                        )),
                         Input::new(&st.inputs.owner_name).into_any_element(),
                         palette,
                     )),
@@ -5568,13 +5847,17 @@ pub fn render_settings_view(
                 .child(
                     section_card(
                         "서버 업데이트 설정",
-                        Some("새 릴리즈를 확인하고 서버의 toothpaste를 업데이트해요.".to_string()),
+                        None,
                         None,
                         palette,
                     )
-                    .child(setting_row(
+                    .child(setting_row_with_tip(
                         "새 릴리즈 자동 적용",
                         None,
+                        Some((
+                            "update-auto-tip",
+                            "tick이 새 릴리즈를 찾으면 tp update를 자동 실행해요.",
+                        )),
                         toggle_switch(
                             "global-update-auto",
                             auto_upd,
@@ -5587,10 +5870,20 @@ pub fn render_settings_view(
                         ),
                         palette,
                     ))
-                    .child(setting_row(
-                        "확인 주기 (분)",
-                        Some("10 이상".to_string()),
-                        div().w(px(120.0)).child(Input::new(&st.inputs.update_check_min)).into_any_element(),
+                    .child(setting_row_with_tip(
+                        "확인 주기",
+                        None,
+                        Some((
+                            "update-check-min-tip",
+                            "새 릴리즈 태그를 이 주기로 확인해요.",
+                        )),
+                        unit_input_row(
+                            Input::new(&st.inputs.update_check_min).into_any_element(),
+                            100.0,
+                            "분",
+                            Some("10 이상"),
+                            palette,
+                        ),
                         palette,
                     ))
                     .child(render_server_update_card(shell, theme, cx)),

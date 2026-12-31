@@ -171,6 +171,7 @@ def cmd_gardener(a: Namespace) -> None:
                 finding_ids=a.finding_id or [],
                 evidence=a.evidence_json,
                 run_id=a.run_id,
+                force=bool(a.force),
             )
             if a.json:
                 print(json.dumps(res, ensure_ascii=False, indent=1))
@@ -229,8 +230,9 @@ def cmd_gardener(a: Namespace) -> None:
                 )
                 for t in res["tickets"]:
                     t_chg = f"{t['change_pct']:+.1f}%" if t["change_pct"] is not None else "-"
+                    ref = f"#{t['proposal_id']}" if t["proposal_id"] is not None else "auto"
                     print(
-                        f"  #{t['proposal_id']} [{t['repo']}] {t['ticket_key'] or t['ticket_gid'] or '-'} "
+                        f"  {ref} [{t['repo']}] {t['ticket_key'] or t['ticket_gid'] or '-'} "
                         f"{t['category']}: {t['before_findings']}->{t['after_findings']} ({t['status']}, {t_chg})"
                     )
         elif a.op == "run":
@@ -309,6 +311,7 @@ def register(sp: Subparsers) -> None:
     x.add_argument("--finding-id", action="append", type=int)
     x.add_argument("--evidence-json")
     x.add_argument("--run-id", type=int)
+    x.add_argument("--force", action="store_true", help="열린 정원사 작업·기존 대기 제안이 있어도 제안 등록")
     x.add_argument("--json", action="store_true")
     x = ga_ops.add_parser("proposals", help="정원사 제안 목록 조회")
     x.add_argument("--repo")

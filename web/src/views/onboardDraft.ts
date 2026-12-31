@@ -14,6 +14,41 @@ const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const MAX_REPO_NAME_LEN = 100;
 const MAX_DESCRIPTION_LEN = 350;
 
+export function joinClonePath(cloneRoot: string | null | undefined, repoName: string): string {
+  const root = (cloneRoot ?? "").trim().replace(/[\\/]+$/, "") || "~/tp-work/repos";
+  const cleanName = repoName.trim();
+  return cleanName ? `${root}/${cleanName}` : `${root}/<레포 이름>`;
+}
+
+export type ClonePreviewBadge = { label: string; status: "info" | "success" | "warning" | "draft" } | null;
+
+export function resolveClonePreviewBadge(opts: {
+  mode: "existing" | "create";
+  previewPath: string;
+  canCheck: boolean;
+  previewChecking: boolean;
+  previewCheck: { path: string; exists: boolean } | null;
+  jobStatus?: "running" | "done" | "exists" | "error" | null;
+}): ClonePreviewBadge {
+  if (opts.mode === "existing" && opts.jobStatus) {
+    if (opts.jobStatus === "exists") return { label: "기존 폴더 재사용", status: "info" };
+    if (opts.jobStatus === "done") return { label: "신규 클론", status: "success" };
+    if (opts.jobStatus === "running") return { label: "클론 중…", status: "info" };
+    return null;
+  }
+  if (!opts.canCheck) return null;
+  if (opts.previewChecking) return { label: "확인 중…", status: "draft" };
+  if (opts.previewCheck?.path === opts.previewPath) {
+    if (opts.previewCheck.exists) {
+      return opts.mode === "existing"
+        ? { label: "기존 폴더 재사용", status: "info" }
+        : { label: "기존 폴더 있음", status: "warning" };
+    }
+    return { label: "신규 클론", status: "success" };
+  }
+  return null;
+}
+
 export type ProjectDraftFieldKey =
   | "name"
   | "id"

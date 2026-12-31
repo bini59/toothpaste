@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { getJson, postJson } from "../api";
 import { CommandSelect, type CommandSelectOption } from "../components/CommandSelect";
-import { Badge, Button, Card, Input, SegmentedControl, cn, type SegmentedOption } from "../ui";
+import { Badge, Button, Card, HelpTip, Input, SegmentedControl, cn, type SegmentedOption } from "../ui";
 import { ChatCompactions } from "./ChatCompactions";
 import { CiCd } from "./metrics/CiCd";
 import { MetricChart } from "./metrics/MetricChart";
@@ -38,6 +38,13 @@ const mobileCardOptions: readonly SegmentedOption<string>[] = [
   ...overviewCards.map((card) => ({ value: card.id, label: card.shortLabel })),
   { value: "system-wait", label: "시스템 대기" },
 ];
+
+const overviewCardHelp: Record<string, string> = {
+  intervention_free: "첫 프로덕션 확인 전 BLOCKED·답장·override·수동 수정 요청이 없던 티켓 비율입니다.",
+  tokens_per_ticket: "작업·수정·충돌 해결·리뷰 세션의 신규 토큰(입력+캐시 쓰기+출력) 합계 평균입니다. 캐시 읽기는 별도 집계합니다.",
+  work_minutes: "대기 시간을 뺀 작업·수정·충돌 해결 에이전트 실행 시간입니다(티켓당 합계 / 실행 1회).",
+  review_minutes: "PR별 AI 리뷰 실행 시간입니다. 여러 PR을 본 리뷰는 시작~종료 구간으로 배분합니다.",
+};
 
 export function Metrics({ sub }: { sub: string }) {
   const section = sections.find((item) => item.key === sub)?.key ?? "overview";
@@ -294,6 +301,9 @@ function PipelineMetrics({
                           {card.label}
                           {activeSeries.spread && <span className="font-normal text-text-muted"> · 평균</span>}
                         </h2>
+                        {overviewCardHelp[card.id] && (
+                          <HelpTip label={`${card.label} 정의`} content={overviewCardHelp[card.id] ?? ""} />
+                        )}
                         {singleDelta && <DeltaBadge delta={singleDelta} />}
                       </div>
                       {card.runSeries && (
@@ -534,20 +544,20 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
   const comparisonRows = useMemo(() => comparisonRowsFor(view), [view]);
   const [detail, setDetail] = useState<(typeof comparisonRows)[number] | null>(null);
   const periods = [{ label: "이전", period: before }, { label: "이후", period: after }];
-  const partial = comparisonRows.some((row) => row.series.some((series) =>
-    periods.some(({ period }) => partialSplit(period, series))));
   return (
     <>
       <div className="grid shrink-0 grid-cols-2 gap-2 text-xs text-text-muted">
         {periods.map(({ label, period }) => (
           <Card key={label} className="min-w-0 px-2 py-1.5 sm:px-3">
-            <p className="font-semibold text-text-main">{label}{label === "이후" && !complete && " · 관측 중"}</p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <p className="font-semibold text-text-main">{label}</p>
+              {label === "이후" && !complete && (
+                <Badge status="info" title="관측한 만큼 양쪽을 비교해요">관측 중</Badge>
+              )}
+            </div>
             <p>{markerDate.format(new Date(period.start))} ~ {markerDate.format(new Date(period.end))}</p>
           </Card>
         ))}
-        <p className="col-span-2">표본 10개 미만인 비율·평균·중앙값은 흐리게 표시해요.
-          {!complete && " 관측한 만큼 양쪽을 비교해요."}
-          {partial && " 값 옆 *는 부분 집계예요(단계별 사용량이 없는 티켓은 빠짐)."}</p>
       </div>
       <MetricsTable label="시점 비교 지표" rows={comparisonRows} rowKey={({ key }) => key} rowHeight={view === "compare" ? 60 : undefined} columns={[
         { label: "지표", className: "w-2/5 px-2 sm:px-3" },
@@ -599,22 +609,37 @@ function ToolValue({ period, series }: { period: Period; series: Series }) {
   const { value, n } = period.values[series.key] ?? { value: null, n: 0 };
   const low = series.unit !== "count" && n < 10;
   return (
-    <p className={cn("text-xs leading-4 whitespace-nowrap tabular-nums", low ? "text-text-muted" : "font-semibold text-text-main")}
+    <p className={cn("flex items-center gap-1 text-xs leading-4 whitespace-nowrap tabular-nums", low ? "text-text-muted" : "font-semibold text-text-main")}
       title={`${series.label} ${sample(period, series)}`}>
       <span className="sr-only">{series.label} </span>{display(value, series.unit, series.unit === "tokens")}
-      {partialSplit(period, series) && <PartialMark />}
+      {low && <LowSampleBadge n={n} />}
+      {partialSplit(period, series) && <PartialBadge />}
     </p>
   );
 }
 
-/** Visible on every screen size (the sample line under a value is hidden on phones and the comparison cells only
- * carry it in `title`), so a 실행/검증 value over part of the tickets never reads as the whole period. A one-character
- * footnote mark (explained above the table) instead of a word, so it fits next to the value in a 320px cell without
- * cutting the number or running under the 상세 button. */
-function PartialMark() {
-  return <span className="shrink-0 font-normal text-text-muted" title="부분 집계: 단계별 사용량이 없는 티켓은 빠짐">
-    <span aria-hidden="true">*</span><span className="sr-only"> 부분 집계</span>
-  </span>;
+function LowSampleBadge({ n }: { n: number }) {
+  return (
+    <Badge
+      status="draft"
+      className="shrink-0 px-1 py-0 text-[10px] leading-4 font-medium tabular-nums"
+      title={`표본 부족 (n=${n}, 10개 미만)`}
+    >
+      n&lt;10
+    </Badge>
+  );
+}
+
+function PartialBadge() {
+  return (
+    <Badge
+      status="warning"
+      className="shrink-0 px-1 py-0 text-[10px] leading-4 font-medium"
+      title="부분 집계: 단계별 사용량이 없는 티켓은 빠짐"
+    >
+      부분
+    </Badge>
+  );
 }
 
 function PeriodValue({ period, series, expanded }: { period: Period; series: Series; expanded?: boolean }) {
@@ -626,17 +651,23 @@ function PeriodValue({ period, series, expanded }: { period: Period; series: Ser
   const tone = low ? "text-text-muted" : "font-semibold text-text-main";
   return (
     <>
-      {expanded ? <p className={cn("tabular-nums [overflow-wrap:anywhere]", tone)}>{text}</p>
-        // Phones get the compact token number (as in the per-tool comparison cells), and the mark wraps under a value that
-        // fills the cell instead of shrinking it, so neither the number nor the mark is cut.
-        : <p className={cn("flex min-w-0 flex-wrap items-baseline tabular-nums", tone)}
+      {expanded ? (
+        <div className="flex flex-wrap items-center gap-1">
+          <p className={cn("tabular-nums [overflow-wrap:anywhere]", tone)}>{text}</p>
+          {low && <LowSampleBadge n={n} />}
+          {partialSplit(period, series) && <PartialBadge />}
+        </div>
+      ) : (
+        <div className={cn("flex min-w-0 flex-wrap items-center gap-1 tabular-nums", tone)}
           title={series.unit === "tokens" && value !== null ? `${display(value, series.unit)} 토큰` : undefined}>
           {series.unit === "tokens" && value !== null
             ? <><span className="min-w-0 truncate sm:hidden">{display(value, series.unit, true)}</span>
               <span className="hidden min-w-0 truncate sm:inline">{text}</span></>
             : <span className="min-w-0 truncate">{text}</span>}
-          {partialSplit(period, series) && <PartialMark />}
-        </p>}
+          {low && <LowSampleBadge n={n} />}
+          {partialSplit(period, series) && <PartialBadge />}
+        </div>
+      )}
       {count && <p className={cn("text-xs text-text-muted", !expanded && "hidden truncate sm:block")}>{count}</p>}
       {expanded && series.unit === "tokens" && counts(period, series).linked_runs > 0 &&
         <p className="text-xs text-text-muted">사용량 기록 {counts(period, series).token_runs}/{counts(period, series).linked_runs}개</p>}

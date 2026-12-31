@@ -341,11 +341,15 @@ test("AgentPreviewBody and RepoSettings show pool inheritance and repo override 
     };
 
     const inheritTabHtml = renderRepoAgent(null);
-    assert.match(inheritTabHtml, /전역 투입 카드가 <strong>랜덤 풀 \(2개\)<\/strong> 모드예요/);
+    assert.match(inheritTabHtml, /전역 풀\(2개\)/);
+    assert.match(inheritTabHtml, /레포 단일/);
+    assert.match(inheritTabHtml, /대화별 선택/);
+    assert.match(inheritTabHtml, /전역 풀\(2개\)<\/span><span[^>]*>적용 중<\/span>/);
     assert.match(inheritTabHtml, /전역 투입 카드 따름 \(랜덤 풀 2개\)/);
 
     const overrideTabHtml = renderRepoAgent({ model: "sonnet" });
-    assert.match(overrideTabHtml, /이 레포에 오버라이드가 설정돼 전역 투입 카드의 <strong>랜덤 풀 \(2개\)<\/strong> 대신 아래 단일 설정이 우선 적용돼요/);
+    assert.match(overrideTabHtml, /전역 풀\(2개\)/);
+    assert.match(overrideTabHtml, /레포 단일<\/span><span[^>]*>적용 중<\/span>/);
     assert.doesNotMatch(overrideTabHtml, /전역 투입 카드 따름 \(랜덤 풀 2개\)/);
     assert.match(overrideTabHtml, /전역 설정 따름 \(codex\)/);
   } finally {

@@ -1,11 +1,13 @@
 use crate::settings_view::{
     AgentPreviewState, render_agent_preview_card, render_save_bar, render_skills_panel,
-    section_card, setting_row,
+    section_card, setting_row, setting_row_with_tip,
 };
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
-    PillTone, SegmentedOption, pill_badge, segmented_control, text_secondary_size, toggle_switch,
+    AgentPriorityTier, PillTone, SegmentedOption, agent_priority_chips, pill_badge,
+    segmented_control, text_badge_size, text_secondary_size, toggle_switch, toggle_switch_disabled,
+    unit_input_row,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -1871,27 +1873,53 @@ fn render_repo_basics_section(
         Input::new(&ps.inputs.repo_worktree_base).into_any_element(),
         palette,
     ))
-    .child(setting_row(
-        "자동 준비 (.env · install)",
+    .child(setting_row_with_tip(
+        "자동 준비",
         None,
-        toggle_switch(
-            "repo-auto-setup",
-            auto_setup,
-            if auto_setup { "켜짐" } else { "꺼짐" },
-            palette,
-            cx.listener(move |this, _, _, cx| {
-                this.project_settings_state.repo_draft.auto_setup =
-                    if auto_setup { Some(false) } else { None };
-                cx.notify();
-            }),
-        ),
+        Some((
+            "repo-auto-setup-tip",
+            "새 워크트리에 .env / .env.* 파일을 복사하고 lockfile 기준으로 패키지 매니저를 골라 install 해요.",
+        )),
+        h_flex()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .child(toggle_switch(
+                "repo-auto-setup",
+                auto_setup,
+                if auto_setup { "켜짐" } else { "꺼짐" },
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.project_settings_state.repo_draft.auto_setup =
+                        if auto_setup { Some(false) } else { None };
+                    cx.notify();
+                }),
+            ))
+            .child(pill_badge(".env* 복사", PillTone::Neutral, palette, None))
+            .child(pill_badge("pnpm → yarn → npm", PillTone::Neutral, palette, None))
+            .into_any_element(),
         palette,
     ))
-    .child(setting_row(
+    .child(setting_row_with_tip(
         "워크트리 준비 스크립트",
         None,
-        Textarea::new(&ps.inputs.repo_setup)
-            .h(px(80.0))
+        Some((
+            "repo-setup-script-tip",
+            "자동 준비 다음, 에이전트 실행 전에 셸에서 실행돼요.",
+        )),
+        v_flex()
+            .gap_1p5()
+            .child(Textarea::new(&ps.inputs.repo_setup).h(px(80.0)))
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .flex_wrap()
+                    .child(pill_badge("$TP_ROOT_PATH", PillTone::Neutral, palette, None))
+                    .child(div().text_xs().text_color(palette.text_muted).child("체크아웃"))
+                    .child(pill_badge("$TP_WORKTREE_PATH", PillTone::Neutral, palette, None))
+                    .child(div().text_xs().text_color(palette.text_muted).child("새 워크트리")),
+            )
             .into_any_element(),
         palette,
     ))
@@ -2049,16 +2077,29 @@ fn render_repo_agent_section(
     let repo_inherits_global = ps.repo_draft.agent.as_ref().is_none_or(AgentConf::is_empty);
     let pool_status = repo_global_work_pool_status(&cfg.config.global, ps.repo_draft.agent.as_ref());
     let inheriting_global_pool = matches!(pool_status, RepoGlobalWorkPoolStatus::Inheriting(_));
-    let section_desc = if cfg.config.global.work_is_pool_mode() {
-        format!(
-            "비우면 전역 투입 설정({})을 따라요.",
-            cfg.config.global.work_agent_preview_label()
-        )
-    } else {
-        "비우면 전역 설정의 투입 에이전트를 따라요.".to_string()
-    };
+    let global_work_pool_len = cfg
+        .config
+        .global
+        .work_agent_conf()
+        .filter(|c| c.is_pool_mode())
+        .map_or(0, |c| c.pool.len());
 
-    section_card("레포 에이전트", Some(section_desc), None, palette)
+    section_card("레포 에이전트", None, None, palette)
+        .child(agent_priority_chips(
+            "repo-agent",
+            global_work_pool_len,
+            if repo_inherits_global {
+                AgentPriorityTier::Global
+            } else {
+                AgentPriorityTier::Repo
+            },
+            Some(if repo_inherits_global {
+                "도구를 비워 두면 전역 설정을 따라요. 도구를 직접 선택하면 레포 단일 설정이 우선 적용돼요."
+            } else {
+                "레포 단일 설정이 전역 설정보다 우선 적용돼요. '전역 따름'을 누르면 다시 전역 설정을 따라요."
+            }),
+            palette,
+        ))
         .child(setting_row(
             "도구",
             None,
@@ -2100,71 +2141,28 @@ fn render_repo_agent_section(
                 _ => None,
             },
             |card, labels| {
-                card.child(setting_row(
+                card.child(setting_row_with_tip(
                     "전역 투입 풀",
-                    Some("작업마다 아래 후보 중 하나를 균등 랜덤으로 뽑아요.".to_string()),
-                    v_flex()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(pill_badge(
-                                    format!("전역 랜덤 풀 따름 ({}개)", labels.len()),
-                                    if labels.is_empty() {
-                                        PillTone::Warning
-                                    } else {
-                                        PillTone::Info
-                                    },
-                                    palette,
-                                    None,
-                                )),
-                        )
-                        .child(if labels.is_empty() {
-                            div()
-                                .text_xs()
-                                .text_color(palette.warning.s800)
-                                .child("전역 랜덤 풀이 비어 있어요. 전역 설정에서 모델을 추가해 주세요.")
-                                .into_any_element()
-                        } else {
-                            h_flex()
-                                .gap_1p5()
-                                .flex_wrap()
-                                .children(labels.into_iter().map(|lbl| {
-                                    pill_badge(lbl, PillTone::Neutral, palette, None)
-                                }))
-                                .into_any_element()
-                        })
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child("위에서 도구를 직접 고르면 전역 랜덤 풀 대신 레포 설정이 우선 적용돼요."),
-                        )
-                        .into_any_element(),
-                    palette,
-                ))
-            },
-        )
-        .when(
-            matches!(pool_status, RepoGlobalWorkPoolStatus::Overridden),
-            |card| {
-                card.child(setting_row(
-                    "적용 우선순위",
                     None,
-                    div()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(palette.info.s200)
-                        .bg(palette.info.s50)
-                        .px_2p5()
-                        .py_1p5()
-                        .text_xs()
-                        .text_color(palette.info.s800)
-                        .child(
-                            "레포 오버라이드가 설정되어 있어 전역 랜덤 풀 대신 이 설정이 우선 적용돼요.",
-                        )
-                        .into_any_element(),
+                    Some((
+                        "repo-global-pool-tip",
+                        "작업마다 아래 후보 중 하나를 균등 랜덤으로 선택해요.",
+                    )),
+                    if labels.is_empty() {
+                        div()
+                            .text_xs()
+                            .text_color(palette.warning.s800)
+                            .child("전역 랜덤 풀이 비어 있어요. 전역 설정에서 모델을 추가해 주세요.")
+                            .into_any_element()
+                    } else {
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .children(labels.into_iter().map(|lbl| {
+                                pill_badge(lbl, PillTone::Neutral, palette, None)
+                            }))
+                            .into_any_element()
+                    },
                     palette,
                 ))
             },
@@ -2255,9 +2253,20 @@ fn render_repo_checks_section(
     let r_trial = selected_repo.to_string();
     let last_run = cfg.check_runs.get(selected_repo);
 
+    let workflows: &[String] = ps
+        .repo_info
+        .as_ref()
+        .map_or(&[], |info| info.workflows.as_slice());
+
+    let mode_cards = [
+        (CheckMode::Ci, "GitHub CI", "PR의 gh pr checks 결과 읽기"),
+        (CheckMode::Local, "로컬 명령", "PR head마다 로컬 명령 실행"),
+        (CheckMode::None, "검사 없음", "tp 검사 없이 AI 리뷰만 진행"),
+    ];
+
     let mut card = section_card(
         "검사 명령",
-        Some("PR 검사 단계에서 실행할 로컬 명령 또는 GitHub CI 사용 여부를 설정해요.".to_string()),
+        None,
         Some(
             Button::new("repo-check-trial")
                 .secondary()
@@ -2271,71 +2280,151 @@ fn render_repo_checks_section(
         ),
         palette,
     )
-    .child(setting_row(
-        "검사 모드",
-        Some("3가지 모드 중 하나를 골라요. 다른 모드로 바꿔도 기존 로컬 명령은 삭제하지 않고 꺼짐 상태로 보존해요.".to_string()),
+    .child(
         v_flex()
-            .gap_1p5()
-            .child({
-                let shell_weak = cx.entity().downgrade();
-                segmented_control(
-                    "repo-check-mode",
-                    &[
-                        SegmentedOption::new(CheckMode::None, "검사 없음"),
-                        SegmentedOption::new(CheckMode::Local, "로컬 명령"),
-                        SegmentedOption::new(CheckMode::Ci, "GitHub CI 읽기"),
-                    ],
-                    &check_mode,
-                    palette,
-                    move |next, _, _, cx| {
-                        let _ = shell_weak.update(cx, |this, cx| {
-                            apply_check_mode(
-                                &mut this.project_settings_state.repo_draft,
-                                next,
-                                &mut this.project_settings_state.prefer_local_checks,
-                            );
-                            cx.notify();
-                        });
-                    },
-                )
-            })
+            .gap_2p5()
+            .pt_3()
+            .border_t_1()
+            .border_color(palette.border)
             .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child(match check_mode {
-                        CheckMode::Ci => {
-                            "로컬 명령 대신 GitHub PR 체크 결과(gh pr checks)를 읽어요."
-                        }
-                        CheckMode::Local => {
-                            "아래 로컬 명령을 PR head마다 실행하고, 실패하면 에이전트에게 돌려보내요."
-                        }
-                        CheckMode::None => "로컬 검사를 실행하지 않고 AI 리뷰만 진행해요.",
-                    }),
-            )
-            .when(
-                check_mode != CheckMode::Local && !ps.repo_draft.checks.is_empty(),
-                |col| {
-                    let preserved = ps.repo_draft.checks.len();
-                    col.child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
                         div()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(palette.info.s200)
-                            .bg(palette.info.s50)
-                            .px_2p5()
-                            .py_1p5()
-                            .text_xs()
-                            .text_color(palette.info.s800)
-                            .child(format!(
-                                "보존된 로컬 명령 {preserved}개는 삭제하지 않고 꺼짐 상태로 유지돼요. 로컬 명령 모드로 돌아오면 다시 켤 수 있어요."
-                            )),
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(palette.text_main)
+                            .child("검사 모드"),
                     )
-                },
+                    .when(
+                        check_mode != CheckMode::Local && !ps.repo_draft.checks.is_empty(),
+                        |row| {
+                            row.child(pill_badge(
+                                format!(
+                                    "기존 로컬 명령 {}개 자동 보존",
+                                    ps.repo_draft.checks.len()
+                                ),
+                                PillTone::Info,
+                                palette,
+                                None,
+                            ))
+                        },
+                    ),
             )
-            .into_any_element(),
-        palette,
-    ));
+            .child(h_flex().gap_2().flex_wrap().children(mode_cards.into_iter().enumerate().map(
+                |(idx, (mode_val, title, summary))| {
+                    let selected = check_mode == mode_val;
+                    let shell_weak = cx.entity().downgrade();
+                    let hover_border = palette.grey.s300;
+                    let hover_bg = palette.grey.s50;
+                    v_flex()
+                        .id(("repo-check-mode-card", idx))
+                        .flex_1()
+                        .min_w(px(170.0))
+                        .gap_1()
+                        .rounded_lg()
+                        .border_1()
+                        .p_3()
+                        .cursor_pointer()
+                        .when(selected, |el| {
+                            el.border_color(palette.primary)
+                                .bg(palette.primary_scale.s50)
+                        })
+                        .when(!selected, |el| {
+                            el.border_color(palette.border)
+                                .bg(palette.surface)
+                                .hover(move |s| s.border_color(hover_border).bg(hover_bg))
+                        })
+                        .on_click(move |_, _, cx| {
+                            let _ = shell_weak.update(cx, |this, cx| {
+                                apply_check_mode(
+                                    &mut this.project_settings_state.repo_draft,
+                                    mode_val,
+                                    &mut this.project_settings_state.prefer_local_checks,
+                                );
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(palette.text_main)
+                                        .child(title),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(rems(0.95))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(if selected {
+                                            palette.primary
+                                        } else {
+                                            palette.grey.s300
+                                        })
+                                        .bg(if selected {
+                                            palette.primary
+                                        } else {
+                                            palette.surface
+                                        })
+                                        .when(selected, |dot| {
+                                            dot.child(
+                                                div()
+                                                    .size(rems(0.35))
+                                                    .rounded_full()
+                                                    .bg(palette.white),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(summary),
+                        )
+                },
+            )))
+            .when(!workflows.is_empty(), |col| {
+                col.child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(palette.text_muted)
+                                .child("감지된 워크플로"),
+                        )
+                        .child(pill_badge(
+                            if ci { "CI 읽는 중" } else { "미연동" },
+                            if ci { PillTone::Info } else { PillTone::Warning },
+                            palette,
+                            None,
+                        ))
+                        .children(workflows.iter().map(|wf| {
+                            pill_badge(
+                                wf.clone(),
+                                if ci { PillTone::Info } else { PillTone::Neutral },
+                                palette,
+                                None,
+                            )
+                        })),
+                )
+            }),
+    );
 
     if let Some(err) = &ps.check_run_error {
         card = card.child(
@@ -2547,13 +2636,20 @@ fn render_repo_review_section(shell: &DesktopShell, palette: &TpPalette) -> AnyE
         None,
         palette,
     )
-    .child(setting_row(
-        "수정 왕복 한도 (max_rework_rounds)",
-        Some("비우면 전역 설정을 따라요. 0 = 제한 없음.".to_string()),
-        div()
-            .w(px(140.0))
-            .child(Input::new(&ps.inputs.repo_rework_rounds))
-            .into_any_element(),
+    .child(setting_row_with_tip(
+        "수정 왕복 한도",
+        None,
+        Some((
+            "repo-rework-rounds-tip",
+            "비우면 전역 설정을 따라요. 0 = 제한 없음.",
+        )),
+        unit_input_row(
+            Input::new(&ps.inputs.repo_rework_rounds).into_any_element(),
+            100.0,
+            "회",
+            Some("비움 = 전역 · 0 = 무제한"),
+            palette,
+        ),
         palette,
     ))
     .into_any_element()
@@ -2569,7 +2665,7 @@ fn render_repo_garden_section(
 
     section_card(
         "정원사 (Gardener)",
-        Some("이 레포의 반복 실수 분석 주기와 자동 티켓 발행 방식을 정해요.".to_string()),
+        None,
         None,
         palette,
     )
@@ -2654,17 +2750,118 @@ fn render_repo_garden_section(
         },
         palette,
     ))
-    .child(setting_row(
-        "최대 PR · 최소 발생 · 최소 머지",
+    .child(setting_row_with_tip(
+        "회당 최대 발행 티켓",
         None,
-        h_flex()
-            .gap_2()
-            .child(div().w(px(90.0)).child(Input::new(&ps.inputs.garden_max_prs)))
-            .child(div().w(px(90.0)).child(Input::new(&ps.inputs.garden_min_occ)))
-            .child(div().w(px(90.0)).child(Input::new(&ps.inputs.garden_min_merged)))
-            .into_any_element(),
+        Some((
+            "repo-garden-max-prs-tip",
+            "한 번의 정원사 실행에서 발행할 최대 티켓 수예요.",
+        )),
+        unit_input_row(
+            Input::new(&ps.inputs.garden_max_prs).into_any_element(),
+            90.0,
+            "개",
+            Some("1–10"),
+            palette,
+        ),
         palette,
     ))
+    .child(setting_row_with_tip(
+        "최소 반복 PR 수",
+        None,
+        Some((
+            "repo-garden-min-occ-tip",
+            "서로 다른 PR에서 이 횟수 이상 반복된 실수만 티켓으로 만들어요.",
+        )),
+        unit_input_row(
+            Input::new(&ps.inputs.garden_min_occ).into_any_element(),
+            90.0,
+            "회",
+            Some("1–20"),
+            palette,
+        ),
+        palette,
+    ))
+    .child(setting_row_with_tip(
+        "최소 머지 PR 수",
+        None,
+        Some((
+            "repo-garden-min-merged-tip",
+            "지난 실행 이후 머지된 PR이 이 수 이상이거나 새 열린 지적이 있어야 실행해요.",
+        )),
+        unit_input_row(
+            Input::new(&ps.inputs.garden_min_merged).into_any_element(),
+            90.0,
+            "개",
+            Some("0–100"),
+            palette,
+        ),
+        palette,
+    ))
+    .child(setting_row(
+        "분석 대상 (scope)",
+        Some("하나 이상 선택해야 해요.".to_string()),
+        {
+            let mut row = h_flex().flex_wrap().gap_3();
+            for (key, label) in GARDEN_SCOPE_OPTIONS {
+                let checked = g.scope.iter().any(|s| s == *key);
+                let is_last_checked = checked && g.scope.len() == 1;
+                let id = gpui_kit::SharedString::from(format!("repo-garden-scope-{key}"));
+                let toggle = if is_last_checked {
+                    toggle_switch_disabled(id, true, true, *label, palette, |_, _, _| {})
+                } else {
+                    let key_owned = (*key).to_string();
+                    toggle_switch(
+                        id,
+                        checked,
+                        *label,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            let entry = this
+                                .project_settings_state
+                                .repo_draft
+                                .garden
+                                .get_or_insert_with(RepoGardenConf::default);
+                            toggle_garden_scope(&mut entry.scope, &key_owned, !checked);
+                            cx.notify();
+                        }),
+                    )
+                };
+                row = row.child(toggle);
+            }
+            row.into_any_element()
+        },
+        palette,
+    ))
+    .child(setting_row(
+        "수동 /no-prose 감사 허용",
+        Some("정기 실행에는 넣지 않고, 수동 버튼이나 CLI(tp gardener prose-audit)로 실행할 때만 사용해요.".to_string()),
+        {
+            let cur = g.prose_audit;
+            toggle_switch(
+                "repo-garden-prose-audit",
+                cur,
+                if cur { "허용" } else { "꺼짐" },
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    let entry = this
+                        .project_settings_state
+                        .repo_draft
+                        .garden
+                        .get_or_insert_with(RepoGardenConf::default);
+                    entry.prose_audit = !cur;
+                    cx.notify();
+                }),
+            )
+        },
+        palette,
+    ))
+    .child(
+        div()
+            .text_size(text_badge_size())
+            .text_color(palette.text_muted)
+            .child("수동 /no-prose 감사 티켓 발행은 웹 설정 또는 CLI(tp gardener prose-audit)에서 실행할 수 있어요."),
+    )
     .into_any_element()
 }
 
@@ -2921,6 +3118,33 @@ fn apply_notion_draft_reset(
     contains
 }
 
+const GARDEN_SCOPE_OPTIONS: &[(&str, &str)] = &[
+    ("findings", "리뷰 지적 (findings)"),
+    ("checks", "로컬 체크 (checks)"),
+    ("reverts", "리버트 커밋 (reverts)"),
+];
+
+fn toggle_garden_scope(scope: &mut Vec<String>, item: &str, checked: bool) {
+    if !checked && scope.len() <= 1 && scope.iter().any(|s| s == item) {
+        return;
+    }
+    let next: Vec<String> = GARDEN_SCOPE_OPTIONS
+        .iter()
+        .map(|(k, _)| *k)
+        .filter(|k| {
+            if *k == item {
+                checked
+            } else {
+                scope.iter().any(|s| s == k)
+            }
+        })
+        .map(ToOwned::to_owned)
+        .collect();
+    if !next.is_empty() {
+        *scope = next;
+    }
+}
+
 fn garden_input_values(garden: Option<&RepoGardenConf>) -> [String; 3] {
     let Some(g) = garden else {
         return [String::new(), String::new(), String::new()];
@@ -3019,6 +3243,51 @@ mod tests {
         assert!(!garden_obj.contains_key("max_prs"));
         assert!(!garden_obj.contains_key("min_occurrences"));
         assert!(!garden_obj.contains_key("min_merged_prs"));
+    }
+
+    #[test]
+    fn repo_garden_prose_audit_and_scope_round_trip_and_min_one_invariant() {
+        let orig = RepoConf {
+            garden: Some(RepoGardenConf {
+                enabled: true,
+                prose_audit: true,
+                scope: vec!["findings".to_string(), "reverts".to_string()],
+                ..RepoGardenConf::default()
+            }),
+            ..RepoConf::default()
+        };
+        let [max_prs, min_occ, min_merged] = garden_input_values(orig.garden.as_ref());
+        let mut draft = orig.clone();
+        apply_garden_inputs(&mut draft.garden, &max_prs, &min_occ, &min_merged);
+        // Clean round-trip preserves prose_audit and scope.
+        assert_eq!(serialize_repo_draft(&draft), serialize_repo_draft(&orig));
+
+        // Toggling prose_audit makes the draft dirty.
+        let mut toggled_audit = draft.clone();
+        toggled_audit.garden.as_mut().unwrap().prose_audit = false;
+        assert_ne!(
+            serialize_repo_draft(&toggled_audit),
+            serialize_repo_draft(&orig)
+        );
+        assert_eq!(
+            serialize_repo_draft(&toggled_audit)["garden"]["prose_audit"],
+            serde_json::json!(false)
+        );
+
+        // Scope toggle maintains canonical order and enforces at least 1 selected item.
+        let scope = &mut draft.garden.as_mut().unwrap().scope;
+        toggle_garden_scope(scope, "checks", true);
+        assert_eq!(scope, &vec!["findings", "checks", "reverts"]);
+
+        toggle_garden_scope(scope, "checks", false);
+        assert_eq!(scope, &vec!["findings", "reverts"]);
+
+        toggle_garden_scope(scope, "reverts", false);
+        assert_eq!(scope, &vec!["findings"]);
+
+        // Cannot remove the last remaining scope item.
+        toggle_garden_scope(scope, "findings", false);
+        assert_eq!(scope, &vec!["findings"]);
     }
 
     fn make_check(name: &str, cmd: &str, off: Option<bool>) -> CheckCmd {

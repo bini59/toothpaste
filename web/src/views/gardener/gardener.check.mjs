@@ -41,10 +41,12 @@ test("Gardener UI adheres to design tokens, helpers preserve repo fields, and al
       formatDuration,
       formatRecurrenceChange,
       formatRecurrenceRate,
+      formatRecurrenceSource,
       formatTarget,
       formatTrigger,
       normalizeRepoGarden,
       prLabel,
+      recurrenceTicketKey,
       repoSettingsHref,
       summarizeRecurrence,
     } = await vite.ssrLoadModule("/src/views/gardener/format.ts");
@@ -72,6 +74,8 @@ test("Gardener UI adheres to design tokens, helpers preserve repo fields, and al
     assert.equal(formatRecurrenceChange(25), "+25%");
     assert.equal(formatRecurrenceRate(null), "-");
     assert.equal(formatRecurrenceRate(0.3333), "33%");
+    assert.equal(formatRecurrenceSource(12), "제안 #12");
+    assert.equal(formatRecurrenceSource(null), "자동 발행");
 
     const projects = [{
       id: "proj-tp",
@@ -297,13 +301,44 @@ test("Gardener UI adheres to design tokens, helpers preserve repo fields, and al
         change_pct: -100.0,
         status: "no_recurrence",
       },
+      {
+        proposal_id: null,
+        repo: "toothpaste",
+        title: "[gardener][toothpaste] auto ticket security guard",
+        category: "security",
+        path: "src/auth.py",
+        symbol: "check",
+        ticket_key: "TP-280",
+        ticket_gid: "gh:example/toothpaste#280",
+        ticket_url: "https://github.com/example/toothpaste/issues/280",
+        decided_at: null,
+        completed_at: "2026-12-05T10:00:00Z",
+        window_days: 30,
+        observed_after_days: 2.1,
+        before_findings: 3,
+        after_findings: 0,
+        before_prs: 2,
+        after_prs: 0,
+        before_reviewed_prs: 4,
+        after_reviewed_prs: 2,
+        before_rate: 0.5,
+        after_rate: 0,
+        rate_delta: -0.5,
+        change_pct: -100.0,
+        status: "no_recurrence",
+      },
     ];
+    assert.equal(recurrenceTicketKey(sampleRecurrenceTickets[0]), "proposal:12");
+    assert.equal(
+      recurrenceTicketKey(sampleRecurrenceTickets[2]),
+      "ticket:toothpaste:gh:example/toothpaste#280:2026-12-05T10:00:00Z",
+    );
     const sampleRecurrence = summarizeRecurrence(sampleRecurrenceTickets, 30);
-    assert.equal(sampleRecurrence.summary.completed_tickets, 2);
-    assert.equal(sampleRecurrence.summary.before_findings, 6);
+    assert.equal(sampleRecurrence.summary.completed_tickets, 3);
+    assert.equal(sampleRecurrence.summary.before_findings, 9);
     assert.equal(sampleRecurrence.summary.after_findings, 1);
-    assert.equal(sampleRecurrence.summary.no_recurrence_count, 1);
-    assert.equal(sampleRecurrence.summary.improved_count, 2);
+    assert.equal(sampleRecurrence.summary.no_recurrence_count, 2);
+    assert.equal(sampleRecurrence.summary.improved_count, 3);
 
     const sampleOverview = {
       global_enabled: false,
@@ -389,6 +424,7 @@ test("Gardener UI adheres to design tokens, helpers preserve repo fields, and al
       qc.setQueryData(queryKeys.gardenerRuns({ limit: 50, offset: 0 }), { runs: sampleRuns, total: sampleRuns.length });
     });
     assert.match(overviewHtml, /전역 정원사/);
+    assert.match(overviewHtml, /정기 꺼짐 · 수동 가능/);
     assert.match(overviewHtml, /global\.garden\.enabled/);
     assert.match(overviewHtml, /toothpaste/);
     assert.match(overviewHtml, /other-app/);
@@ -465,7 +501,7 @@ test("Gardener UI adheres to design tokens, helpers preserve repo fields, and al
       }),
     );
     assert.match(recurrenceEmptyHtml, /재발률 추적/);
-    assert.match(recurrenceEmptyHtml, /아직 완료된 승인 정원사 티켓이 없어/);
+    assert.match(recurrenceEmptyHtml, /아직 완료된 정원사 티켓이 없어/);
 
     const recurrenceFullHtml = renderWithClient(
       createElement(GardenerRecurrence, {
@@ -474,9 +510,13 @@ test("Gardener UI adheres to design tokens, helpers preserve repo fields, and al
       }),
     );
     assert.match(recurrenceFullHtml, /완료된 정원사 티켓/);
-    assert.match(recurrenceFullHtml, /2건/);
+    assert.match(recurrenceFullHtml, /3건/);
     assert.match(recurrenceFullHtml, /TP-270/);
+    assert.match(recurrenceFullHtml, /TP-280/);
     assert.match(recurrenceFullHtml, /OTH-14/);
+    assert.match(recurrenceFullHtml, /제안 #12/);
+    assert.match(recurrenceFullHtml, /자동 발행/);
+    assert.doesNotMatch(recurrenceFullHtml, /#null/);
     assert.match(recurrenceFullHtml, /개선됨/);
     assert.match(recurrenceFullHtml, /재발 없음/);
 
@@ -487,6 +527,7 @@ test("Gardener UI adheres to design tokens, helpers preserve repo fields, and al
       }),
     );
     assert.match(recurrenceFilteredHtml, /TP-270/);
+    assert.match(recurrenceFilteredHtml, /TP-280/);
     assert.doesNotMatch(recurrenceFilteredHtml, /OTH-14/);
 
     // 6. GardenerHistory directly

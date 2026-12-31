@@ -358,6 +358,7 @@ impl DesktopShell {
                         this.project_settings_state.repo_synced = false;
                         this.global_settings_state.error = None;
                         this.reconcile_onboard_modal_draft();
+                        this.onboard_schedule_clone_preview();
                     }
                     Err(e) => {
                         this.global_settings_state.error = Some(e.to_string());
@@ -1055,9 +1056,12 @@ impl DesktopShell {
                         if ls.state == "done" {
                             this.global_settings_state.active_login_tool = None;
                             this.global_settings_state.login_state = None;
+                            this.global_settings_state.login_started_at = None;
                             this.refresh_agent_accounts(true, cx);
                         } else {
                             let should_poll = tool_name == "codex" && ls.state == "pending";
+                            this.global_settings_state.login_started_at =
+                                ls.code.as_ref().map(|_| std::time::Instant::now());
                             this.global_settings_state.login_state = Some(ls);
                             if should_poll {
                                 this.poll_agent_tool_login_loop(&tool_name);
@@ -1084,7 +1088,19 @@ impl DesktopShell {
             for _ in 0..180 {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 match client.poll_agent_login(&tool_name).await {
-                    Ok(r) if r.state == "pending" => continue,
+                    Ok(r) if r.state == "pending" => {
+                        let pid = profile_id.clone();
+                        let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(Box::new(
+                            move |this, cx| {
+                                if this.active_profile_id.as_deref() == Some(pid.as_str())
+                                    && this.global_settings_state.login_state.is_some()
+                                {
+                                    cx.notify();
+                                }
+                            },
+                        ))));
+                        continue;
+                    }
                     Ok(r) => {
                         let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(Box::new(
                             move |this, cx| {
@@ -1093,6 +1109,7 @@ impl DesktopShell {
                                 }
                                 this.global_settings_state.active_login_tool = None;
                                 this.global_settings_state.login_state = None;
+                                this.global_settings_state.login_started_at = None;
                                 if r.state == "done" || r.state == "idle" {
                                     this.refresh_agent_accounts(true, cx);
                                 } else {
@@ -1113,6 +1130,7 @@ impl DesktopShell {
                                 }
                                 this.global_settings_state.active_login_tool = None;
                                 this.global_settings_state.login_state = None;
+                                this.global_settings_state.login_started_at = None;
                                 this.global_settings_state.login_error = Some(e.to_string());
                                 cx.notify();
                             },
@@ -1133,6 +1151,7 @@ impl DesktopShell {
     ) {
         self.global_settings_state.active_login_tool = Some(tool.to_string());
         self.global_settings_state.login_state = None;
+        self.global_settings_state.login_started_at = None;
         self.global_settings_state.login_secret_kind = Some(kind.to_string());
         self.global_settings_state.login_error = None;
         self.global_settings_state
@@ -1177,6 +1196,7 @@ impl DesktopShell {
                     Ok(_) => {
                         this.global_settings_state.active_login_tool = None;
                         this.global_settings_state.login_state = None;
+                        this.global_settings_state.login_started_at = None;
                         this.global_settings_state.login_secret_kind = None;
                         this.refresh_agent_accounts(true, cx);
                     }
@@ -1197,6 +1217,7 @@ impl DesktopShell {
         let tool_name = tool.to_string();
         self.global_settings_state.active_login_tool = None;
         self.global_settings_state.login_state = None;
+        self.global_settings_state.login_started_at = None;
         self.global_settings_state.login_secret_kind = None;
         self.runtime.spawn(async move {
             let _ = client.cancel_agent_login(&tool_name).await;
@@ -1661,6 +1682,8 @@ impl DesktopShell {
                     Ok(dev) => {
                         let interval = dev.interval.max(5);
                         this.global_settings_state.github_device = Some(dev);
+                        this.global_settings_state.github_device_started_at =
+                            Some(std::time::Instant::now());
                         this.poll_github_device_loop(interval);
                     }
                     Err(e) => this.global_settings_state.github_error = Some(e.to_string()),
@@ -1684,6 +1707,16 @@ impl DesktopShell {
                         if let Some(next_i) = r.interval {
                             interval_s = next_i.max(5);
                         }
+                        let pid = profile_id.clone();
+                        let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(Box::new(
+                            move |this, cx| {
+                                if this.active_profile_id.as_deref() == Some(pid.as_str())
+                                    && this.global_settings_state.github_device.is_some()
+                                {
+                                    cx.notify();
+                                }
+                            },
+                        ))));
                     }
                     Ok(_) => {
                         let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(Box::new(
@@ -1692,6 +1725,7 @@ impl DesktopShell {
                                     return;
                                 }
                                 this.global_settings_state.github_device = None;
+                                this.global_settings_state.github_device_started_at = None;
                                 this.load_github_status(cx);
                                 cx.notify();
                             },
@@ -1705,6 +1739,7 @@ impl DesktopShell {
                                     return;
                                 }
                                 this.global_settings_state.github_device = None;
+                                this.global_settings_state.github_device_started_at = None;
                                 this.global_settings_state.github_error = Some(e.to_string());
                                 cx.notify();
                             },
@@ -2174,6 +2209,7 @@ impl DesktopShell {
                         .and_then(|d| d.state.as_deref())
                         .unwrap_or("");
                     let finished = st == "done" || st == "failed";
+                    let done_state = st.to_string();
                     let info_clone = info.clone();
                     let pid = profile_id.clone();
                     let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(Box::new(move |this, cx| {
@@ -2183,6 +2219,11 @@ impl DesktopShell {
                         this.global_settings_state.server_update = Some(info_clone);
                         if finished {
                             this.global_settings_state.server_update_job_id = None;
+                            this.global_settings_state.server_update_result = Some(if done_state == "done" {
+                                "ok".to_string()
+                            } else {
+                                "fail".to_string()
+                            });
                             this.refresh_board_state(cx);
                         }
                         cx.notify();
@@ -2445,5 +2486,26 @@ impl DesktopShell {
 
     pub(crate) fn open_project_settings_tab(&mut self, project_id: String, cx: &mut Context<Self>) {
         self.open_project(project_id, ProjectTab::Settings, None, cx);
+    }
+
+    pub(crate) fn open_repo_garden_settings(
+        &mut self,
+        repo: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project_id = self
+            .chat_state
+            .projects
+            .iter()
+            .find(|p| p.repos.iter().any(|r| r.name == repo))
+            .map(|p| p.id.clone());
+        if let Some(pid) = project_id {
+            self.open_project(pid, ProjectTab::Settings, None, cx);
+            self.select_project_settings_repo(repo, window, cx);
+            self.select_project_settings_section(ProjectSettingsSection::RepoGarden, window, cx);
+        } else {
+            self.open_global_settings_section(GlobalSettingsSection::Garden, cx);
+        }
     }
 }

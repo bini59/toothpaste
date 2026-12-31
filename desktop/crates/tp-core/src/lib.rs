@@ -30,19 +30,21 @@ pub const TP_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use automations::{
     AGENT_MODE_POOL, AGENT_MODE_SINGLE, AGENT_POOL_ROLES, AgentConf, AgentPoolEntry,
-    BUILDER_CREATE_EXAMPLES, BUILDER_EDIT_EXAMPLES, DEFAULT_ROUTINE_TIMEOUT_MIN,
-    DEFAULT_ROUTINE_TIMEZONE, MAX_ROUTINE_DESC_LEN, MAX_ROUTINE_INTERVAL_MIN, MAX_ROUTINE_NAME_LEN,
-    MAX_ROUTINE_PROMPT_LEN, Routine, RoutineBuilderApplyResponse, RoutineBuilderBusy,
-    RoutineBuilderChat, RoutineBuilderCreateResponse, RoutineBuilderMessage,
-    RoutineBuilderMessagesResponse, RoutineBuilderSendResponse, RoutineBuilderStopResponse,
-    RoutineCreatePayload, RoutineCreateResponse, RoutineDeleteResponse, RoutineDetailResponse,
-    RoutineDraft, RoutineMutationResponse, RoutineNotifyMode, RoutineRun, RoutineRunDetailResponse,
+    BUILDER_CREATE_EXAMPLES, BUILDER_EDIT_EXAMPLES, CRON_PRESETS, CronNextRunPreview,
+    DEFAULT_ROUTINE_TIMEOUT_MIN, DEFAULT_ROUTINE_TIMEZONE, MAX_ROUTINE_DESC_LEN,
+    MAX_ROUTINE_INTERVAL_MIN, MAX_ROUTINE_NAME_LEN, MAX_ROUTINE_PROMPT_LEN, Routine,
+    RoutineBuilderApplyResponse, RoutineBuilderBusy, RoutineBuilderChat,
+    RoutineBuilderCreateResponse, RoutineBuilderMessage, RoutineBuilderMessagesResponse,
+    RoutineBuilderSendResponse, RoutineBuilderStopResponse, RoutineCreatePayload,
+    RoutineCreateResponse, RoutineDeleteResponse, RoutineDetailResponse, RoutineDraft,
+    RoutineMutationResponse, RoutineNotifyMode, RoutineRun, RoutineRunDetailResponse,
     RoutineRunLogTail, RoutineRunNowResponse, RoutineRunStatus, RoutineRunStopResponse,
     RoutineRunTokens, RoutineRunTrigger, RoutineRunsResponse, RoutineScheduleKind,
     RoutineScheduleSpec, RoutineStats, RoutineUpdatePayload, RoutinesResponse, WEEKDAY_LABELS,
     describe_cron_korean, format_duration_korean, format_routine_schedule,
-    format_routine_schedule_preview, parse_hhmm, role_supports_agent_pool, routine_target_label,
-    strip_routine_draft_fences, validate_cron_expr, validate_routine_draft,
+    format_routine_schedule_preview, parse_hhmm, preview_cron_next_run, role_supports_agent_pool,
+    routine_target_label, split_cron_fields, strip_routine_draft_fences, validate_cron_expr,
+    validate_routine_draft,
 };
 pub use board::{
     BLOCKED_STAGES, BOARD_COLUMNS, BoardColumnData, BoardColumnId, BoardColumnSpec, BoardItem,
@@ -110,7 +112,8 @@ pub use gardener::{
     GardenerRunLogResponse, GardenerRunLogTail, GardenerRunStatus, GardenerRunTrigger,
     GardenerRunTriggerResponse, GardenerRunsResponse, GardenerTicketRef, RepoGardenConf,
     ReviewFinding, ReviewFindingStatus, ReviewFindingSummary, build_repo_garden_patch,
-    finding_category_label, format_gardener_target, format_pr_label, format_recurrence_change,
+    finding_category_label, format_gardener_target, format_observed_days, format_pr_label,
+    format_recurrence_change,
     format_recurrence_rate, summarize_recurrence,
 };
 pub use inbox::{

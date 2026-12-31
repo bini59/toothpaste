@@ -1,5 +1,5 @@
 use crate::board::StageTone;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -357,11 +357,21 @@ pub struct GardenerProposal {
     pub created_at: String,
 }
 
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct GardenerOpenTicket {
     pub gid: String,
+    #[serde(deserialize_with = "null_to_default")]
     pub key: String,
+    #[serde(deserialize_with = "null_to_default")]
     pub name: String,
     pub url: Option<String>,
     pub stage: String,
@@ -371,6 +381,7 @@ pub struct GardenerOpenTicket {
 #[serde(default)]
 pub struct GardenerOpenPr {
     pub url: String,
+    #[serde(deserialize_with = "null_to_default")]
     pub number: i64,
     pub title: Option<String>,
     pub ticket_gid: Option<String>,
@@ -400,7 +411,7 @@ pub struct GardenerRepoStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct GardenerRecurrenceTicket {
-    pub proposal_id: i64,
+    pub proposal_id: Option<i64>,
     pub repo: String,
     pub title: String,
     pub category: String,
@@ -412,7 +423,7 @@ pub struct GardenerRecurrenceTicket {
     pub decided_at: Option<String>,
     pub completed_at: String,
     pub window_days: u32,
-    pub observed_after_days: u32,
+    pub observed_after_days: f64,
     pub before_findings: usize,
     pub after_findings: usize,
     pub before_prs: usize,
@@ -556,6 +567,7 @@ pub struct GardenerFindingsResponse {
 pub struct GardenerTicketRef {
     pub key: String,
     pub gid: String,
+    #[serde(deserialize_with = "null_to_default")]
     pub url: String,
     pub source: String,
 }
@@ -648,6 +660,18 @@ pub fn format_recurrence_rate(rate: Option<f64>) -> String {
         return "-".to_string();
     }
     format!("{}%", (r * 100.0).round() as i64)
+}
+
+pub fn format_observed_days(days: f64) -> String {
+    if !days.is_finite() || days <= 0.0 {
+        return "0일".to_string();
+    }
+    let rounded = (days * 10.0).round() / 10.0;
+    if rounded.fract().abs() < f64::EPSILON {
+        format!("{}일", rounded as i64)
+    } else {
+        format!("{rounded:.1}일")
+    }
 }
 
 fn pct_change(before: usize, after: usize) -> Option<f64> {
@@ -790,7 +814,7 @@ mod tests {
     fn summarizes_recurrence_and_formats_labels() {
         let tickets = vec![
             GardenerRecurrenceTicket {
-                proposal_id: 1,
+                proposal_id: Some(1),
                 repo: "bini59/toothpaste".to_string(),
                 title: "Add strict lint".to_string(),
                 category: "dead-code".to_string(),
@@ -802,7 +826,7 @@ mod tests {
                 ..Default::default()
             },
             GardenerRecurrenceTicket {
-                proposal_id: 2,
+                proposal_id: Some(2),
                 repo: "bini59/toothpaste".to_string(),
                 title: "Guard null path".to_string(),
                 category: "boundary".to_string(),
@@ -841,5 +865,83 @@ mod tests {
         assert_eq!(patched["garden"]["mode"], "auto_ticket");
         assert_eq!(patched["garden"]["interval"], "daily");
         assert_eq!(patched["garden"]["prose_audit"], true);
+    }
+
+    #[test]
+    fn format_observed_days_strips_trailing_zero_and_clamps_invalid() {
+        assert_eq!(format_observed_days(0.0), "0일");
+        assert_eq!(format_observed_days(-2.5), "0일");
+        assert_eq!(format_observed_days(f64::NAN), "0일");
+        assert_eq!(format_observed_days(3.0), "3일");
+        assert_eq!(format_observed_days(30.0), "30일");
+        assert_eq!(format_observed_days(3.2), "3.2일");
+        assert_eq!(format_observed_days(3.26), "3.3일");
+    }
+
+    #[test]
+    fn deserializes_recurrence_float_days_and_nullable_fields() {
+        let overview: GardenerOverviewResponse = serde_json::from_value(json!({
+            "global_enabled": true,
+            "repos": [{
+                "repo": "bini59/toothpaste",
+                "open_gardener_tickets": [{
+                    "gid": "gh:bini59/toothpaste#1",
+                    "key": null,
+                    "name": null,
+                    "url": null,
+                    "stage": "in-progress"
+                }],
+                "open_gardener_prs": [{
+                    "url": "https://github.com/bini59/toothpaste/pull/42",
+                    "number": null,
+                    "title": null,
+                    "ticket_gid": null
+                }]
+            }],
+            "recurrence": {
+                "window_days": 30,
+                "tickets": [
+                    {
+                        "proposal_id": null,
+                        "repo": "bini59/toothpaste",
+                        "title": "Auto ticket rule",
+                        "category": "dead-code",
+                        "observed_after_days": 3.2,
+                        "window_days": 30,
+                        "status": "observing"
+                    },
+                    {
+                        "proposal_id": 7,
+                        "repo": "bini59/toothpaste",
+                        "title": "Proposal rule",
+                        "category": "boundary",
+                        "observed_after_days": 0.0,
+                        "window_days": 30,
+                        "status": "observing"
+                    }
+                ]
+            }
+        }))
+        .expect("GardenerOverviewResponse with float observed_after_days and nulls");
+
+        let repo = &overview.repos[0];
+        assert_eq!(repo.open_gardener_tickets[0].key, "");
+        assert_eq!(repo.open_gardener_tickets[0].name, "");
+        assert_eq!(repo.open_gardener_prs[0].number, 0);
+
+        let rec = overview.recurrence.as_ref().expect("recurrence");
+        assert_eq!(rec.tickets[0].proposal_id, None);
+        assert_eq!(rec.tickets[0].observed_after_days, 3.2);
+        assert_eq!(rec.tickets[1].proposal_id, Some(7));
+        assert_eq!(rec.tickets[1].observed_after_days, 0.0);
+
+        let ticket_ref: GardenerTicketRef = serde_json::from_value(json!({
+            "key": "TOOTHPASTE-1",
+            "gid": "gh:bini59/toothpaste#1",
+            "url": null,
+            "source": "github"
+        }))
+        .expect("GardenerTicketRef with null url");
+        assert_eq!(ticket_ref.url, "");
     }
 }

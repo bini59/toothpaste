@@ -19,13 +19,13 @@ use gpui_kit::{
 };
 use std::collections::BTreeSet;
 use tp_core::{
-    BUILDER_CREATE_EXAMPLES, BUILDER_EDIT_EXAMPLES, DEFAULT_ROUTINE_TIMEOUT_MIN,
+    BUILDER_CREATE_EXAMPLES, BUILDER_EDIT_EXAMPLES, CRON_PRESETS, DEFAULT_ROUTINE_TIMEOUT_MIN,
     DEFAULT_ROUTINE_TIMEZONE, RequestSeq, Routine, RoutineBuilderBusy, RoutineBuilderChat,
     RoutineBuilderMessage, RoutineDraft, RoutineNotifyMode, RoutineRun, RoutineRunDetailResponse,
     RoutineRunStatus, RoutineScheduleKind, RoutineScheduleSpec, RoutineStats, ServerProfile,
     WEEKDAY_LABELS, format_duration_korean, format_routine_schedule,
-    format_routine_schedule_preview, parse_hhmm, routine_target_label, strip_routine_draft_fences,
-    validate_cron_expr, validate_routine_draft,
+    format_routine_schedule_preview, parse_hhmm, preview_cron_next_run, routine_target_label,
+    split_cron_fields, strip_routine_draft_fences, validate_cron_expr, validate_routine_draft,
 };
 
 pub const ROUTINE_RUNS_PAGE_LIMIT: u32 = 50;
@@ -91,7 +91,11 @@ pub struct RoutineInputs {
     pub description: Entity<InputState>,
     pub interval: Entity<InputState>,
     pub time: Entity<InputState>,
-    pub cron: Entity<InputState>,
+    pub cron_min: Entity<InputState>,
+    pub cron_hour: Entity<InputState>,
+    pub cron_dom: Entity<InputState>,
+    pub cron_mon: Entity<InputState>,
+    pub cron_dow: Entity<InputState>,
     pub timezone: Entity<InputState>,
     pub timeout: Entity<InputState>,
     pub prompt: Entity<TextareaState>,
@@ -106,11 +110,11 @@ impl RoutineInputs {
         });
         let interval = cx.new(|cx| InputState::new(window, cx).placeholder("1").default_value("1"));
         let time = cx.new(|cx| InputState::new(window, cx).placeholder("09:00").default_value("09:00"));
-        let cron = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("0 9 * * 1-5")
-                .default_value("0 9 * * 1-5")
-        });
+        let cron_min = cx.new(|cx| InputState::new(window, cx).placeholder("0").default_value("0"));
+        let cron_hour = cx.new(|cx| InputState::new(window, cx).placeholder("9").default_value("9"));
+        let cron_dom = cx.new(|cx| InputState::new(window, cx).placeholder("*").default_value("*"));
+        let cron_mon = cx.new(|cx| InputState::new(window, cx).placeholder("*").default_value("*"));
+        let cron_dow = cx.new(|cx| InputState::new(window, cx).placeholder("1-5").default_value("1-5"));
         let timezone = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(DEFAULT_ROUTINE_TIMEZONE)
@@ -136,12 +140,53 @@ impl RoutineInputs {
             description,
             interval,
             time,
-            cron,
+            cron_min,
+            cron_hour,
+            cron_dom,
+            cron_mon,
+            cron_dow,
             timezone,
             timeout,
             prompt,
             builder_chat,
         }
+    }
+
+    pub fn set_cron_expr(
+        &self,
+        expr: &str,
+        window: &mut Window,
+        cx: &mut Context<DesktopShell>,
+    ) {
+        let [m, h, dom, mon, dow] = split_cron_fields(expr);
+        self.cron_min.update(cx, |s, cx| s.set_value(m, window, cx));
+        self.cron_hour.update(cx, |s, cx| s.set_value(h, window, cx));
+        self.cron_dom.update(cx, |s, cx| s.set_value(dom, window, cx));
+        self.cron_mon.update(cx, |s, cx| s.set_value(mon, window, cx));
+        self.cron_dow.update(cx, |s, cx| s.set_value(dow, window, cx));
+    }
+
+    pub fn cron_parts(&self, cx: &Context<DesktopShell>) -> [String; 5] {
+        [
+            self.cron_min.read(cx).value().trim().to_string(),
+            self.cron_hour.read(cx).value().trim().to_string(),
+            self.cron_dom.read(cx).value().trim().to_string(),
+            self.cron_mon.read(cx).value().trim().to_string(),
+            self.cron_dow.read(cx).value().trim().to_string(),
+        ]
+    }
+
+    pub fn validate_cron_inputs(&self, cx: &Context<DesktopShell>) -> Result<String, String> {
+        let parts = self.cron_parts(cx);
+        for part in &parts {
+            if part.is_empty() {
+                return Err("5개 필드(분·시·일·월·요일)를 모두 입력해 주세요.".to_string());
+            }
+            if part.chars().any(char::is_whitespace) {
+                return Err("각 Cron 칸에는 공백 없이 1개 필드만 입력해 주세요.".to_string());
+            }
+        }
+        validate_cron_expr(&parts.join(" "))
     }
 
     pub fn hydrate_from_draft(
@@ -209,8 +254,7 @@ impl RoutineInputs {
             .update(cx, |s, cx| s.set_value(interval_str, window, cx));
         self.time
             .update(cx, |s, cx| s.set_value(time_str, window, cx));
-        self.cron
-            .update(cx, |s, cx| s.set_value(cron_str, window, cx));
+        self.set_cron_expr(&cron_str, window, cx);
         self.timezone
             .update(cx, |s, cx| s.set_value(tz_str, window, cx));
         self.timeout
@@ -233,8 +277,7 @@ impl RoutineInputs {
             .update(cx, |s, cx| s.set_value("1", window, cx));
         self.time
             .update(cx, |s, cx| s.set_value("09:00", window, cx));
-        self.cron
-            .update(cx, |s, cx| s.set_value("0 9 * * 1-5", window, cx));
+        self.set_cron_expr("0 9 * * 1-5", window, cx);
         self.timezone.update(cx, |s, cx| {
             s.set_value(DEFAULT_ROUTINE_TIMEZONE, window, cx)
         });
@@ -286,8 +329,9 @@ impl RoutineInputs {
                 Ok(RoutineScheduleSpec::weekly(fields.days.clone(), h, m))
             }
             RoutineScheduleKind::Cron => {
-                let raw = self.cron.read(cx).value().to_string();
-                let norm = validate_cron_expr(&raw)?;
+                let norm = self.validate_cron_inputs(cx)?;
+                let tz = self.timezone.read(cx).value().to_string();
+                preview_cron_next_run(&norm, &tz, Utc::now())?;
                 Ok(RoutineScheduleSpec::cron(norm))
             }
         }
@@ -723,12 +767,6 @@ fn render_routine_list(
                     .child("등록된 자동화가 아직 없어요"),
             )
             .child(
-                div()
-                    .text_size(text_secondary_size())
-                    .text_color(palette.text_muted)
-                    .child("정해진 주기마다 PR 점검, 이슈 요약, 테스트 확인을 수행하는 사용자 정의 자동화를 만들어 보세요."),
-            )
-            .child(
                 Button::new("auto-empty-create")
                     .primary()
                     .icon(IconName::Plus)
@@ -1069,16 +1107,32 @@ fn render_routine_detail(
 
     let mut runs_section = v_flex().gap_2();
     if state.detail_runs.is_empty() {
+        let rid_run_empty = routine.id.clone();
         runs_section = runs_section.child(
-            div()
+            v_flex()
+                .items_center()
+                .gap_2p5()
                 .rounded_lg()
                 .border_1()
                 .border_color(palette.border)
                 .bg(palette.surface)
                 .p_5()
-                .text_size(text_secondary_size())
-                .text_color(palette.text_muted)
-                .child("아직 실행된 이력이 없어요. 상단의 '지금 실행' 버튼으로 바로 테스트해 볼 수 있습니다."),
+                .child(
+                    div()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.text_muted)
+                        .child("실행 이력이 없어요."),
+                )
+                .child(
+                    Button::new("rt-detail-empty-run")
+                        .small()
+                        .icon(IconName::Play)
+                        .disabled(busy || routine.running)
+                        .label("지금 실행")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.trigger_routine_now(rid_run_empty.clone(), cx);
+                        })),
+                ),
         );
     } else {
         for run in &state.detail_runs {
@@ -1521,9 +1575,10 @@ fn render_routine_builder(
             msg_list = msg_list
                 .child(
                     div()
-                        .text_size(text_secondary_size())
+                        .text_size(text_badge_size())
+                        .font_semibold()
                         .text_color(palette.text_muted)
-                        .child("AI와 대화하면 오른쪽 설정 초안이 자동으로 채워져요. 아래 예시로 시작해 보세요:"),
+                        .child("예시로 시작"),
                 )
                 .child(chips);
         } else {
@@ -1855,16 +1910,70 @@ fn render_routine_builder(
                 )
                 .into_any_element()
         }
-        RoutineScheduleKind::Cron => v_flex()
-            .gap_1()
-            .child(
-                div()
-                    .text_size(text_badge_size())
-                    .text_color(palette.text_muted)
-                    .child("Cron 표현식 (5개 필드: 분 시 일 월 요일, 0=일..6=토)"),
-            )
-            .child(Input::new(&inputs.cron))
-            .into_any_element(),
+        RoutineScheduleKind::Cron => {
+            let normalized_cron = inputs.cron_parts(cx).join(" ");
+
+            let mut preset_row = h_flex().gap_1p5().flex_wrap();
+            for (idx, (label, expr)) in CRON_PRESETS.iter().enumerate() {
+                let expr_owned = (*expr).to_string();
+                let active = normalized_cron == *expr;
+                preset_row = preset_row.child(
+                    Button::new(gpui_kit::SharedString::from(format!(
+                        "rf-cron-preset-{idx}"
+                    )))
+                    .small()
+                    .when(active, |b| b.primary())
+                    .label(*label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.routine_inputs.set_cron_expr(&expr_owned, window, cx);
+                        cx.notify();
+                    })),
+                );
+            }
+
+            let cron_fields_meta: [(&str, &str, &Entity<InputState>); 5] = [
+                ("분", "0-59", &inputs.cron_min),
+                ("시", "0-23", &inputs.cron_hour),
+                ("일", "1-31", &inputs.cron_dom),
+                ("월", "1-12", &inputs.cron_mon),
+                ("요일", "0=일..6=토", &inputs.cron_dow),
+            ];
+            let mut fields_row = h_flex().gap_2().flex_wrap();
+            for (lbl, range, ent) in cron_fields_meta {
+                fields_row = fields_row.child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(76.0))
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(text_badge_size())
+                                        .font_semibold()
+                                        .text_color(palette.text_main)
+                                        .child(lbl),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(rems(0.6875))
+                                        .text_color(palette.text_muted)
+                                        .child(range),
+                                ),
+                        )
+                        .child(Input::new(ent)),
+                );
+            }
+
+            v_flex()
+                .gap_2()
+                .child(preset_row)
+                .child(fields_row)
+                .into_any_element()
+        }
     };
 
     // Project selector chips
@@ -2062,28 +2171,98 @@ fn render_routine_builder(
                         )
                         .child(div().w(px(72.0)).child(Input::new(&inputs.timeout))),
                 )
-                .child(match preview {
-                    Ok(summary) => h_flex()
-                        .items_center()
-                        .gap_2()
-                        .rounded_md()
-                        .bg(palette.primary_scale.s50)
-                        .px_2p5()
-                        .py_1p5()
-                        .child(pill_badge("미리보기", PillTone::Primary, palette, None))
-                        .child(
-                            div()
-                                .text_size(text_badge_size())
-                                .font_semibold()
-                                .text_color(palette.text_main)
-                                .child(summary),
-                        )
-                        .into_any_element(),
-                    Err(err) => div()
-                        .text_size(text_badge_size())
-                        .text_color(palette.danger.s700)
-                        .child(err)
-                        .into_any_element(),
+                .child(if fields.schedule_kind == RoutineScheduleKind::Cron {
+                    let tz_val = inputs.timezone.read(cx).value().to_string();
+                    let cron_preview = inputs
+                        .validate_cron_inputs(cx)
+                        .and_then(|norm| preview_cron_next_run(&norm, &tz_val, Utc::now()));
+                    match cron_preview {
+                        Ok(p) => h_flex()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.surface)
+                            .px_2p5()
+                            .py_1p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .child(pill_badge("다음 실행", PillTone::Info, palette, None))
+                                    .child(
+                                        div()
+                                            .text_size(text_badge_size())
+                                            .font_semibold()
+                                            .text_color(palette.text_main)
+                                            .child(p.next_run_label),
+                                    )
+                                    .when_some(p.relative_label, |row, rel| {
+                                        row.child(
+                                            div()
+                                                .text_size(text_badge_size())
+                                                .text_color(palette.text_muted)
+                                                .child(format!("({rel})")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .when_some(p.description, |row, desc| {
+                                        row.child(
+                                            div()
+                                                .text_size(text_badge_size())
+                                                .font_semibold()
+                                                .text_color(palette.primary)
+                                                .child(desc),
+                                        )
+                                    })
+                                    .child(pill_badge(p.normalized, PillTone::Neutral, palette, None)),
+                            )
+                            .into_any_element(),
+                        Err(err) => div()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(palette.danger.s200)
+                            .bg(palette.danger.s50)
+                            .px_2p5()
+                            .py_1p5()
+                            .text_size(text_badge_size())
+                            .text_color(palette.danger.s700)
+                            .child(err)
+                            .into_any_element(),
+                    }
+                } else {
+                    match preview {
+                        Ok(summary) => h_flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded_md()
+                            .bg(palette.primary_scale.s50)
+                            .px_2p5()
+                            .py_1p5()
+                            .child(pill_badge("미리보기", PillTone::Primary, palette, None))
+                            .child(
+                                div()
+                                    .text_size(text_badge_size())
+                                    .font_semibold()
+                                    .text_color(palette.text_main)
+                                    .child(summary),
+                            )
+                            .into_any_element(),
+                        Err(err) => div()
+                            .text_size(text_badge_size())
+                            .text_color(palette.danger.s700)
+                            .child(err)
+                            .into_any_element(),
+                    }
                 }),
         )
         .child(
