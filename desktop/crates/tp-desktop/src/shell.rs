@@ -1897,17 +1897,34 @@ impl DesktopShell {
                 }
             },
         ));
-        for sched_input in [
-            &routine_inputs.interval,
-            &routine_inputs.time,
-            &routine_inputs.cron,
-            &routine_inputs.timezone,
-        ] {
+        for sched_input in [&routine_inputs.interval, &routine_inputs.time, &routine_inputs.timezone] {
             subscriptions.push(cx.subscribe(sched_input, |_, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
                 }
             }));
+        }
+        for cron_input in [
+            &routine_inputs.cron_min,
+            &routine_inputs.cron_hour,
+            &routine_inputs.cron_dom,
+            &routine_inputs.cron_mon,
+            &routine_inputs.cron_dow,
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                cron_input,
+                window,
+                |this, entity, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        let raw = entity.read(cx).value().to_string();
+                        let tokens: Vec<&str> = raw.split_whitespace().collect();
+                        if tokens.len() == 5 {
+                            this.routine_inputs.set_cron_expr(&tokens.join(" "), window, cx);
+                        }
+                        cx.notify();
+                    }
+                },
+            ));
         }
         let global_settings_state = GlobalSettingsState::new(window, cx);
         let project_settings_state = ProjectSettingsState::new(window, cx);

@@ -91,6 +91,18 @@ test("builderHelpers schedule serialization, Korean preview, draft parsing, and 
       serializeSchedule({ ...baseSched, kind: "cron", cronExpr: "0 9 * *" }).ok,
       false,
     );
+    assert.equal(
+      serializeSchedule({ ...baseSched, kind: "cron", cronExpr: "60 9 * * *" }).ok,
+      false,
+    );
+    assert.equal(
+      serializeSchedule({ ...baseSched, kind: "cron", cronExpr: "0 9 31 2 *" }).ok,
+      false,
+    );
+    assert.equal(
+      serializeSchedule({ ...baseSched, timezone: "Invalid/Zone" }).ok,
+      false,
+    );
 
     // 4. serializeAgentOverride
     assert.deepEqual(

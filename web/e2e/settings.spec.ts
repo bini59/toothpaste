@@ -4,7 +4,7 @@ test.describe("Settings save flow", () => {
   test("previews dry-run changes, saves global settings, and persists across reload", async ({ page }) => {
     await page.goto("/#settings/advanced");
 
-    const ownerInput = page.getByLabel(/사용자 이름/);
+    const ownerInput = page.getByRole("textbox", { name: "사용자 이름" });
     await expect(ownerInput).toHaveValue("E2E Owner");
 
     await ownerInput.fill("E2E Saved User");
@@ -24,6 +24,6 @@ test.describe("Settings save flow", () => {
     await expect(page.getByText(/1개 항목을 저장했어요/)).toBeVisible();
 
     await page.reload();
-    await expect(page.getByLabel(/사용자 이름/)).toHaveValue("E2E Saved User");
+    await expect(page.getByRole("textbox", { name: "사용자 이름" })).toHaveValue("E2E Saved User");
   });
 });

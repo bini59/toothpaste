@@ -203,14 +203,48 @@ test("releaseHelpers compute SemVer previews and Release view renders bump badge
     );
     assert.match(diffHtml, /<th[^>]*>레포<\/th>/);
     assert.match(diffHtml, /<th[^>]*>변경 요약<\/th>/);
+    assert.match(diffHtml, /요청 → 5분 내 실행/);
+    assert.match(diffHtml, /자동 롤백 없음/);
+    assert.doesNotMatch(diffHtml, /레포별 규칙대로 티켓이나 staging을 프로덕션으로 내보내요/);
     assert.match(diffHtml, /AI: 보류/);
     assert.match(diffHtml, /AI 메모는 이전 staging 기준/);
     assert.match(diffHtml, /main\.\.\.staging/);
+    assert.match(diffHtml, /커밋 3/);
+    assert.match(diffHtml, /티켓 1/);
+    assert.match(diffHtml, /PR 0/);
+    assert.match(diffHtml, /main 전용 \+1/);
     assert.match(diffHtml, /staging 전체 → prod/);
     assert.match(diffHtml, /aria-expanded="false"/);
+    assert.match(diffHtml, /role="switch"/);
+    const noTrainSection = diffHtml.slice(diffHtml.indexOf("평일 자동 배포"), diffHtml.indexOf("배포 이력"));
+    assert.match(noTrainSection, /대상 레포 없음/);
+    assert.doesNotMatch(noTrainSection, /staging → main/);
+    assert.doesNotMatch(diffHtml, /staging에 승인 머지된 PR을 평일/);
     assert.doesNotMatch(diffHtml, /SECRET_HOLD_MEMO_BODY/);
     assert.doesNotMatch(diffHtml, /STALE_CHECK_MEMO_BODY/);
     assert.doesNotMatch(diffHtml, /첫 번째 항목/);
+
+    const trainState = {
+      ...diffState,
+      meta: {
+        ...diffState.meta,
+        rules: {
+          tp: { ...diffState.meta.rules.tp, train: true },
+        },
+      },
+    };
+    const trainHtml = renderToStaticMarkup(
+      createElement(Release, {
+        s: trainState,
+        onHold: () => {},
+        onDeploy: () => {},
+        onCancelDeploy: () => {},
+      }),
+    );
+    const trainSection = trainHtml.slice(trainHtml.indexOf("평일 자동 배포"), trainHtml.indexOf("배포 이력"));
+    assert.match(trainSection, /staging → main/);
+    assert.match(trainSection, /평일 10:00/);
+    assert.match(trainSection, /미승인 커밋 시 중단/);
   } finally {
     await vite.close();
   }

@@ -6,7 +6,7 @@ use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
     HorizontalScrollRow, PillTone, format_relative_time, pill_badge, server_color_badge,
-    text_badge_size, text_secondary_size,
+    text_badge_size, text_secondary_size, toggle_switch_disabled,
 };
 use chrono::{DateTime, Local};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -91,6 +91,7 @@ pub struct ReleaseViewState {
     pub action_notice: Option<String>,
     pub expanded_diff_notes: HashSet<String>,
     pub expanded_diff_items: HashSet<String>,
+    pub expanded_diff_hotfixes: HashSet<String>,
 }
 
 impl ReleaseViewState {
@@ -101,6 +102,7 @@ impl ReleaseViewState {
         self.action_notice = None;
         self.expanded_diff_notes.clear();
         self.expanded_diff_items.clear();
+        self.expanded_diff_hotfixes.clear();
     }
 
     pub fn is_note_expanded(&self, repo: &str) -> bool {
@@ -118,6 +120,48 @@ impl ReleaseViewState {
             self.expanded_diff_items.insert(repo.to_string());
         }
     }
+
+    pub fn toggle_hotfixes(&mut self, repo: &str) {
+        if !self.expanded_diff_hotfixes.remove(repo) {
+            self.expanded_diff_hotfixes.insert(repo.to_string());
+        }
+    }
+}
+
+fn pipeline_pill_tone(pipeline: &str) -> PillTone {
+    match pipeline.to_ascii_lowercase().as_str() {
+        "green" | "success" | "passed" => PillTone::Success,
+        "red" | "failed" | "error" | "broken" => PillTone::Danger,
+        "running" | "pending" | "building" => PillTone::Info,
+        _ => PillTone::Neutral,
+    }
+}
+
+fn direct_flow_label(rule: &DeployRule, pr: &PullRequest, mode: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if mode == "promote"
+        && let Some(stg) = rule.staging.as_ref()
+    {
+        parts.push(stg.branch.clone());
+    } else {
+        parts.push(format!("PR #{}", pr.number));
+    }
+    if let Some(via) = rule.via.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(via.to_string());
+    }
+    parts.push(rule.prod.branch.clone());
+    parts.join(" → ")
+}
+
+fn render_impact_chips(
+    chips: &[(String, PillTone, Option<IconName>)],
+    palette: &TpPalette,
+) -> AnyElement {
+    let mut row = h_flex().w_full().min_w_0().flex_wrap().items_center().gap_1p5();
+    for (label, tone, icon) in chips {
+        row = row.child(pill_badge(label.clone(), *tone, palette, icon.clone()));
+    }
+    row.into_any_element()
 }
 
 fn format_next_release_time(raw: &str) -> String {
@@ -228,50 +272,45 @@ pub fn render_release_view(
         .collect();
     let cands = build_release_candidates(dashboard, &rules);
 
-    // Mode help row
-    let mut mode_cards = h_flex().w_full().flex_wrap().items_stretch().gap_2();
-    for (mode_key, help) in MODE_HELP {
+    // Compact rule & mode chips (tooltips keep full mode explanations without prose walls)
+    let mut rule_chips = h_flex()
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .gap_1p5()
+        .child(pill_badge("요청 → 5분 내 실행", PillTone::Neutral, &palette, None))
+        .child(pill_badge("반영 확인 시 자동 완료", PillTone::Info, &palette, None))
+        .child(pill_badge(
+            "자동 롤백 없음",
+            PillTone::Warning,
+            &palette,
+            Some(IconName::TriangleAlert),
+        ));
+
+    for (m_idx, (mode_key, help)) in MODE_HELP.iter().enumerate() {
         let label = modes
             .get(*mode_key)
             .cloned()
             .unwrap_or_else(|| (*mode_key).to_string());
-        mode_cards = mode_cards.child(
-            v_flex()
-                .w(rems(16.0))
-                .flex_grow(1.0)
-                .gap_0p5()
-                .rounded_lg()
+        let tip = (*help).to_string();
+        rule_chips = rule_chips.child(
+            div()
+                .id(("release-mode-chip", m_idx))
+                .rounded_full()
                 .border_1()
                 .border_color(palette.border)
                 .bg(palette.surface)
-                .px_3()
-                .py_2()
-                .child(
-                    div()
-                        .text_size(text_badge_size())
-                        .font_semibold()
-                        .text_color(palette.text_main)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .text_size(text_badge_size())
-                        .text_color(palette.text_muted)
-                        .child(*help),
-                ),
+                .px_2p5()
+                .py(rems(0.1875))
+                .text_size(text_badge_size())
+                .font_semibold()
+                .text_color(palette.text_main)
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .child(label),
         );
     }
 
-    let intro = v_flex()
-        .w_full()
-        .gap_2p5()
-        .child(
-            div()
-                .text_size(text_secondary_size())
-                .text_color(palette.text_muted)
-                .child("레포별 규칙대로 티켓이나 staging을 프로덕션으로 내보내요. 누르면 요청만 기록되고 호스트가 5분 안에 바로 시작해요. 프로덕션 반영이 확인되면 작업이 완료 처리돼요. 자동 롤백은 없어요."),
-        )
-        .child(mode_cards);
+    let intro = rule_chips;
 
     // Feedback banners
     let err_banner = rel_state.action_error.clone().map(|msg| {
@@ -369,10 +408,21 @@ pub fn render_release_view(
     let rules_section =
         render_repo_rules_section(dashboard, &rules, modes, &release_at, rel_state, &theme, cx);
 
+    let mut train_flows: Vec<String> = Vec::new();
+    for name in &train_repos {
+        if let Some(r) = rules.get(name) {
+            let label = r.branch_flow().join(" → ");
+            if !label.is_empty() && !train_flows.contains(&label) {
+                train_flows.push(label);
+            }
+        }
+    }
+
     // 5. Weekday train / hold section
     let train_section = render_train_section(
         dashboard,
         &train_repos,
+        &train_flows,
         &release_at,
         hold,
         rel_state,
@@ -517,24 +567,53 @@ fn render_all_deploy_button(
     };
 
     if let Some(bump) = asking_bump {
-        let via_note = rule
-            .via
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|v| format!(" {v}를 거쳐 {}까지 머지하고 버전 태그를 붙여요.", rule.prod.branch))
-            .unwrap_or_default();
-        let pipe_note = stg
-            .pipeline
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|p| format!(" {p}가 초록일 때만 시작해요."))
-            .unwrap_or_default();
-        let msg = format!(
-            "{} 전체를 {}로 내보낼까요? 추적 중인 PR {}개가 포함되고, toothpaste 밖에서 들어간 커밋도 같이 나가요.{via_note}{pipe_note}",
-            stg.branch,
-            rule.prod.branch,
-            staged_count(dashboard, repo)
-        );
+        let direct_commit_count = dashboard
+            .staging_diffs
+            .iter()
+            .find(|d| d.repo == repo && d.verdict != StagingDiffVerdict::Error.as_str())
+            .map(|d| {
+                pending_diff_items(d)
+                    .iter()
+                    .filter(|i| i.kind == "commit")
+                    .count()
+            });
+        let mut chips: Vec<(String, PillTone, Option<IconName>)> = vec![
+            (rule.branch_flow().join(" → "), PillTone::Info, None),
+            (
+                format!("PR {}건", staged_count(dashboard, repo)),
+                PillTone::Neutral,
+                None,
+            ),
+            match direct_commit_count {
+                Some(n) => (
+                    format!("직접 커밋 {n}건"),
+                    if n > 0 {
+                        PillTone::Warning
+                    } else {
+                        PillTone::Neutral
+                    },
+                    None,
+                ),
+                None => (
+                    "직접 커밋 포함 가능".to_string(),
+                    PillTone::Warning,
+                    None,
+                ),
+            },
+        ];
+        if let Some(pipe) = stg.pipeline.as_deref().filter(|s| !s.is_empty()) {
+            chips.push((format!("CI {pipe} 통과 시 시작"), PillTone::Neutral, None));
+        }
+        if rule.version.as_deref().is_some_and(|s| !s.is_empty())
+            || rule.prod.release.unwrap_or(false)
+        {
+            chips.push(("버전 태그".to_string(), PillTone::Info, None));
+        }
+        chips.push((
+            "자동 롤백 없음".to_string(),
+            PillTone::Warning,
+            Some(IconName::TriangleAlert),
+        ));
         let versionable = rule.supports_version_bump();
         let current_ver = dashboard.meta.repo_versions.get(repo).map(String::as_str);
         let repo_for_bump = repo.to_string();
@@ -543,7 +622,7 @@ fn render_all_deploy_button(
         return Some(render_deploy_confirm_box(
             confirm_id_prefix,
             idx,
-            &msg,
+            &chips,
             "전체 배포",
             versionable,
             rule,
@@ -597,7 +676,7 @@ fn render_all_deploy_button(
 fn render_deploy_confirm_box<FBump, FConfirm>(
     id_prefix: &'static str,
     idx: usize,
-    message: &str,
+    chips: &[(String, PillTone, Option<IconName>)],
     confirm_label: &'static str,
     versionable: bool,
     rule: &DeployRule,
@@ -637,14 +716,7 @@ where
         .border_color(palette.primary_scale.s200)
         .bg(palette.primary_scale.s50)
         .p_3()
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .text_size(text_badge_size())
-                .text_color(palette.text_main)
-                .child(message.to_string()),
-        );
+        .child(render_impact_chips(chips, palette));
 
     if versionable {
         let mut seg = h_flex().gap_1().items_center();
@@ -864,6 +936,10 @@ fn render_staging_diffs_section(
             && d.note_head == d.staging_head;
         let note_expanded = note_md.is_some() && rel_state.is_note_expanded(&d.repo);
         let items_expanded = !items.is_empty() && rel_state.expanded_diff_items.contains(&d.repo);
+        let hotfix_count = d.hotfixes.unwrap_or(0).max(0);
+        let has_hotfixes = hotfix_count > 0;
+        let hotfixes_expanded =
+            has_hotfixes && rel_state.expanded_diff_hotfixes.contains(&d.repo);
         let asking_all = matches!(
             &rel_state.confirm_action,
             Some(ReleaseConfirmAction::All { repo, source, .. })
@@ -903,64 +979,156 @@ fn render_staging_diffs_section(
             ));
         }
 
-        let summary_el: AnyElement = if d.verdict == StagingDiffVerdict::Error.as_str() {
-            div()
-                .w_full()
-                .min_w_0()
-                .text_size(text_badge_size())
-                .font_medium()
-                .text_color(palette.danger.s700)
-                .child(d.error.clone().unwrap_or_else(|| "비교 실패".to_string()))
-                .into_any_element()
-        } else {
-            let compare_url = format!(
-                "https://github.com/{}/compare/{}...{}",
-                d.github, d.prod_branch, d.staging_branch
-            );
-            let mut details = format!(
-                "커밋 {} · 나갈 것 {} (티켓 {} · PR {} · 직접 커밋 {})",
-                d.ahead.unwrap_or(0),
-                pending.len(),
-                ticket_n,
-                pr_n,
-                commit_n
-            );
-            if live_n > 0 {
-                details.push_str(&format!(" · cherry-pick으로 이미 반영 {live_n}"));
-            }
-            if let Some(oldest) = d.oldest_at.as_deref() {
-                let ago = format_relative_time(oldest);
-                if !ago.is_empty() {
-                    details.push_str(&format!(" · 가장 오래된 커밋 {ago}"));
-                }
-            }
-            if let Some(pipe) = d.pipeline.as_deref().filter(|s| !s.is_empty()) {
-                details.push_str(&format!(" · staging 파이프라인 {pipe}"));
-            }
-
-            h_flex()
+        let summary_el: AnyElement = {
+            let mut chips = h_flex()
                 .w_full()
                 .min_w_0()
                 .flex_wrap()
                 .items_center()
-                .gap_1p5()
-                .text_size(text_badge_size())
-                .text_color(palette.text_muted)
-                .child(
+                .gap_1p5();
+
+            if d.verdict == StagingDiffVerdict::Error.as_str() {
+                chips = chips.child(
                     div()
-                        .id(("diff-compare-link", idx))
                         .min_w_0()
                         .max_w_full()
+                        .text_size(text_badge_size())
+                        .font_medium()
+                        .text_color(palette.danger.s700)
+                        .child(d.error.clone().unwrap_or_else(|| "비교 실패".to_string())),
+                );
+            } else {
+                let compare_url = format!(
+                    "https://github.com/{}/compare/{}...{}",
+                    d.github, d.prod_branch, d.staging_branch
+                );
+                chips = chips
+                    .child(
+                        div()
+                            .id(("diff-compare-link", idx))
+                            .cursor_pointer()
+                            .rounded_full()
+                            .bg(palette.primary_scale.s100)
+                            .px_2p5()
+                            .py(rems(0.1875))
+                            .text_size(text_badge_size())
+                            .font_semibold()
+                            .text_color(palette.primary_scale.s800)
+                            .hover(|s| s.bg(palette.primary_scale.s200))
+                            .on_click(move |_, _, cx| {
+                                cx.open_url(&compare_url);
+                            })
+                            .child(format!("{}...{}", d.prod_branch, d.staging_branch)),
+                    )
+                    .child(pill_badge(
+                        format!("커밋 {}", d.ahead.unwrap_or(0)),
+                        PillTone::Neutral,
+                        &palette,
+                        None,
+                    ))
+                    .child(pill_badge(
+                        format!("티켓 {ticket_n}"),
+                        if ticket_n > 0 {
+                            PillTone::Info
+                        } else {
+                            PillTone::Neutral
+                        },
+                        &palette,
+                        None,
+                    ))
+                    .child(pill_badge(
+                        format!("PR {pr_n}"),
+                        PillTone::Neutral,
+                        &palette,
+                        None,
+                    ));
+
+                if commit_n > 0 {
+                    chips = chips.child(pill_badge(
+                        format!("직접 커밋 {commit_n}"),
+                        PillTone::Warning,
+                        &palette,
+                        None,
+                    ));
+                }
+                if live_n > 0 {
+                    chips = chips.child(pill_badge(
+                        format!("반영됨 {live_n}"),
+                        PillTone::Success,
+                        &palette,
+                        None,
+                    ));
+                }
+                if let Some(oldest) = d.oldest_at.as_deref() {
+                    let ago = format_relative_time(oldest);
+                    if !ago.is_empty() {
+                        chips = chips.child(pill_badge(
+                            format!("가장 오래됨 {ago}"),
+                            PillTone::Neutral,
+                            &palette,
+                            None,
+                        ));
+                    }
+                }
+                if let Some(pipe) = d.pipeline.as_deref().filter(|s| !s.is_empty()) {
+                    chips = chips.child(pill_badge(
+                        format!("CI {pipe}"),
+                        pipeline_pill_tone(pipe),
+                        &palette,
+                        None,
+                    ));
+                }
+            }
+            if has_hotfixes {
+                let repo_toggle = d.repo.clone();
+                chips = chips.child(
+                    h_flex()
+                        .id(("diff-hotfix-toggle", idx))
                         .cursor_pointer()
-                        .font_semibold()
-                        .text_color(palette.primary)
-                        .on_click(move |_, _, cx| {
-                            cx.open_url(&compare_url);
+                        .items_center()
+                        .gap_1()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(palette.warning.s300)
+                        .bg(if hotfixes_expanded {
+                            palette.warning.s200
+                        } else {
+                            palette.warning.s100
                         })
-                        .child(format!("{}...{}", d.prod_branch, d.staging_branch)),
-                )
-                .child(div().min_w_0().max_w_full().child(details))
-                .into_any_element()
+                        .px_2p5()
+                        .py(rems(0.1875))
+                        .text_size(text_badge_size())
+                        .font_semibold()
+                        .text_color(palette.warning.s800)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.release_state.toggle_hotfixes(&repo_toggle);
+                            cx.notify();
+                        }))
+                        .child(Icon::new(IconName::TriangleAlert).size(rems(0.75)))
+                        .child(format!("{} 전용 +{hotfix_count}", d.prod_branch))
+                        .child(
+                            Icon::new(if hotfixes_expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size(rems(0.75)),
+                        ),
+                );
+            }
+            if let Some(via_ahead) = d.via_ahead
+                && via_ahead > 0
+            {
+                let via_name = rule.and_then(|r| r.via.as_deref()).unwrap_or("via");
+                chips = chips.child(pill_badge(
+                    format!("{via_name} 미반영 +{via_ahead}"),
+                    PillTone::Warning,
+                    &palette,
+                    Some(IconName::TriangleAlert),
+                ));
+            }
+
+            chips.into_any_element()
         };
 
         let diff_menu_ctx = ReleaseRowMenuContext {
@@ -982,49 +1150,12 @@ fn render_staging_diffs_section(
             commit_sha: d.staging_head.clone(),
         };
 
-        let mut summary_col = v_flex()
+        let summary_col = v_flex()
             .flex_1()
             .min_w(rems(DIFF_COL_SUMMARY_MIN_REMS))
             .overflow_hidden()
             .gap_1()
             .child(summary_el);
-
-        if let Some(hotfixes) = d.hotfixes
-            && hotfixes > 0
-        {
-            summary_col = summary_col.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(text_badge_size())
-                    .font_medium()
-                    .text_color(palette.warning.s700)
-                    .child(format!(
-                        "{}에만 있는 커밋 {}개 (staging에 없음): 전체 배포 전에 충돌 여부를 확인하세요",
-                        d.prod_branch, hotfixes
-                    )),
-            );
-        }
-
-        if let Some(via_ahead) = d.via_ahead
-            && via_ahead > 0
-        {
-            let via_name = rule
-                .and_then(|r| r.via.as_deref())
-                .unwrap_or("via");
-            summary_col = summary_col.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(text_badge_size())
-                    .font_medium()
-                    .text_color(palette.warning.s700)
-                    .child(format!(
-                        "{via_name}에 {} 미반영 커밋 {via_ahead}개",
-                        d.prod_branch
-                    )),
-            );
-        }
 
         let note_ago = d
             .note_at
@@ -1244,7 +1375,7 @@ fn render_staging_diffs_section(
             .when(idx > 0, |row| row.border_t_1().border_color(palette.border))
             .child(main_row);
 
-        if expanded_confirm.is_some() || note_expanded || items_expanded {
+        if expanded_confirm.is_some() || hotfixes_expanded || note_expanded || items_expanded {
             let mut expanded_area = v_flex()
                 .w_full()
                 .min_w_0()
@@ -1257,6 +1388,71 @@ fn render_staging_diffs_section(
 
             if let Some(confirm_box) = expanded_confirm {
                 expanded_area = expanded_area.child(confirm_box);
+            }
+
+            if hotfixes_expanded {
+                let hotfix_url = format!(
+                    "https://github.com/{}/compare/{}...{}",
+                    d.github, d.staging_branch, d.prod_branch
+                );
+                expanded_area = expanded_area.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.warning.s200)
+                        .bg(palette.warning.s50)
+                        .px_3p5()
+                        .py_2p5()
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(text_badge_size())
+                                        .font_semibold()
+                                        .text_color(palette.warning.s800)
+                                        .child(Icon::new(IconName::TriangleAlert).size(rems(0.85)))
+                                        .child(format!(
+                                            "{} 전용 커밋 +{hotfix_count}개",
+                                            d.prod_branch
+                                        )),
+                                )
+                                .child(pill_badge(
+                                    "staging 미반영",
+                                    PillTone::Warning,
+                                    &palette,
+                                    None,
+                                ))
+                                .child(pill_badge(
+                                    "배포 전 충돌 확인",
+                                    PillTone::Neutral,
+                                    &palette,
+                                    None,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id(("diff-hotfix-github", idx))
+                                .cursor_pointer()
+                                .text_size(text_badge_size())
+                                .font_semibold()
+                                .text_color(palette.primary)
+                                .on_click(move |_, _, cx| {
+                                    cx.open_url(&hotfix_url);
+                                })
+                                .child("GitHub에서 핫픽스 커밋 비교 ↗"),
+                        ),
+                );
             }
 
             if note_expanded
@@ -1592,10 +1788,24 @@ fn render_live_releases_section(
         let cancel_el = can_cancel.then(|| {
             let rel_id = r.id;
             if confirming_cancel {
-                let msg = if r.mode.is_some() {
-                    "이 배포 요청을 취소할까요?"
+                let chips: Vec<(String, PillTone, Option<IconName>)> = if r.mode.is_some() {
+                    vec![
+                        (
+                            "배포 요청 취소".to_string(),
+                            PillTone::Warning,
+                            Some(IconName::TriangleAlert),
+                        ),
+                        (r.repo.clone(), PillTone::Neutral, None),
+                    ]
                 } else {
-                    "이 레포의 오늘 자동 배포를 취소할까요? PR은 staging에 남아 다음 자동 배포에 다시 들어가요."
+                    vec![
+                        (
+                            "오늘 자동 배포 취소".to_string(),
+                            PillTone::Warning,
+                            Some(IconName::TriangleAlert),
+                        ),
+                        ("PR은 staging 유지".to_string(), PillTone::Neutral, None),
+                    ]
                 };
                 v_flex()
                     .gap_1p5()
@@ -1604,12 +1814,7 @@ fn render_live_releases_section(
                     .border_color(palette.warning.s200)
                     .bg(palette.warning.s50)
                     .p_2p5()
-                    .child(
-                        div()
-                            .text_size(text_badge_size())
-                            .text_color(palette.text_main)
-                            .child(msg),
-                    )
+                    .child(render_impact_chips(&chips, palette))
                     .child(
                         h_flex()
                             .gap_1p5()
@@ -2082,19 +2287,31 @@ fn render_ticket_deploy_actions(
                 .unwrap_or_default();
             let preview_label = rule.preview_label.clone().unwrap_or_default();
             if confirming {
-                let msg = if can_staging {
-                    format!("PR #{}을 {stg_branch}에 머지할까요? (5분 안에 머지)", pr.number)
+                let chips: Vec<(String, PillTone, Option<IconName>)> = if can_staging {
+                    vec![
+                        (
+                            format!("PR #{} → {stg_branch}", pr.number),
+                            PillTone::Info,
+                            None,
+                        ),
+                        ("5분 내 머지".to_string(), PillTone::Neutral, None),
+                    ]
                 } else {
-                    format!(
-                        "PR #{}에 {preview_label} 라벨을 달까요? 프리뷰 슬롯은 하나라 이전 프리뷰를 대체해요.",
-                        pr.number
-                    )
+                    vec![
+                        (format!("PR #{}", pr.number), PillTone::Info, None),
+                        (format!("라벨: {preview_label}"), PillTone::Neutral, None),
+                        (
+                            "이전 프리뷰 대체".to_string(),
+                            PillTone::Warning,
+                            Some(IconName::TriangleAlert),
+                        ),
+                    ]
                 };
                 let tgid = t.gid.clone();
                 buttons.push(render_deploy_confirm_box(
                     "rel-stg-confirm",
                     idx,
-                    &msg,
+                    &chips,
                     if can_staging { "staging 머지" } else { "프리뷰 배포" },
                     false,
                     rule,
@@ -2153,18 +2370,32 @@ fn render_ticket_deploy_actions(
                 _ => None,
             };
             if let Some(bump) = asking_bump {
-                let msg = format!(
-                    "프로덕션({})에 바로 내보낼까요? {}",
-                    rule.prod.branch,
-                    rule.direct_plan(pr, "direct")
-                );
+                let plain = pr.base.as_deref() == Some(rule.target.as_str())
+                    && rule.version.as_deref().is_none_or(str::is_empty);
+                let mut chips: Vec<(String, PillTone, Option<IconName>)> = vec![
+                    (direct_flow_label(rule, pr, "direct"), PillTone::Info, None),
+                    ("PR 1건".to_string(), PillTone::Neutral, None),
+                ];
+                if !plain {
+                    chips.push(("cherry-pick".to_string(), PillTone::Neutral, None));
+                }
+                if rule.version.as_deref().is_some_and(|s| !s.is_empty())
+                    || rule.prod.release.unwrap_or(false)
+                {
+                    chips.push(("버전 태그".to_string(), PillTone::Info, None));
+                }
+                chips.push((
+                    "자동 롤백 없음".to_string(),
+                    PillTone::Warning,
+                    Some(IconName::TriangleAlert),
+                ));
                 let tgid_b = t.gid.clone();
                 let pr_url_b = pr.url.clone();
                 let tgid_c = t.gid.clone();
                 buttons.push(render_deploy_confirm_box(
                     "rel-dir-confirm",
                     idx,
-                    &msg,
+                    &chips,
                     "prod 배포",
                     versionable,
                     rule,
@@ -2235,12 +2466,21 @@ fn render_ticket_deploy_actions(
             _ => None,
         };
         if let Some(bump) = asking_bump {
-            let msg = format!(
-                "PR #{}을 프로덕션({})에 내보낼까요? {}",
-                pr.number,
-                rule.prod.branch,
-                rule.direct_plan(pr, "promote")
-            );
+            let mut chips: Vec<(String, PillTone, Option<IconName>)> = vec![
+                (direct_flow_label(rule, pr, "promote"), PillTone::Info, None),
+                (format!("PR #{}", pr.number), PillTone::Neutral, None),
+                ("cherry-pick".to_string(), PillTone::Neutral, None),
+            ];
+            if rule.version.as_deref().is_some_and(|s| !s.is_empty())
+                || rule.prod.release.unwrap_or(false)
+            {
+                chips.push(("버전 태그".to_string(), PillTone::Info, None));
+            }
+            chips.push((
+                "자동 롤백 없음".to_string(),
+                PillTone::Warning,
+                Some(IconName::TriangleAlert),
+            ));
             let tgid_b = t.gid.clone();
             let pr_url_b = pr.url.clone();
             let tgid_c = t.gid.clone();
@@ -2248,7 +2488,7 @@ fn render_ticket_deploy_actions(
             buttons.push(render_deploy_confirm_box(
                 "rel-pro-confirm",
                 idx,
-                &msg,
+                &chips,
                 "prod 반영",
                 versionable,
                 rule,
@@ -2347,9 +2587,17 @@ fn render_repo_rules_section(
                     .text_color(palette.text_main)
                     .child(name.clone()),
             );
+        if chain.len() > 1 {
+            header_badges = header_badges.child(pill_badge(
+                chain.join(" → "),
+                PillTone::Neutral,
+                &palette,
+                None,
+            ));
+        }
         if r.train {
             header_badges = header_badges.child(pill_badge(
-                format!("평일 {release_at} 자동 배포"),
+                format!("평일 {release_at}"),
                 PillTone::Info,
                 &palette,
                 None,
@@ -2523,9 +2771,11 @@ fn render_repo_rules_section(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_train_section(
     dashboard: &DashboardState,
     train_repos: &[String],
+    train_flows: &[String],
     release_at: &str,
     hold: bool,
     rel_state: &ReleaseViewState,
@@ -2541,31 +2791,97 @@ fn render_train_section(
         .iter()
         .filter(|t| t.stage == "approving")
         .count();
-    let confirming_hold = matches!(
-        rel_state.confirm_action,
-        Some(ReleaseConfirmAction::ToggleHold(_))
+    let confirming_hold = match rel_state.confirm_action {
+        Some(ReleaseConfirmAction::ToggleHold(next)) if next != hold => Some(next),
+        _ => None,
+    };
+
+    let mut header_left = h_flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .text_base()
+                .font_bold()
+                .text_color(palette.text_main)
+                .child("평일 자동 배포"),
+        );
+    if train_repos.is_empty() {
+        header_left = header_left.child(pill_badge(
+            "대상 레포 없음",
+            PillTone::Neutral,
+            palette,
+            None,
+        ));
+    } else {
+        for flow in train_flows {
+            header_left = header_left.child(pill_badge(flow.clone(), PillTone::Neutral, palette, None));
+        }
+        header_left = header_left
+            .child(pill_badge(
+                format!("평일 {release_at}"),
+                PillTone::Info,
+                palette,
+                None,
+            ))
+            .child(pill_badge(
+                "미승인 커밋 시 중단",
+                PillTone::Warning,
+                palette,
+                Some(IconName::TriangleAlert),
+            ));
+        for repo in train_repos {
+            header_left =
+                header_left.child(pill_badge(repo.clone(), PillTone::Neutral, palette, None));
+        }
+    }
+
+    let hold_switch = toggle_switch_disabled(
+        "release-hold-switch",
+        hold,
+        rel_state.busy,
+        if hold { "배포 보류 중" } else { "배포 보류" },
+        palette,
+        cx.listener(move |this, _, _, cx| {
+            this.release_state.confirm_action = match this.release_state.confirm_action {
+                Some(ReleaseConfirmAction::ToggleHold(_)) => None,
+                _ => Some(ReleaseConfirmAction::ToggleHold(!hold)),
+            };
+            cx.notify();
+        }),
     );
 
-    let hold_control: AnyElement = if confirming_hold {
-        let next_hold = !hold;
-        let msg = if hold {
-            "배포 보류를 해제할까요? 다음 평일 10:00에 배포돼요."
+    let confirm_bar = confirming_hold.map(|next_hold| {
+        let mut chips: Vec<(String, PillTone, Option<IconName>)> = train_flows
+            .iter()
+            .map(|f| (f.clone(), PillTone::Neutral, None))
+            .collect();
+        if !train_repos.is_empty() {
+            chips.push((format!("평일 {release_at}"), PillTone::Info, None));
+        }
+        chips.push(if next_hold {
+            (
+                "자동 배포 보류".to_string(),
+                PillTone::Warning,
+                Some(IconName::TriangleAlert),
+            )
         } else {
-            "다음 배포를 보류할까요? 해제할 때까지 평일 배포가 멈춰요."
-        };
-        v_flex()
+            ("자동 배포 재개".to_string(), PillTone::Success, None)
+        });
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
             .gap_2()
             .rounded_lg()
             .border_1()
             .border_color(palette.primary_scale.s200)
             .bg(palette.primary_scale.s50)
-            .p_2p5()
-            .child(
-                div()
-                    .text_size(text_badge_size())
-                    .text_color(palette.text_main)
-                    .child(msg),
-            )
+            .px_3p5()
+            .py_2p5()
+            .child(div().flex_1().min_w_0().child(render_impact_chips(&chips, palette)))
             .child(
                 h_flex()
                     .gap_2()
@@ -2573,7 +2889,7 @@ fn render_train_section(
                         Button::new("release-hold-confirm")
                             .primary()
                             .disabled(rel_state.busy)
-                            .label(if hold { "보류 해제" } else { "보류" })
+                            .label(if next_hold { "보류" } else { "보류 해제" })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_release_hold(next_hold, cx);
                             })),
@@ -2588,48 +2904,22 @@ fn render_train_section(
                             })),
                     ),
             )
-            .into_any_element()
-    } else {
-        let btn = if hold {
-            Button::new("release-hold-ask").primary()
-        } else {
-            Button::new("release-hold-ask").secondary()
-        };
-        btn
-            .disabled(rel_state.busy)
-            .label(if hold { "보류 해제" } else { "배포 보류" })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.release_state.confirm_action = Some(ReleaseConfirmAction::ToggleHold(!hold));
-                cx.notify();
-            }))
-            .into_any_element()
-    };
-
-    let train_desc = if train_repos.is_empty() {
-        format!("평일 {release_at} 자동 배포 대상 레포가 없어요.")
-    } else {
-        format!(
-            "{}: staging에 승인 머지된 PR을 평일 {release_at}에 staging → main으로 내보내요. 승인 안 된 커밋이 섞여 있으면 그날은 중단해요.",
-            train_repos.join(", ")
-        )
-    };
+    });
 
     v_flex()
         .w_full()
-        .gap_2p5()
+        .gap_3()
         .child(
-            div()
-                .text_base()
-                .font_bold()
-                .text_color(palette.text_main)
-                .child("평일 자동 배포"),
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(header_left)
+                .child(hold_switch),
         )
-        .child(
-            div()
-                .text_size(text_secondary_size())
-                .text_color(palette.text_muted)
-                .child(train_desc),
-        )
+        .when_some(confirm_bar, |col, bar| col.child(bar))
         .child(
             h_flex()
                 .w_full()
@@ -2670,9 +2960,9 @@ fn render_train_section(
                                 .text_size(text_badge_size())
                                 .text_color(palette.text_muted)
                                 .child(if hold {
-                                    "보류 중: 해제할 때까지 배포하지 않아요"
+                                    "보류 중 · 해제 시 재개".to_string()
                                 } else {
-                                    "10:00~12:00 사이 5분 주기로 시작"
+                                    format!("{release_at} 기준 5분 주기 실행")
                                 }),
                         ),
                 )
@@ -2705,42 +2995,8 @@ fn render_train_section(
                             div()
                                 .text_size(text_badge_size())
                                 .text_color(palette.text_muted)
-                                .child(format!("머지 진행 중 {approving_count}")),
+                                .child(format!("머지 진행 중 {approving_count} · 진행·대기 PR 포함")),
                         ),
-                )
-                .child(
-                    v_flex()
-                        .w(rems(18.0))
-                        .flex_grow(1.0)
-                        .justify_between()
-                        .gap_3()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(palette.border)
-                        .bg(palette.surface)
-                        .px_5()
-                        .py_4()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(text_badge_size())
-                                        .font_medium()
-                                        .text_color(palette.text_muted)
-                                        .child("배포 보류"),
-                                )
-                                .when(hold, |row| {
-                                    row.child(pill_badge(
-                                        "보류 중",
-                                        PillTone::Warning,
-                                        palette,
-                                        None,
-                                    ))
-                                }),
-                        )
-                        .child(hold_control),
                 ),
         )
         .into_any_element()
@@ -3084,8 +3340,12 @@ mod tests {
         assert!(!state.is_note_expanded("tp"));
         assert!(state.expanded_diff_items.contains("tp"));
 
+        state.toggle_hotfixes("tp");
+        assert!(state.expanded_diff_hotfixes.contains("tp"));
+
         state.reset_for_profile_switch();
         assert!(!state.is_note_expanded("tp"));
         assert!(!state.expanded_diff_items.contains("tp"));
+        assert!(!state.expanded_diff_hotfixes.contains("tp"));
     }
 }

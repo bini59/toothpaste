@@ -232,11 +232,11 @@ test("RepoSettings Checks tab renders mode slider, applied badge, switch toggles
     };
 
     const noneHtml = renderChecks({ workflows: ["staging-ci.yml", "test.yml"] });
-    assert.match(noneHtml, /role="group" aria-label="검사 모드"/);
+    assert.match(noneHtml, /role="radiogroup" aria-label="검사 모드"/);
     assert.match(noneHtml, /적용 중: 검사 없음/);
-    assert.match(noneHtml, /aria-pressed="true"[^>]*>검사 없음<\/button>/);
-    assert.match(noneHtml, /로컬 체크아웃에서 GitHub 워크플로가 감지됐어요 \(현재 tp는 결과를 읽지 않아요\)/);
-    assert.match(noneHtml, /로컬 체크아웃 기준/);
+    assert.match(noneHtml, /role="radio" aria-checked="true"[^>]*>.*검사 없음/);
+    assert.match(noneHtml, /감지된 워크플로/);
+    assert.match(noneHtml, />미연동</);
     assert.match(noneHtml, />staging-ci\.yml</);
     assert.match(noneHtml, />test\.yml</);
     assert.doesNotMatch(noneHtml, /base 브랜치에서 시험 실행/);
@@ -248,23 +248,116 @@ test("RepoSettings Checks tab renders mode slider, applied badge, switch toggles
       ],
     });
     assert.match(localHtml, /적용 중: 로컬 명령 \(1개\)/);
-    assert.match(localHtml, /aria-pressed="true"[^>]*>로컬 명령<\/button>/);
+    assert.match(localHtml, /role="radio" aria-checked="true"[^>]*>.*로컬 명령/);
     assert.match(localHtml, /role="switch"[^>]+aria-checked="true"[^>]+aria-label="lint 켜짐 여부"[^>]*>.*켜짐/);
     assert.match(localHtml, /role="switch"[^>]+aria-checked="false"[^>]+aria-label="e2e 켜짐 여부"[^>]*>.*꺼짐/);
     assert.match(localHtml, /aria-label="꺼둔 이유"/);
     assert.match(localHtml, /base 브랜치에서 시험 실행/);
-    assert.doesNotMatch(localHtml, /GitHub 워크플로가 감지됐어요/);
+    assert.doesNotMatch(localHtml, /감지된 워크플로/);
 
     const ciHtml = renderChecks({
       ci: true,
       checks: [{ name: "lint", cmd: "npm run lint", off: true }],
       workflows: ["staging-ci.yml"],
     });
-    assert.match(ciHtml, /적용 중: GitHub CI 읽기/);
-    assert.match(ciHtml, /aria-pressed="true"[^>]*>GitHub CI 읽기<\/button>/);
-    assert.match(ciHtml, /감지된 GitHub 워크플로 \(tp가 gh pr checks 결과를 읽어요\)/);
-    assert.match(ciHtml, /보존된 로컬 명령 1개는 삭제하지 않고 꺼진 상태로 유지돼요/);
+    assert.match(ciHtml, /적용 중: GitHub CI/);
+    assert.match(ciHtml, /role="radio" aria-checked="true"[^>]*>.*GitHub CI/);
+    assert.match(ciHtml, /감지된 워크플로/);
+    assert.match(ciHtml, />CI 읽는 중</);
+    assert.match(ciHtml, />staging-ci\.yml</);
+    assert.match(ciHtml, /기존 로컬 명령 1개 자동 보존/);
     assert.doesNotMatch(ciHtml, /base 브랜치에서 시험 실행/);
+  } finally {
+    for (const client of clients) client.clear();
+    await vite.close();
+  }
+});
+
+test("RepoSettings Basics and Accounts render tag chips, env chips, auth source badges, and copy command chips", async () => {
+  const vite = await createServer({ appType: "custom", server: { middlewareMode: true, ws: false, watch: null } });
+  const clients = [];
+  try {
+    const { RepoSettings } = await vite.ssrLoadModule("/src/views/settings/RepoSettings.tsx");
+    const { Accounts } = await vite.ssrLoadModule("/src/views/settings/Accounts.tsx");
+    const { createQueryClient } = await vite.ssrLoadModule("/src/app/query.ts");
+
+    const client = createQueryClient();
+    clients.push(client);
+    const c = {
+      config: {
+        global: { garden: { enabled: false }, review: { max_rework_rounds: 3, max_parallel: 2 } },
+        repo: {
+          demo: {
+            path: "/tmp/demo",
+            github: "example/demo",
+            description: null,
+            worktree_base: null,
+            auto_setup: null,
+            setup: null,
+            dev: null,
+            depends_on: null,
+            agent: null,
+            agent_instructions: null,
+            checks: [],
+            ci: false,
+            review: {},
+            garden: null,
+            deploy: null,
+            links: [],
+          },
+        },
+      },
+      check_runs: {},
+    };
+    const basicsHtml = renderToStaticMarkup(createElement(
+      QueryClientProvider,
+      { client },
+      createElement(
+        RepoSettings,
+        {
+          name: "demo",
+          c,
+          s: { meta: { modes: {} } },
+          shown: "basics",
+          isDefault: true,
+          instructionFile: {},
+          onReload: () => {},
+        },
+        (_values, content) => content,
+      ),
+    ));
+    assert.match(basicsHtml, /\.env\* 복사/);
+    assert.match(basicsHtml, /pnpm → yarn → npm/);
+    assert.match(basicsHtml, /\$TP_ROOT_PATH/);
+    assert.match(basicsHtml, /\$TP_WORKTREE_PATH/);
+    // HelpTip from web/src/ui renders aria-expanded="false" and omits tooltip markup until opened
+    assert.match(basicsHtml, /aria-label="경로 도움말"[^>]*aria-expanded="false"/);
+    assert.doesNotMatch(basicsHtml, /role="tooltip"/);
+    // Rows with tip link <label for="..."> to the matching input/textarea id
+    const pathLabelMatch = basicsHtml.match(/<label for="([^"]+)"[^>]*>경로<\/label>/);
+    assert.ok(pathLabelMatch, "expected <label for=...> for 경로 row with tip");
+    assert.ok(basicsHtml.includes(`id="${pathLabelMatch[1]}"`), "expected matching input id for 경로 row");
+    const setupLabelMatch = basicsHtml.match(/<label for="([^"]+)"[^>]*>워크트리 준비 스크립트<\/label>/);
+    assert.ok(setupLabelMatch, "expected <label for=...> for 워크트리 준비 스크립트 row with tip");
+    assert.ok(basicsHtml.includes(`<textarea id="${setupLabelMatch[1]}"`), "expected matching textarea id for 워크트리 준비 스크립트 row");
+
+    const accountsHtml = renderToStaticMarkup(createElement(Accounts, {
+      a: {
+        docker: false,
+        admin: true,
+        tools: {
+          claude: { installed: true, version: "1.0", logged_in: true, account: ["c@test"], method: "cli", saved: "api_key" },
+          codex: { installed: true, version: "1.0", logged_in: true, account: ["x@test"], method: "oauth_token", saved: null },
+          agy: { installed: true, version: "1.0", logged_in: true, account: ["a@test"], method: "cli", saved: null },
+        },
+      },
+      error: "",
+      onRefresh: () => {},
+    }));
+    assert.match(accountsHtml, /CLI 로그인 우선/);
+    assert.match(accountsHtml, /API 키 미사용/);
+    assert.match(accountsHtml, /OAuth/);
+    assert.match(accountsHtml, /agy \/logout/);
   } finally {
     for (const client of clients) client.clear();
     await vite.close();

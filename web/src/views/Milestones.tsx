@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Plus } from "lucide-react";
 import type { ExternalMilestoneSubtask, OtherSubtasksConflict } from "../api";
+import { globalChatHref, projectHref } from "../app/navigation";
 import { ACTIVE_RUN_STAGES, useRunsActivity } from "../app/runActivity";
-import { Badge, Button, Card } from "../ui";
+import { Badge, Button, Card, cn } from "../ui";
 import { ConfirmButton } from "../components/ConfirmButton";
 import { DevServerPanel } from "../components/DevServer";
 import { StageBadge } from "../components/StageBadge";
@@ -81,9 +82,114 @@ function MilestoneCard({ m }: { m: Milestone }) {
   );
 }
 
+type StepState = "done" | "current" | "pending";
+interface MilestoneStep {
+  label: string;
+  meta: string;
+  state: StepState;
+}
+const MS_STAGED_OR_DONE: Stage[] = ["deploying", "staged", "merged", "done"];
+const MS_APPROVAL_STAGES: Stage[] = ["reviewed", "approving"];
+const MS_PR_REVIEW_STAGES: Stage[] = ["agent_done", "pr_open", "rework", "conflict"];
+
+function buildMilestoneSteps(m: Milestone, I: Index): MilestoneStep[] {
+  const total = m.subtasks.length;
+  const done = m.subtasks.filter((t) => colOf(t.stage) === MILESTONE_COLS.length - 1).length;
+  const pct = total ? Math.round((done / total) * 100) : 0;
+  const busy = busySubtasks(m, I).length;
+  const open = m.ms.filter((t) => t.stage !== "closed" && t.stage !== "skipped");
+  const msActive = open.length ? open : m.ms;
+  const isAllFinished = m.ms.length > 0 && m.ms.every((t) => ["staged", "merged", "done", "closed", "skipped"].includes(t.stage));
+  const hasDeploying = msActive.some((t) => t.stage === "deploying");
+  const hasApproval = msActive.some((t) => MS_APPROVAL_STAGES.includes(t.stage));
+  const hasPrReview = msActive.some(
+    (t) => MS_PR_REVIEW_STAGES.includes(t.stage) || MS_APPROVAL_STAGES.includes(t.stage) || MS_STAGED_OR_DONE.includes(t.stage),
+  );
+  const doneMarked = msActive.some((t) => Boolean(t.ms_done_at)) || hasPrReview || isAllFinished;
+
+  const step4: StepState = isAllFinished ? "done" : hasApproval || hasDeploying ? "current" : "pending";
+  const step3: StepState = step4 !== "pending" ? "done" : doneMarked ? "current" : "pending";
+  const step2: StepState = doneMarked ? "done" : total > 0 && busy === 0 && done > 0 ? "current" : "pending";
+  const step1: StepState = doneMarked || (total > 0 && busy === 0 && done > 0) ? "done" : "current";
+
+  return [
+    { label: "1·하위작업 완료율", meta: total ? `${done}/${total} · ${pct}%` : "0/0", state: step1 },
+    { label: "2·작업 완료", meta: doneMarked ? "완료됨" : busy > 0 ? `진행 중 ${busy}` : total > 0 ? "완료 대기" : "-", state: step2 },
+    { label: "3·PR·AI 리뷰", meta: step3 === "done" ? "리뷰 완료" : step3 === "current" ? "리뷰 중" : "-", state: step3 },
+    {
+      label: "4·staging 승인",
+      meta: isAllFinished ? "완료" : hasDeploying ? "반영 중" : hasApproval ? "승인 대기" : "-",
+      state: step4,
+    },
+  ];
+}
+
+function MilestoneStepper({ m, I }: { m: Milestone; I: Index }) {
+  const steps = buildMilestoneSteps(m, I);
+  return (
+    <ol aria-label="마일스톤 진행 단계" className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+      {steps.map((step) => (
+        <li
+          key={step.label}
+          aria-current={step.state === "current" ? "step" : undefined}
+          className={cn(
+            "flex flex-col gap-1 rounded-lg border px-3 py-2",
+            step.state === "done" && "border-success-200 bg-success-50",
+            step.state === "current" && "border-primary-300 bg-primary-50",
+            step.state === "pending" && "border-border bg-grey-50",
+          )}
+        >
+          <span className="flex items-center gap-1.5 text-xs font-semibold">
+            {step.state === "done" ? (
+              <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-success-500 text-white">
+                <Check className="h-2.5 w-2.5" aria-hidden />
+              </span>
+            ) : (
+              <span
+                aria-hidden
+                className={cn(
+                  "h-2.5 w-2.5 shrink-0 rounded-full",
+                  step.state === "current" ? "bg-primary" : "bg-grey-300",
+                )}
+              />
+            )}
+            <span
+              className={cn(
+                "truncate",
+                step.state === "done" && "text-success-800",
+                step.state === "current" && "text-primary-700",
+                step.state === "pending" && "text-text-muted",
+              )}
+            >
+              {step.label}
+            </span>
+          </span>
+          <span
+            className={cn(
+              "pl-4 text-xs",
+              step.state === "done" && "text-success-700",
+              step.state === "current" && "font-medium text-primary-700",
+              step.state === "pending" && "text-text-muted",
+            )}
+          >
+            {step.meta}
+          </span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function emptyConditionChips(source: string | undefined, tag: string): string[] {
+  if (source === "github") return ["GitHub", `라벨: ${tag}`, "sub-issue 연결"];
+  if (source === "asana") return ["Asana", `태그: ${tag}`, "하위 태스크 연결"];
+  if (source === "notion") return ["Notion", "마일스톤 DB", "관계형 행 연결"];
+  return [`라벨·태그: ${tag}`, "sub-issue·하위작업", "Notion DB"];
+}
+
 /** #milestones: milestones with my subtasks or repo milestone tickets. With project (프로젝트 마일스톤 탭, TP-88/TP-91):
  * those with a ticket in that project (same test as 전체 티켓). Completed/closed milestones live in a collapsed section. */
-export function List({ s, I, project }: { s: State; I?: Index; project?: Project }) {
+export function List({ s, I, project, projects }: { s: State; I?: Index; project?: Project; projects?: Project[] | null }) {
   const [showFinished, setShowFinished] = useState(false);
   const visible = milestones(s)
     .filter((m) => isMilestoneVisible(m))
@@ -91,15 +197,35 @@ export function List({ s, I, project }: { s: State; I?: Index; project?: Project
       || s.tickets.some((t) => t.gid === m.gid && inProject(s, I, t, project)));
   const active = visible.filter((m) => !isMilestoneFinished(m)).sort((a, b) => a.name.localeCompare(b.name));
   const doneList = visible.filter((m) => isMilestoneFinished(m)).sort((a, b) => a.name.localeCompare(b.name));
-  if (!active.length && !doneList.length)
+  if (!active.length && !doneList.length) {
+    const tag = String(s.meta.settings.milestone_tag || "tp-milestone");
+    const uniqueSources = projects ? [...new Set(projects.map((p) => p.source).filter((src) => src && src !== "none"))] : [];
+    const inferredSource = project?.source ?? (uniqueSources.length === 1 ? uniqueSources[0] : undefined);
+    const chips = emptyConditionChips(inferredSource ?? undefined, tag);
+    const createHref = project ? projectHref(project.id, "chat") : globalChatHref();
     return (
-      <p className="p-5 text-center text-sm text-text-muted">
-        {project ? "이 프로젝트의 마일스톤이 없어요." : "아직 마일스톤이 없어요."}{" "}
-        {(!project || project.source === "asana") && <>Asana에서는 부모 태스크에 <b>{String(s.meta.settings.milestone_tag || "tp-milestone")}</b> 태그를 붙이세요. </>}
-        {(!project || project.source === "github") && <>GitHub에서는 <b>{String(s.meta.settings.milestone_tag || "tp-milestone")}</b> 라벨이 있는 부모 이슈에 하위 이슈를 연결하세요. </>}
-        {(!project || project.source === "notion") && "Notion에서는 프로젝트 설정에서 마일스톤 DB를 고르고 작업에 마일스톤 행을 연결하세요."}
-      </p>
+      <Card className="flex flex-col items-center gap-3 p-6 text-center">
+        <p className="text-sm font-medium text-text-main">
+          {project ? "이 프로젝트의 마일스톤이 없어요." : "아직 마일스톤이 없어요."}
+        </p>
+        <div className="flex flex-wrap items-center justify-center gap-1.5">
+          {chips.map((label) => (
+            <Badge key={label} status="draft">{label}</Badge>
+          ))}
+        </div>
+        <Button
+          size="sm"
+          title="채팅에서 tp milestone create로 마일스톤을 만들어요"
+          onClick={() => {
+            location.hash = createHref;
+          }}
+        >
+          <Plus className="h-4 w-4" aria-hidden />
+          마일스톤 만들기
+        </Button>
+      </Card>
     );
+  }
   return (
     <>
       {active.length > 0 ? (
@@ -220,9 +346,8 @@ function DoneButton({ m, I, onMilestoneDone }: { m: Milestone; I: Index; onMiles
   if (doneAt)
     return (
       <div className="flex flex-wrap items-center gap-2 text-xs text-text-muted">
-        <span>
-          작업 완료 {ago(doneAt)} · staging으로 가는 마일스톤 PR이 열리고 리뷰를 받아요. 하위작업이 다시 진행되면 자동으로 취소돼요.
-        </span>
+        <Badge status="success">작업 완료 {ago(doneAt)}</Badge>
+        <Badge status="draft">하위작업 재진행 시 자동 취소</Badge>
         <Button size="sm" variant="secondary" disabled={submitting} onClick={() => void onMilestoneDone(m.gid, true)}>
           취소
         </Button>
@@ -234,7 +359,7 @@ function DoneButton({ m, I, onMilestoneDone }: { m: Milestone; I: Index; onMiles
         <Button size="sm" disabled>
           마일스톤 작업 완료
         </Button>
-        <span className="text-xs text-text-muted">하위작업 {busy.length}개가 아직 진행 중이에요</span>
+        <Badge status="warning">진행 중 하위작업 {busy.length}개</Badge>
       </div>
     );
   if (otherWarning)
@@ -252,10 +377,12 @@ function DoneButton({ m, I, onMilestoneDone }: { m: Milestone; I: Index; onMiles
       size="sm"
       loading={submitting}
       message={
-        <>
-          하위작업을 다 끝냈나요? 누르면 레포마다 staging으로 가는 마일스톤 PR이 열리고 AI 리뷰를 받아요. staging 머지는 그
-          다음에 따로 승인해요. 나중에 하위작업이 다시 진행되면 이 표시는 자동으로 취소되고 대기로 돌아가요.
-        </>
+        <span className="flex flex-wrap items-center gap-1.5">
+          <Badge status="info">PR 오픈</Badge>
+          <Badge status="info">AI 리뷰</Badge>
+          <Badge status="warning">staging 별도 승인</Badge>
+          <Badge status="draft">재진행 시 자동 취소</Badge>
+        </span>
       }
       confirmLabel="작업 완료"
       onConfirm={() => void submit(false)}
@@ -334,6 +461,9 @@ function Detail({ m, ...p }: Props & { m: Milestone }) {
           )}
         </h2>
         <div className="mb-4">
+          <MilestoneStepper m={m} I={I} />
+        </div>
+        <div className="mb-4">
           <RepoBadges m={m} />
         </div>
         <Progress m={m} />
@@ -343,19 +473,19 @@ function Detail({ m, ...p }: Props & { m: Milestone }) {
       </Card>
       {m.ms.length > 0 && (
         <section className="mb-6">
-          <h3 className="mx-1 mb-2 text-sm font-semibold text-text-main">staging으로 가는 마일스톤 PR</h3>
-          <p className="mx-1 mb-3 text-xs text-text-muted">
-            '마일스톤 작업 완료'를 누르면 레포마다 PR이 열려요. 리뷰가 끝나면 여기서 staging 머지를 승인해요.
-          </p>
+          <div className="mx-1 mb-3 flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold text-text-main">staging으로 가는 마일스톤 PR</h3>
+            <Badge status="draft">{branch} → staging</Badge>
+          </div>
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">{m.ms.map(card)}</div>
         </section>
       )}
       {m.ms.some((t) => !t.completed && t.stage !== "closed") && (
         <section className="mb-6">
-          <h3 className="mx-1 mb-2 text-sm font-semibold text-text-main">dev 서버</h3>
-          <p className="mx-1 mb-3 text-xs text-text-muted">
-            레포마다 <code>{branch}</code> 브랜치로 dev 서버를 띄워 하위작업을 합쳐서 확인해요. 띄우기 전에 .env와 포트를 점검해요.
-          </p>
+          <div className="mx-1 mb-3 flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold text-text-main">dev 서버</h3>
+            <Badge status="draft">{branch}</Badge>
+          </div>
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
             {m.ms.filter((t) => !t.completed && t.stage !== "closed").map((t) => <DevServerPanel key={t.gid} t={t} s={s} onReload={p.onReload} />)}
           </div>
@@ -382,7 +512,7 @@ function Detail({ m, ...p }: Props & { m: Milestone }) {
 }
 
 export function Milestones(p: Props) {
-  if (!p.sub) return <List s={p.s} />;
+  if (!p.sub) return <List s={p.s} projects={p.projects} />;
   const m = milestones(p.s).find((x) => x.gid === p.sub);
   if (!m) {
     const canGoBack = Boolean(p.canGoBack);

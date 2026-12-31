@@ -5,6 +5,7 @@ import {
   type IntervalUnit,
   type ScheduleFormState,
 } from "./builderHelpers";
+import { CronEditor } from "./CronEditor";
 import { WEEKDAY_LABELS } from "./format";
 
 const INTERVAL_QUICK_PRESETS: { label: string; value: string; unit: IntervalUnit }[] = [
@@ -37,7 +38,6 @@ export function RoutineScheduleSection({
           <span className="text-xs font-semibold text-text-main">실행 스케줄</span>
           {highlighted && <Badge status="info">AI 변경</Badge>}
         </div>
-        <span className="text-xs text-text-muted">프리셋을 고른 뒤 세부 시간을 조정하세요</span>
       </div>
 
       <div className="flex flex-wrap gap-1.5" role="group" aria-label="스케줄 프리셋">
@@ -153,18 +153,12 @@ export function RoutineScheduleSection({
       )}
 
       {schedule.kind === "cron" && (
-        <div className="space-y-1.5">
-          <label htmlFor="builder-cron" className="block text-xs font-medium text-text-muted">
-            Cron 표현식 (5개 필드: 분 시 일 월 요일, 요일 0=일..6=토)
-          </label>
-          <Input
-            id="builder-cron"
-            value={schedule.cronExpr}
-            onChange={(e) => onUpdateSchedule("cronExpr", e.target.value)}
-            placeholder="0 9 * * 1-5"
-            className="font-mono"
-          />
-        </div>
+        <CronEditor
+          idPrefix="builder-cron"
+          value={schedule.cronExpr}
+          timezone={schedule.timezone}
+          onChange={(v) => onUpdateSchedule("cronExpr", v)}
+        />
       )}
 
       <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2">

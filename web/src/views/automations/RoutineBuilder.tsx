@@ -49,11 +49,6 @@ export function RoutineBuilder({
             {backLabel}
           </a>
           <h2 className="mt-1 text-lg font-bold text-text-main sm:text-xl">{pageTitle}</h2>
-          <p className="text-xs text-text-muted">
-            {mode === "edit"
-              ? "현재 설정이 초안에 로드되어 있어요. AI와 대화하거나 오른쪽 폼에서 바로 수정한 뒤 저장하세요."
-              : "AI와 대화하며 스케줄과 프롬프트를 설계하거나, 직접 입력으로 전환해 바로 등록할 수 있어요."}
-          </p>
         </div>
 
         <div className="flex items-center gap-1.5" role="group" aria-label="작성 방식 선택">

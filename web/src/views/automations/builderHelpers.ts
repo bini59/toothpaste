@@ -7,6 +7,7 @@ import type {
   RoutineScheduleKind,
   RoutineScheduleSpec,
 } from "../../types";
+import { describeCronHuman, parseCronExpr, validateTimezone } from "./cronHelpers";
 import { formatSchedule, WEEKDAY_LABELS } from "./format";
 
 export type IntervalUnit = "min" | "hour";
@@ -173,10 +174,11 @@ type SerializeScheduleResult =
 
 /** @testonly */
 export function serializeSchedule(state: ScheduleFormState): SerializeScheduleResult {
-  const tz = state.timezone.trim();
-  if (!tz) {
-    return { ok: false, error: "타임존을 입력해 주세요." };
+  const tzRes = validateTimezone(state.timezone);
+  if (!tzRes.ok) {
+    return tzRes;
   }
+  const tz = tzRes.tz;
   if (state.kind === "interval") {
     const raw = Number(state.intervalValue);
     if (!Number.isInteger(raw) || raw < 1) {
@@ -216,12 +218,11 @@ export function serializeSchedule(state: ScheduleFormState): SerializeScheduleRe
       timezone: tz,
     };
   }
-  const expr = state.cronExpr.trim().replace(/\s+/g, " ");
-  const fields = expr ? expr.split(" ") : [];
-  if (fields.length !== 5 || fields.some((f) => !CRON_FIELD_RE.test(f))) {
-    return { ok: false, error: "Cron 표현식은 5개 필드(분 시 일 월 요일)여야 해요." };
+  const parsedCron = parseCronExpr(state.cronExpr);
+  if (!parsedCron.ok) {
+    return parsedCron;
   }
-  return { ok: true, schedule_kind: "cron", schedule_spec: { expr }, timezone: tz };
+  return { ok: true, schedule_kind: "cron", schedule_spec: { expr: parsedCron.parsed.normalized }, timezone: tz };
 }
 
 function parseCronDowField(token: string): number[] | null {
@@ -289,7 +290,7 @@ export function formatSchedulePreview(
   if (!serialized.ok) return serialized;
   const base = formatSchedule(serialized.schedule_kind, serialized.schedule_spec, serialized.timezone);
   if (serialized.schedule_kind === "cron") {
-    const hint = describeCronKorean((serialized.schedule_spec as { expr: string }).expr);
+    const hint = describeCronHuman((serialized.schedule_spec as { expr: string }).expr);
     if (hint) {
       return { ok: true, summary: `${base} (${hint})` };
     }

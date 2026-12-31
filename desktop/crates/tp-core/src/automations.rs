@@ -968,6 +968,361 @@ pub fn parse_hhmm(raw: &str) -> Option<(u8, u8)> {
     Some((hour, minute))
 }
 
+pub const CRON_PRESETS: [(&str, &str); 6] = [
+    ("매 15분", "*/15 * * * *"),
+    ("매시간", "0 * * * *"),
+    ("매일 09:00", "0 9 * * *"),
+    ("평일 09:00", "0 9 * * 1-5"),
+    ("매주 월 09:00", "0 9 * * 1"),
+    ("매월 1일 09:00", "0 9 1 * *"),
+];
+
+pub fn split_cron_fields(expr: &str) -> [String; 5] {
+    let raw: Vec<&str> = expr.split(' ').collect();
+    if raw.len() == 5 {
+        return [
+            raw[0].to_string(),
+            raw[1].to_string(),
+            raw[2].to_string(),
+            raw[3].to_string(),
+            raw[4].to_string(),
+        ];
+    }
+    let tokens: Vec<&str> = expr.split_whitespace().collect();
+    [
+        tokens.first().copied().unwrap_or("").to_string(),
+        tokens.get(1).copied().unwrap_or("").to_string(),
+        tokens.get(2).copied().unwrap_or("").to_string(),
+        tokens.get(3).copied().unwrap_or("").to_string(),
+        tokens.get(4).copied().unwrap_or("").to_string(),
+    ]
+}
+
+fn parse_cron_field_values(
+    token: &str,
+    lo: u8,
+    hi: u8,
+    is_dow: bool,
+) -> Result<(Vec<u8>, bool), String> {
+    let clean = token.trim();
+    if clean.is_empty() {
+        return Err("비어 있는 Cron 필드가 있어요.".to_string());
+    }
+    let wildcard = clean == "*";
+    let mut vals = Vec::new();
+    for part in clean.split(',') {
+        if part.is_empty() {
+            return Err(format!("잘못된 Cron 목록이에요: {clean}"));
+        }
+        let (base, step, has_slash) = if let Some((b, s)) = part.split_once('/') {
+            let step_val: u8 = s
+                .parse()
+                .map_err(|_| format!("잘못된 Cron 간격 표현이에요: {part}"))?;
+            if step_val < 1 {
+                return Err(format!("Cron 간격은 1 이상이어야 해요: {part}"));
+            }
+            (b, step_val, true)
+        } else {
+            (part, 1u8, false)
+        };
+
+        let (r_lo, r_hi) = if base == "*" {
+            (lo, if is_dow { 6 } else { hi })
+        } else if let Some((a_s, b_s)) = base.split_once('-') {
+            let a: u8 = a_s
+                .parse()
+                .map_err(|_| format!("잘못된 Cron 범위예요: {part}"))?;
+            let b: u8 = b_s
+                .parse()
+                .map_err(|_| format!("잘못된 Cron 범위예요: {part}"))?;
+            if a < lo || b > hi || a > b {
+                return Err(format!("Cron 범위({lo}~{hi})를 벗어났어요: {part}"));
+            }
+            (a, b)
+        } else {
+            let v: u8 = base
+                .parse()
+                .map_err(|_| format!("지원하지 않는 Cron 표현이에요: {part}"))?;
+            if v < lo || v > hi {
+                return Err(format!("Cron 값({lo}~{hi})을 벗어났어요: {part}"));
+            }
+            if has_slash && step != 1 {
+                let norm_v = if is_dow && v == 7 { 0 } else { v };
+                (norm_v, if is_dow { 6 } else { hi })
+            } else {
+                vals.push(if is_dow && v == 7 { 0 } else { v });
+                continue;
+            }
+        };
+
+        let mut v = r_lo;
+        while v <= r_hi {
+            vals.push(if is_dow && v == 7 { 0 } else { v });
+            match v.checked_add(step) {
+                Some(next) => v = next,
+                None => break,
+            }
+        }
+    }
+    vals.sort_unstable();
+    vals.dedup();
+    if vals.is_empty() {
+        return Err(format!("빈 Cron 값이에요: {clean}"));
+    }
+    Ok((vals, wildcard))
+}
+
+fn days_in_month_u32(year: i32, month: u32) -> u32 {
+    use chrono::NaiveDate;
+    let (ny, nm) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    NaiveDate::from_ymd_opt(ny, nm, 1)
+        .and_then(|d| d.pred_opt())
+        .map(|d| chrono::Datelike::day(&d))
+        .unwrap_or(28)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronNextRunPreview {
+    pub normalized: String,
+    pub description: Option<String>,
+    pub next_run_label: String,
+    pub relative_label: Option<String>,
+}
+
+fn describe_cron_extended(expr: &str) -> Option<String> {
+    if let Some(desc) = describe_cron_korean(expr) {
+        return Some(desc);
+    }
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
+    }
+    let (min_f, hour_f, dom_f, mon_f, dow_f) =
+        (fields[0], fields[1], fields[2], fields[3], fields[4]);
+    if dom_f == "*" && mon_f == "*" && dow_f == "*" && hour_f == "*" {
+        if min_f == "0" {
+            return Some("매시간 정각".to_string());
+        }
+        if let Ok(m) = min_f.parse::<u8>()
+            && m <= 59
+        {
+            return Some(format!("매시간 {m:02}분"));
+        }
+    }
+    let minute: u8 = min_f.parse().ok()?;
+    let hour: u8 = hour_f.parse().ok()?;
+    if minute > 59 || hour > 23 {
+        return None;
+    }
+    let hhmm = format!("{hour:02}:{minute:02}");
+    if let Ok(dom) = dom_f.parse::<u8>()
+        && (1..=31).contains(&dom)
+        && dow_f == "*"
+    {
+        if mon_f == "*" {
+            return Some(format!("매월 {dom}일 {hhmm}"));
+        }
+        if let Ok(mon) = mon_f.parse::<u8>()
+            && (1..=12).contains(&mon)
+        {
+            return Some(format!("매년 {mon}월 {dom}일 {hhmm}"));
+        }
+    }
+    None
+}
+
+fn is_valid_iana_timezone_syntax(tz: &str) -> bool {
+    if matches!(tz, "UTC" | "GMT" | "Etc/UTC" | "Etc/GMT") {
+        return true;
+    }
+    let mut parts = tz.split('/');
+    let Some(area) = parts.next() else {
+        return false;
+    };
+    let Some(loc) = parts.next() else {
+        return false;
+    };
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
+    };
+    valid_part(area) && valid_part(loc) && parts.all(valid_part)
+}
+
+fn resolve_preview_offset(tz: &str) -> Result<(chrono::FixedOffset, bool), String> {
+    let trimmed = tz.trim();
+    if trimmed.is_empty() {
+        return Err("타임존을 입력해 주세요.".to_string());
+    }
+    if !is_valid_iana_timezone_syntax(trimmed) {
+        return Err(format!("알 수 없는 타임존이에요: {trimmed}"));
+    }
+    let out = match trimmed {
+        "Asia/Seoul" | "Asia/Tokyo" => (
+            chrono::FixedOffset::east_opt(9 * 3600).expect("valid +09:00"),
+            true,
+        ),
+        "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT" => (
+            chrono::FixedOffset::east_opt(0).expect("valid +00:00"),
+            true,
+        ),
+        "Asia/Shanghai" | "Asia/Singapore" | "Asia/Hong_Kong" => (
+            chrono::FixedOffset::east_opt(8 * 3600).expect("valid +08:00"),
+            true,
+        ),
+        _ => (*chrono::Local::now().offset(), false),
+    };
+    Ok(out)
+}
+
+fn format_relative_minutes_korean(mins: i64) -> String {
+    if mins <= 1 {
+        return "곧 실행".to_string();
+    }
+    if mins < 60 {
+        return format!("{mins}분 뒤");
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if hours < 24 {
+        return if rem_mins > 0 {
+            format!("{hours}시간 {rem_mins}분 뒤")
+        } else {
+            format!("{hours}시간 뒤")
+        };
+    }
+    let days = hours / 24;
+    let rem_hours = hours % 24;
+    if rem_hours > 0 {
+        format!("{days}일 {rem_hours}시간 뒤")
+    } else {
+        format!("{days}일 뒤")
+    }
+}
+
+pub fn preview_cron_next_run(
+    raw: &str,
+    timezone: &str,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> Result<CronNextRunPreview, String> {
+    use chrono::{Datelike as _, NaiveDate, NaiveTime, TimeZone as _, Timelike as _};
+
+    let tz = timezone.trim();
+    if tz.is_empty() {
+        return Err("타임존을 입력해 주세요.".to_string());
+    }
+    let normalized = validate_cron_expr(raw)?;
+    let fields: Vec<&str> = normalized.split_whitespace().collect();
+    let (minutes, _) = parse_cron_field_values(fields[0], 0, 59, false)?;
+    let (hours, _) = parse_cron_field_values(fields[1], 0, 23, false)?;
+    let (doms, dom_wild) = parse_cron_field_values(fields[2], 1, 31, false)?;
+    let (months, _) = parse_cron_field_values(fields[3], 1, 12, false)?;
+    let (dows, dow_wild) = parse_cron_field_values(fields[4], 0, 7, true)?;
+
+    if !dom_wild && dow_wild {
+        let valid = months
+            .iter()
+            .any(|&m| doms.iter().any(|&d| u32::from(d) <= days_in_month_u32(2024, u32::from(m))));
+        if !valid {
+            return Err(format!("존재하지 않는 월/일 조합이에요: {normalized}"));
+        }
+    }
+
+    let (offset, exact_tz) = resolve_preview_offset(tz)?;
+    let local_now = now_utc.with_timezone(&offset);
+    let now_naive = local_now.naive_local();
+    let start_year = now_naive.year();
+
+    let day_matches = |d: NaiveDate| -> bool {
+        if dom_wild && dow_wild {
+            return true;
+        }
+        let dow = d.weekday().num_days_from_sunday() as u8;
+        let dom = d.day() as u8;
+        if dom_wild {
+            dows.contains(&dow)
+        } else if dow_wild {
+            doms.contains(&dom)
+        } else {
+            doms.contains(&dom) || dows.contains(&dow)
+        }
+    };
+
+    for year in start_year..=(start_year + 8) {
+        for &m in &months {
+            let month = u32::from(m);
+            if year == start_year && month < now_naive.month() {
+                continue;
+            }
+            let last_day = days_in_month_u32(year, month);
+            let start_day = if year == start_year && month == now_naive.month() {
+                now_naive.day()
+            } else {
+                1
+            };
+            for day in start_day..=last_day {
+                let Some(d) = NaiveDate::from_ymd_opt(year, month, day) else {
+                    continue;
+                };
+                if !day_matches(d) {
+                    continue;
+                }
+                let is_today = year == start_year && month == now_naive.month() && day == now_naive.day();
+                for &h in &hours {
+                    let hour = u32::from(h);
+                    if is_today && hour < now_naive.hour() {
+                        continue;
+                    }
+                    for &min in &minutes {
+                        let minute = u32::from(min);
+                        if is_today && hour == now_naive.hour() && minute <= now_naive.minute() {
+                            continue;
+                        }
+                        let Some(t) = NaiveTime::from_hms_opt(hour, minute, 0) else {
+                            continue;
+                        };
+                        let cand_naive = d.and_time(t);
+                        let Some(cand_dt) = offset.from_local_datetime(&cand_naive).single() else {
+                            continue;
+                        };
+                        let cand_utc = cand_dt.with_timezone(&chrono::Utc);
+                        if cand_utc <= now_utc {
+                            continue;
+                        }
+                        let dow_idx = d.weekday().num_days_from_sunday() as usize;
+                        let date_prefix = if year != start_year {
+                            format!("{year}-{month:02}-{day:02}")
+                        } else {
+                            format!("{month:02}-{day:02}")
+                        };
+                        let base_label =
+                            format!("{date_prefix} ({}) {hour:02}:{minute:02}", WEEKDAY_LABELS[dow_idx]);
+                        let next_run_label = if exact_tz {
+                            base_label
+                        } else {
+                            format!("{base_label} (로컬 기준)")
+                        };
+                        let diff_min = ((cand_utc - now_utc).num_seconds() + 30) / 60;
+                        return Ok(CronNextRunPreview {
+                            description: describe_cron_extended(&normalized),
+                            normalized,
+                            next_run_label,
+                            relative_label: exact_tz.then(|| format_relative_minutes_korean(diff_min)),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Err("8년 이내 다음 실행 시각을 찾지 못했어요.".to_string())
+}
+
 pub fn validate_cron_expr(raw: &str) -> Result<String, String> {
     let fields: Vec<&str> = raw.split_whitespace().collect();
     if fields.len() != 5 {
@@ -1221,6 +1576,31 @@ mod tests {
         );
         assert_eq!(describe_cron_korean("*/15 * * * *").as_deref(), Some("15분마다"));
         assert_eq!(describe_cron_korean("0 */2 * * *").as_deref(), Some("2시간마다"));
+
+        assert_eq!(
+            split_cron_fields("0 9 * * 1-5"),
+            ["0", "9", "*", "*", "1-5"]
+        );
+        assert_eq!(
+            split_cron_fields("0  * * 1-5"),
+            ["0", "", "*", "*", "1-5"]
+        );
+        let fixed_now = chrono::DateTime::parse_from_rfc3339("2026-12-31T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let next = preview_cron_next_run("0 9 * * 1-5", "Asia/Seoul", fixed_now).unwrap();
+        assert_eq!(next.description.as_deref(), Some("평일 09:00"));
+        assert_eq!(next.next_run_label, "2027-01-01 (금) 09:00");
+        assert_eq!(next.relative_label.as_deref(), Some("1일 뒤"));
+
+        let monthly = preview_cron_next_run("0 9 1 * *", "Asia/Seoul", fixed_now).unwrap();
+        assert_eq!(monthly.description.as_deref(), Some("매월 1일 09:00"));
+        assert!(preview_cron_next_run("0 9 31 2 *", "Asia/Seoul", fixed_now).is_err());
+        assert!(preview_cron_next_run("60 9 * * *", "Asia/Seoul", fixed_now).is_err());
+        assert!(preview_cron_next_run("0 9 * * *", "KST", fixed_now).is_err());
+        assert!(preview_cron_next_run("0 9 * * *", "+09:00", fixed_now).is_err());
+        assert!(preview_cron_next_run("0 9 * * *", "foo", fixed_now).is_err());
+        assert!(preview_cron_next_run("0 9 * * *", "America/New_York", fixed_now).is_ok());
     }
 
     #[test]

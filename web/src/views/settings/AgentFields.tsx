@@ -529,8 +529,13 @@ export function AgentFields({
             </Select>
           </Row>}
           {tool === "claude" && (
-            <CheckRow label="ultracode" checked={!!a.ultracode} onChange={(v) => save((n) => { n.ultracode = v || null; })}
-              desc="Claude가 큰 작업을 여러 하위 에이전트로 나눠 병렬로 처리해요. 결과는 더 꼼꼼해지지만 사용량이 크게 늘어요. dynamic workflows가 켜진 계정에서, xhigh를 지원하는 모델일 때만 실제로 켜져요." />
+            <CheckRow
+              label="ultracode"
+              checked={!!a.ultracode}
+              onChange={(v) => save((n) => { n.ultracode = v || null; })}
+              extra={<Badge status="draft">병렬 하위 에이전트 · 사용량 증가</Badge>}
+              tip="Claude가 큰 작업을 여러 하위 에이전트로 나눠 병렬로 처리해요. dynamic workflows가 켜진 계정에서 xhigh를 지원하는 모델일 때만 실제로 켜져요."
+            />
           )}
         </>
       )}

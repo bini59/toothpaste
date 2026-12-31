@@ -183,28 +183,20 @@ export function RoutineBuilderChatPanel({
 
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 text-sm">
         {messages.length === 0 && sendingText === null ? (
-          <div className="space-y-4">
-            <div className="rounded-lg border border-border bg-grey-50 p-3 text-xs leading-relaxed text-text-muted">
-              {mode === "edit"
-                ? "이 자동화의 현재 설정이 AI 컨텍스트에 포함되어 있어요. 바꾸고 싶은 주기, 알림 조건, 작업 내용을 자연어로 말해 주세요."
-                : "어떤 주기마다 무엇을 점검하거나 요약할지 편하게 설명해 주세요. AI가 오른쪽 설정 초안을 채워 드립니다."}
-            </div>
-
-            <div className="space-y-2">
-              <div className="text-xs font-semibold text-text-main">예시 프롬프트</div>
-              <div className="flex flex-col gap-2">
-                {examples.map((example) => (
-                  <button
-                    key={example}
-                    type="button"
-                    disabled={isChatBusy}
-                    onClick={() => onSend(example)}
-                    className="cursor-pointer rounded-lg border border-border bg-surface px-3 py-2 text-left text-xs font-medium text-text-main transition-colors hover:border-primary-300 hover:bg-primary-50 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {example}
-                  </button>
-                ))}
-              </div>
+          <div className="space-y-2">
+            <div className="text-xs font-semibold text-text-muted">예시로 시작</div>
+            <div className="flex flex-col gap-2">
+              {examples.map((example) => (
+                <button
+                  key={example}
+                  type="button"
+                  disabled={isChatBusy}
+                  onClick={() => onSend(example)}
+                  className="cursor-pointer rounded-lg border border-border bg-surface px-3 py-2 text-left text-xs font-medium text-text-main transition-colors hover:border-primary-300 hover:bg-primary-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {example}
+                </button>
+              ))}
             </div>
           </div>
         ) : (

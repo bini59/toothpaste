@@ -3,7 +3,7 @@ import { gardenerHref } from "../../app/navigation";
 import { Table } from "../../components/Table";
 import { ago } from "../../lib";
 import type { GardenerRecurrenceMetrics } from "../../types";
-import { Badge, Card, cn } from "../../ui";
+import { Badge, Card, HelpTip, cn } from "../../ui";
 import {
   FINDING_CATEGORY_LABELS,
   RECURRENCE_STATUS_INFO,
@@ -41,11 +41,13 @@ export function GardenerRecurrence({
 
   return (
     <section id="gardener-recurrence" className="space-y-3">
-      <div>
+      <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-base font-bold text-text-main sm:text-lg">재발률 추적</h2>
-        <p className="text-xs text-text-muted">
-          완료된 정원사 티켓(제안 승인·자동 발행) 기준으로 완료 전후 {windowDays}일간 같은 유형(<code className="font-mono">category</code>)의 <code className="font-mono">review_findings</code> 재발 추이를 집계해요.
-        </p>
+        <Badge status="draft">전후 {windowDays}일</Badge>
+        <HelpTip
+          label="재발률 추적 기준"
+          content={`완료된 정원사 티켓(제안 승인·자동 발행) 기준으로 완료 전후 ${windowDays}일간 같은 유형(category)의 review_findings 재발 추이를 집계해요.`}
+        />
       </div>
 
       {tickets.length === 0 ? (

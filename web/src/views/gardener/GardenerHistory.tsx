@@ -87,9 +87,9 @@ export function GardenerHistory({
   return (
     <section className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
+        <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-base font-bold text-text-main sm:text-lg">레포별 실행 기록</h2>
-          <p className="text-xs text-text-muted">정기 및 수동 정원사 분석 결과와 실행 로그를 확인해요.</p>
+          <Badge status="draft">총 {total}건</Badge>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Select
@@ -114,7 +114,6 @@ export function GardenerHistory({
               <option key={opt.value || "all"} value={opt.value}>{opt.label}</option>
             ))}
           </Select>
-          <span className="text-xs tabular-nums text-text-muted">총 {total}건</span>
           <Button
             size="sm"
             variant="secondary"
