@@ -162,24 +162,30 @@ export function AgentFallbackSection({
         desc={<Key k="agent_fallback.utilization_threshold" />}
         tip="캐시된 5시간·7일 사용량이 이 값 이상이면 실행 전 미리 다음 제공사로 전환해요."
       >
-        <UnitInput
-          unit="%"
-          hint="50–100 · 기본 98"
-          value={text(fb.utilization_threshold)}
-          onChange={(v) => patch({ utilization_threshold: num(v) })}
-        />
+        {(id) => (
+          <UnitInput
+            id={id}
+            unit="%"
+            hint="50–100 · 기본 98"
+            value={text(fb.utilization_threshold)}
+            onChange={(v) => patch({ utilization_threshold: num(v) })}
+          />
+        )}
       </Row>
       <Row
         label="기본 쿨다운"
         desc={<Key k="agent_fallback.cooldown_minutes" />}
         tip="한도 초과 시 리셋 시각을 알 수 없을 때 이 시간 동안 해당 제공사를 건너뛰어요."
       >
-        <UnitInput
-          unit="분"
-          hint="5–720 · 기본 30"
-          value={text(fb.cooldown_minutes)}
-          onChange={(v) => patch({ cooldown_minutes: num(v) })}
-        />
+        {(id) => (
+          <UnitInput
+            id={id}
+            unit="분"
+            hint="5–720 · 기본 30"
+            value={text(fb.cooldown_minutes)}
+            onChange={(v) => patch({ cooldown_minutes: num(v) })}
+          />
+        )}
       </Row>
       <Row
         group

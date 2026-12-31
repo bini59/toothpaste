@@ -85,7 +85,7 @@ function Basics({ d, set, info, others }: { d: RepoDraft; set: (f: (d: RepoDraft
   const available = others.filter((name) => !deps.includes(name));
   const field = (k: "path" | "github" | "worktree_base" | "description", label: string, desc?: React.ReactNode, tip?: string) => (
     <Row label={label} desc={desc} tip={tip}>
-      <Input className={inputCls} value={text(d[k])} onChange={(e) => set((x) => void (x[k] = e.target.value || null))} />
+      {(id) => <Input id={id} className={inputCls} value={text(d[k])} onChange={(e) => set((x) => void (x[k] = e.target.value || null))} />}
     </Row>
   );
   return (
@@ -107,31 +107,37 @@ function Basics({ d, set, info, others }: { d: RepoDraft; set: (f: (d: RepoDraft
         tip="새 워크트리에 체크아웃의 .env / .env.* 파일을 같은 위치로 복사하고(하위 폴더 포함, 기존 파일 유지), lockfile 기준으로 패키지 매니저를 골라 install 해요."
       />
       <Row label="워크트리 준비 스크립트" tip="자동 준비 다음, 에이전트 실행 전에 셸에서 실행돼요.">
-        <span className="block space-y-2">
-          <textarea rows={3} value={text(d.setup)} onChange={(e) => set((x) => void (x.setup = e.target.value || null))}
-            placeholder={"pnpm install\ncp $TP_ROOT_PATH/.env $TP_WORKTREE_PATH/.env"} className={cn(areaCls, "font-mono")} />
-          <span className="flex flex-wrap items-center gap-1.5 text-xs text-text-muted">
-            <span className="inline-flex items-center gap-1 rounded-md border border-border bg-grey-50 px-2 py-0.5 font-mono text-text-main">$TP_ROOT_PATH</span>
-            <span>체크아웃</span>
-            <span className="inline-flex items-center gap-1 rounded-md border border-border bg-grey-50 px-2 py-0.5 font-mono text-text-main">$TP_WORKTREE_PATH</span>
-            <span>새 워크트리</span>
+        {(id) => (
+          <span className="block space-y-2">
+            <textarea id={id} rows={3} value={text(d.setup)} onChange={(e) => set((x) => void (x.setup = e.target.value || null))}
+              placeholder={"pnpm install\ncp $TP_ROOT_PATH/.env $TP_WORKTREE_PATH/.env"} className={cn(areaCls, "font-mono")} />
+            <span className="flex flex-wrap items-center gap-1.5 text-xs text-text-muted">
+              <span className="inline-flex items-center gap-1 rounded-md border border-border bg-grey-50 px-2 py-0.5 font-mono text-text-main">$TP_ROOT_PATH</span>
+              <span>체크아웃</span>
+              <span className="inline-flex items-center gap-1 rounded-md border border-border bg-grey-50 px-2 py-0.5 font-mono text-text-main">$TP_WORKTREE_PATH</span>
+              <span>새 워크트리</span>
+            </span>
           </span>
-        </span>
+        )}
       </Row>
       <Row label="dev 서버 명령" tip="마일스톤 페이지의 dev 서버예요. 비우면 package.json의 dev / start:dev / start 스크립트를 사용해요.">
-        <span className="block space-y-2">
-          <Input className={cn(inputCls, "font-mono")} value={text(d.dev?.cmd)} placeholder="pnpm dev --port {port}"
-            onChange={(e) => set((x) => void (x.dev = devOf({ ...x.dev, cmd: e.target.value || null })))} />
-          <span className="flex flex-wrap items-center gap-1.5 text-xs text-text-muted">
-            <span className="inline-flex items-center rounded-md border border-border bg-grey-50 px-2 py-0.5 font-mono text-text-main">{"{port}"}</span>
-            <span className="inline-flex items-center rounded-md border border-border bg-grey-50 px-2 py-0.5 font-mono text-text-main">$PORT</span>
-            <span>자동 할당 포트</span>
+        {(id) => (
+          <span className="block space-y-2">
+            <Input id={id} className={cn(inputCls, "font-mono")} value={text(d.dev?.cmd)} placeholder="pnpm dev --port {port}"
+              onChange={(e) => set((x) => void (x.dev = devOf({ ...x.dev, cmd: e.target.value || null })))} />
+            <span className="flex flex-wrap items-center gap-1.5 text-xs text-text-muted">
+              <span className="inline-flex items-center rounded-md border border-border bg-grey-50 px-2 py-0.5 font-mono text-text-main">{"{port}"}</span>
+              <span className="inline-flex items-center rounded-md border border-border bg-grey-50 px-2 py-0.5 font-mono text-text-main">$PORT</span>
+              <span>자동 할당 포트</span>
+            </span>
           </span>
-        </span>
+        )}
       </Row>
       <Row label="dev 서버 포트" tip="비우면 스크립트, .env PORT, 프레임워크 기본값을 사용해요.">
-        <Input className={numCls} inputMode="numeric" value={d.dev?.port ? String(d.dev.port) : ""}
-          onChange={(e) => set((x) => void (x.dev = devOf({ ...x.dev, port: Number(e.target.value.replace(/\D/g, "")) || null })))} />
+        {(id) => (
+          <Input id={id} className={numCls} inputMode="numeric" value={d.dev?.port ? String(d.dev.port) : ""}
+            onChange={(e) => set((x) => void (x.dev = devOf({ ...x.dev, port: Number(e.target.value.replace(/\D/g, "")) || null })))} />
+        )}
       </Row>
       <Row group label="의존 레포" desc={<Key k="depends_on" />} tip="이 레포의 staging 변경이 나가려면 먼저 프로덕션에 있어야 하는 레포예요. staging 변경 요약이 해당 프로덕션 브랜치를 확인해요.">
         {deps.length > 0 && <ul className="mb-2 flex flex-wrap gap-2">
@@ -495,13 +501,16 @@ function Review({ d, set, c, info, infoLoading }: { d: RepoDraft; set: (f: (d: R
   return (
     <Section title="리뷰">
       <Row label="수정 왕복 한도" desc={<Key k="review.max_rework_rounds" />} tip={`비우면 전역 값(${g})을 써요. 0 = 제한 없음.`}>
-        <UnitInput
-          unit="회"
-          hint={`기본 전역 ${g} · 0 = 제한 없음`}
-          placeholder={`전역 ${g}`}
-          value={text(d.review.max_rework_rounds)}
-          onChange={(v) => set((x) => { const n = num(v); if (n === null) delete x.review.max_rework_rounds; else x.review.max_rework_rounds = n; })}
-        />
+        {(id) => (
+          <UnitInput
+            id={id}
+            unit="회"
+            hint={`기본 전역 ${g} · 0 = 제한 없음`}
+            placeholder={`전역 ${g}`}
+            value={text(d.review.max_rework_rounds)}
+            onChange={(v) => set((x) => { const n = num(v); if (n === null) delete x.review.max_rework_rounds; else x.review.max_rework_rounds = n; })}
+          />
+        )}
       </Row>
       <Row group label="REVIEW.md" tip="레포에 이 파일이 있으면 AI 리뷰가 따라요.">
         <div className="flex h-9 items-center">
@@ -580,28 +589,37 @@ function Garden({ name, d, set, c, onReload }: {
         </Select>
       </Row>
       <Row label="회당 최대 발행 티켓 수" tip="한 번의 정원사 실행에서 발행할 최대 티켓 수예요.">
-        <UnitInput
-          unit="개"
-          hint="1–10"
-          value={text(g.max_prs)}
-          onChange={(v) => setGarden((next) => { next.max_prs = num(v); })}
-        />
+        {(id) => (
+          <UnitInput
+            id={id}
+            unit="개"
+            hint="1–10"
+            value={text(g.max_prs)}
+            onChange={(v) => setGarden((next) => { next.max_prs = num(v); })}
+          />
+        )}
       </Row>
       <Row label="최소 반복 PR 수" tip="서로 다른 PR에서 이 횟수 이상 반복된 실수만 티켓으로 만들어요.">
-        <UnitInput
-          unit="회"
-          hint="1–20"
-          value={text(g.min_occurrences)}
-          onChange={(v) => setGarden((next) => { next.min_occurrences = num(v); })}
-        />
+        {(id) => (
+          <UnitInput
+            id={id}
+            unit="회"
+            hint="1–20"
+            value={text(g.min_occurrences)}
+            onChange={(v) => setGarden((next) => { next.min_occurrences = num(v); })}
+          />
+        )}
       </Row>
       <Row label="최소 머지 PR 수" tip="지난 실행 이후 머지된 PR이 이 수 이상이거나 새 열린 지적이 있어야 실행해요.">
-        <UnitInput
-          unit="개"
-          hint="0–100"
-          value={text(g.min_merged_prs)}
-          onChange={(v) => setGarden((next) => { next.min_merged_prs = num(v); })}
-        />
+        {(id) => (
+          <UnitInput
+            id={id}
+            unit="개"
+            hint="0–100"
+            value={text(g.min_merged_prs)}
+            onChange={(v) => setGarden((next) => { next.min_merged_prs = num(v); })}
+          />
+        )}
       </Row>
       <Row group label="분석 대상" desc="하나 이상 고르세요">
         <div className="flex flex-wrap gap-x-4 gap-y-2">

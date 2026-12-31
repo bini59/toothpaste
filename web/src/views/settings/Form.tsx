@@ -1,29 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Check as CheckIcon, ChevronRight, Copy, HelpCircle } from "lucide-react";
-import { Badge, Card, Input, cn } from "../../ui";
-
-/** Compact `?` tooltip trigger that reveals supplementary copy on hover or keyboard focus. */
-export function HelpTooltip({ text, label = "도움말" }: { text: string; label?: string }) {
-  return (
-    <span className="group/tip relative inline-flex align-middle">
-      <button
-        type="button"
-        aria-label={label}
-        title={text}
-        onClick={(e) => { e.preventDefault(); e.stopPropagation(); }}
-        className="inline-flex h-4 w-4 items-center justify-center rounded-full text-text-muted transition-colors hover:bg-grey-100 hover:text-text-main focus:outline-none focus:ring-2 focus:ring-primary-200"
-      >
-        <HelpCircle className="h-3.5 w-3.5" aria-hidden />
-      </button>
-      <span
-        role="tooltip"
-        className="pointer-events-none invisible absolute top-full left-0 z-30 mt-1.5 w-60 max-w-[calc(100vw-2rem)] rounded-lg border border-border bg-surface px-2.5 py-2 text-xs font-normal leading-relaxed text-text-main shadow-md opacity-0 transition-opacity group-hover/tip:visible group-hover/tip:opacity-100 group-focus-within/tip:visible group-focus-within/tip:opacity-100"
-      >
-        {text}
-      </span>
-    </span>
-  );
-}
+import { Check as CheckIcon, ChevronRight, Copy } from "lucide-react";
+import { Badge, Card, HelpTip, Input, cn } from "../../ui";
 
 /** Monospace command chip that copies its command text on click. */
 export function CopyCommandChip({ cmd, label }: { cmd: string; label?: string }) {
@@ -61,6 +38,7 @@ export function CopyCommandChip({ cmd, label }: { cmd: string; label?: string })
 
 /** Numeric input paired with a unit suffix (`%`, `분`, `개`, …) and optional range/default hint. */
 export function UnitInput({
+  id,
   value,
   onChange,
   unit,
@@ -69,6 +47,7 @@ export function UnitInput({
   ariaLabel,
   className,
 }: {
+  id?: string;
   value: string;
   onChange: (value: string) => void;
   unit?: string;
@@ -81,6 +60,7 @@ export function UnitInput({
     <span className="inline-flex flex-wrap items-center gap-2">
       <span className="inline-flex items-center">
         <Input
+          id={id}
           className={cn(numCls, unit && "rounded-r-none border-r-0", className)}
           inputMode="numeric"
           aria-label={ariaLabel}
@@ -137,14 +117,15 @@ export function AgentPriorityTrail({
           </span>
         );
       })}
-      {tip && <HelpTooltip text={tip} label="적용 우선순위 도움말" />}
+      {tip && <HelpTip content={tip} label="적용 우선순위 도움말" />}
     </div>
   );
 }
 
 /** one setting as a row: title and description on the left, the control on the right (stacked on narrow screens).
  * Uses `<label>` when wrapping a single control without a nested `<button>` tooltip; otherwise renders a `<div>`
- * (optionally linking the label text via `htmlFor`) so nested tooltip buttons never hijack `<label>` clicks. */
+ * and links the label text via `htmlFor` (either passed explicitly or auto-generated when `children` is a render
+ * function `(id) => ...`) so nested tooltip buttons never hijack `<label>` clicks. */
 export function Row({
   label,
   desc,
@@ -157,27 +138,30 @@ export function Row({
   desc?: React.ReactNode;
   tip?: string;
   htmlFor?: string;
-  children: React.ReactNode;
+  children: React.ReactNode | ((controlId: string) => React.ReactNode);
   group?: boolean;
 }) {
-  const useDiv = Boolean(group || tip || htmlFor);
+  const autoId = useId();
+  const controlId = htmlFor ?? (typeof children === "function" ? autoId : undefined);
+  const useDiv = Boolean(group || tip || controlId);
   const Tag = useDiv ? "div" : "label";
   const Box = useDiv ? "div" : "span";
+  const content = typeof children === "function" ? children(autoId) : children;
   return (
     <Tag role={group ? "group" : undefined} aria-label={group ? label : undefined}
       className="grid gap-x-6 gap-y-2 py-4 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
       <Box className="block min-w-0 sm:pt-2">
         <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-text-main">
-          {htmlFor ? (
-            <label htmlFor={htmlFor} className="cursor-pointer">{label}</label>
+          {controlId ? (
+            <label htmlFor={controlId} className="cursor-pointer">{label}</label>
           ) : (
             <span>{label}</span>
           )}
-          {tip && <HelpTooltip text={tip} label={`${label} 도움말`} />}
+          {tip && <HelpTip content={tip} label={`${label} 도움말`} />}
         </span>
         {desc && <span className="mt-1 block text-xs leading-relaxed text-text-muted">{desc}</span>}
       </Box>
-      <Box className="block min-w-0">{children}</Box>
+      <Box className="block min-w-0">{content}</Box>
     </Tag>
   );
 }
@@ -243,7 +227,7 @@ export function Section({
         <div className="min-w-0">
           <h2 className="inline-flex items-center gap-1.5 text-base font-bold text-text-main">
             <span>{title}</span>
-            {tip && <HelpTooltip text={tip} label={`${title} 도움말`} />}
+            {tip && <HelpTip content={tip} label={`${title} 도움말`} />}
           </h2>
           {desc && <p className="mt-1 text-xs leading-relaxed text-text-muted">{desc}</p>}
         </div>

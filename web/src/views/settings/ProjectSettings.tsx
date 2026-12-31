@@ -77,7 +77,7 @@ function ProjectEditor({ project, c, s, repoParam, part, onReload, onRegister, o
           <Input className={inputCls} value={d.name} onChange={(e) => set((x) => void (x.name = e.target.value))} />
         </Row>
         <Row label="id" tip="주소(#projects/<id>)에 쓰여요. 만든 뒤에는 바꿀 수 없어요.">
-          <Input className={cn(inputCls, "font-mono")} value={id} disabled />
+          {(controlId) => <Input id={controlId} className={cn(inputCls, "font-mono")} value={id} disabled />}
         </Row>
       </Section>
     )}

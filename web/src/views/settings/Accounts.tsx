@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
-import { Badge, Button, Input, cn } from "../../ui";
+import { Badge, Button, HelpTip, Input, cn } from "../../ui";
 import { fetchAgentAccounts, fetchAgentModels, getJson, post, postJson } from "../../api";
 import { invalidateAgentQueries, queryErrorMessage, queryKeys } from "../../app/query";
 import { ConfirmButton } from "../../components/ConfirmButton";
 import type { AgentAccount, AgentAccounts, CodexLogin } from "../../types";
-import { Block, CopyCommandChip, HelpTooltip, Row, Section, inputCls } from "./Form";
+import { Block, CopyCommandChip, Row, Section, inputCls } from "./Form";
 
 export function useAgentAccounts(enabled = true) {
   const queryClient = useQueryClient();
@@ -224,7 +224,7 @@ function ToolLogin({ tool, t, onChanged }: { tool: string; t: AgentAccount; onCh
             </span>
           )}
           {tool === "agy" && t.method === "api_key" && !t.saved && (
-            <HelpTooltip text="실행 환경의 GEMINI_API_KEY를 사용 중이에요. 해제하려면 agy 설정에서 modelProvider를 지우세요." label="API 키 해제 방법" />
+            <HelpTip content="실행 환경의 GEMINI_API_KEY를 사용 중이에요. 해제하려면 agy 설정에서 modelProvider를 지우세요." label="API 키 해제 방법" />
           )}
         </div>
       )}
@@ -247,8 +247,9 @@ function ToolLogin({ tool, t, onChanged }: { tool: string; t: AgentAccount; onCh
             <a href={oauthUrl} target="_blank" rel="noreferrer" className="font-semibold text-primary-700 underline">
               {tool === "agy" ? "Google 로그인 열기" : "Claude 로그인 열기"}
             </a>
-            <HelpTooltip
-              text={tool === "agy"
+            <HelpTip
+              label={tool === "agy" ? "Google 로그인 도움말" : "Claude 로그인 도움말"}
+              content={tool === "agy"
                 ? "Google에서 받은 인증 코드를 붙여넣으면 CLI가 로그인을 저장해요."
                 : "Claude 구독 계정으로 로그인하고 코드를 붙여넣으면 1년짜리 토큰을 tp에 저장해요."}
             />
@@ -269,8 +270,9 @@ function ToolLogin({ tool, t, onChanged }: { tool: string; t: AgentAccount; onCh
         <div className="space-y-2 text-sm text-text-main">
           <div className="flex flex-wrap items-center gap-1.5 text-xs text-text-muted">
             <span>{tool === "agy" ? "Google AI Studio API 키" : "Anthropic API 키 (ANTHROPIC_API_KEY)"}</span>
-            <HelpTooltip
-              text={tool === "agy"
+            <HelpTip
+              label={tool === "agy" ? "Google AI Studio API 키 도움말" : "Anthropic API 키 도움말"}
+              content={tool === "agy"
                 ? "결제가 활성화된 Google AI Studio 프로젝트의 키를 사용하세요. 실행 비용은 해당 프로젝트에 청구돼요."
                 : "Claude 구독이 없을 때 사용해요. Anthropic에 검증한 뒤 저장해요."}
             />

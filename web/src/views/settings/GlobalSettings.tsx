@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Bell, Download, Plus, RefreshCw, Trash2, Upload } from "lucide-react";
-import { Button, Input, cn } from "../../ui";
+import { Button, HelpTip, Input, cn } from "../../ui";
 import { ConfigError, downloadApiFile, postConfig } from "../../api";
 import { NOTIFICATION_PRIORITIES, normalizeNotificationPriority, PRIORITY_META } from "../../app/notifications";
 import { invalidateConfigQueries, queryKeys } from "../../app/query";
@@ -20,7 +20,7 @@ import { AgentMcp } from "./AgentMcp";
 import { AgentPreview } from "./AgentPreview";
 import { AsanaConnect } from "./AsanaConnect";
 import { ChangeTable, Errors } from "./ConfigFeedback";
-import { AgentPriorityTrail, Block, Check, CheckRow, HelpTooltip, Key, Row, Section, UnitInput, inputCls, selectCls } from "./Form";
+import { AgentPriorityTrail, Block, Check, CheckRow, Key, Row, Section, UnitInput, inputCls, selectCls } from "./Form";
 import { GitHubConnect } from "./GitHubConnect";
 import { SaveBar } from "./SaveBar";
 import { Sectioned, sectionOf, type SectionDef } from "./Sectioned";
@@ -61,13 +61,15 @@ function ThemeSection({ value, onPick }: { value: string; onPick: (id: string) =
   return (
     <Section title="테마" desc={<Key k="theme" />} tip="대시보드의 색과 글꼴이에요. 고르면 바로 미리 보이고, 저장해야 유지돼요.">
       <Row label="테마" tip="auto는 시스템 설정을 따라 light와 dark 사이를 오가요.">
-        <Select className={selectCls} value={value} onChange={(e) => onPick(e.target.value)}>
-          <option value="auto">auto (시스템 설정)</option>
-          {l?.themes.filter((t) => t.ok).map((t) => (
-            <option key={t.id} value={t.id}>{t.builtin ? t.name : `${t.name} (${t.file})`}</option>
-          ))}
-          {l && value !== "auto" && !l.themes.some((t) => t.id === value && t.ok) && <option value={value}>{value} (없음 · light로 보여요)</option>}
-        </Select>
+        {(id) => (
+          <Select id={id} className={selectCls} value={value} onChange={(e) => onPick(e.target.value)}>
+            <option value="auto">auto (시스템 설정)</option>
+            {l?.themes.filter((t) => t.ok).map((t) => (
+              <option key={t.id} value={t.id}>{t.builtin ? t.name : `${t.name} (${t.file})`}</option>
+            ))}
+            {l && value !== "auto" && !l.themes.some((t) => t.id === value && t.ok) && <option value={value}>{value} (없음 · light로 보여요)</option>}
+          </Select>
+        )}
       </Row>
       <Row group label="내 테마" desc={<code className="font-mono">{l?.user_dir ?? "~/tp-work/themes"}</code>} tip="이 폴더의 JSON 파일 하나가 테마 하나예요. 만드는 법은 도움말의 theme 주제를 참고하세요.">
         <Button size="sm" variant="secondary" onClick={() => void reload()}>
@@ -123,21 +125,23 @@ function NotificationSection({
         desc={<Key k="notifications.push_min_priority" />}
         tip="설정한 중요도 이상인 새 알림만 브라우저 알림으로 띄워요. 기본값은 조치 필요 이상이에요."
       >
-        <span className="block">
-          <Select
-            className={selectCls}
-            aria-label="브라우저 알림 최소 중요도"
-            value={pushMinPriority}
-            onChange={(e) => onChange(normalizeNotificationPriority(e.target.value, "action"))}
-          >
-            {choices.map((p) => (
-              <option key={p} value={p}>
-                {PRIORITY_META[p].optionLabel}
-              </option>
-            ))}
-          </Select>
-          <span className="mt-1.5 block text-xs text-text-muted">{PRIORITY_META[pushMinPriority].description}</span>
-        </span>
+        {(id) => (
+          <span className="block">
+            <Select
+              id={id}
+              className={selectCls}
+              value={pushMinPriority}
+              onChange={(e) => onChange(normalizeNotificationPriority(e.target.value, "action"))}
+            >
+              {choices.map((p) => (
+                <option key={p} value={p}>
+                  {PRIORITY_META[p].optionLabel}
+                </option>
+              ))}
+            </Select>
+            <span className="mt-1.5 block text-xs text-text-muted">{PRIORITY_META[pushMinPriority].description}</span>
+          </span>
+        )}
       </Row>
       <Row group label="브라우저 알림 권한" tip="브라우저에서 알림을 허용해야 데스크톱·모바일 푸시가 표시돼요.">
         {perm === "granted" ? (
@@ -180,13 +184,16 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
     opts?: { unit?: string; hint?: string; tip?: string; desc?: React.ReactNode; cls?: string },
   ) => (
     <Row label={label} desc={opts?.desc} tip={opts?.tip}>
-      <UnitInput
-        unit={opts?.unit}
-        hint={opts?.hint}
-        className={opts?.cls}
-        value={text(get(d))}
-        onChange={(v) => set((x) => put(x, num(v)))}
-      />
+      {(id) => (
+        <UnitInput
+          id={id}
+          unit={opts?.unit}
+          hint={opts?.hint}
+          className={opts?.cls}
+          value={text(get(d))}
+          onChange={(v) => set((x) => put(x, num(v)))}
+        />
+      )}
     </Row>
   );
   const strField = (
@@ -196,7 +203,9 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
     opts?: { desc?: React.ReactNode; tip?: string; type?: string },
   ) => (
     <Row label={label} desc={opts?.desc} tip={opts?.tip}>
-      <Input className={cn(inputCls, opts?.type === "time" && "w-36")} type={opts?.type ?? "text"} value={text(get(d))} onChange={(e) => set((x) => put(x, e.target.value))} />
+      {(id) => (
+        <Input id={id} className={cn(inputCls, opts?.type === "time" && "w-36")} type={opts?.type ?? "text"} value={text(get(d))} onChange={(e) => set((x) => put(x, e.target.value))} />
+      )}
     </Row>
   );
   const pick = async (f: File | undefined) => {
@@ -251,8 +260,8 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <h1 className="text-xl font-bold text-text-main sm:text-2xl">전역 설정</h1>
-          <HelpTooltip
-            text="모든 레포에 공통 적용되는 값이에요. 저장하면 다음 tick부터 반영되고, 진행 중인 작업은 그대로 유지돼요."
+          <HelpTip
+            content="모든 레포에 공통 적용되는 값이에요. 저장하면 다음 tick부터 반영되고, 진행 중인 작업은 그대로 유지돼요."
             label="전역 설정 안내"
           />
           {c.imported_at && (

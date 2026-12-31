@@ -330,6 +330,16 @@ test("RepoSettings Basics and Accounts render tag chips, env chips, auth source 
     assert.match(basicsHtml, /pnpm → yarn → npm/);
     assert.match(basicsHtml, /\$TP_ROOT_PATH/);
     assert.match(basicsHtml, /\$TP_WORKTREE_PATH/);
+    // HelpTip from web/src/ui renders aria-expanded="false" and omits tooltip markup until opened
+    assert.match(basicsHtml, /aria-label="경로 도움말"[^>]*aria-expanded="false"/);
+    assert.doesNotMatch(basicsHtml, /role="tooltip"/);
+    // Rows with tip link <label for="..."> to the matching input/textarea id
+    const pathLabelMatch = basicsHtml.match(/<label for="([^"]+)"[^>]*>경로<\/label>/);
+    assert.ok(pathLabelMatch, "expected <label for=...> for 경로 row with tip");
+    assert.ok(basicsHtml.includes(`id="${pathLabelMatch[1]}"`), "expected matching input id for 경로 row");
+    const setupLabelMatch = basicsHtml.match(/<label for="([^"]+)"[^>]*>워크트리 준비 스크립트<\/label>/);
+    assert.ok(setupLabelMatch, "expected <label for=...> for 워크트리 준비 스크립트 row with tip");
+    assert.ok(basicsHtml.includes(`<textarea id="${setupLabelMatch[1]}"`), "expected matching textarea id for 워크트리 준비 스크립트 row");
 
     const accountsHtml = renderToStaticMarkup(createElement(Accounts, {
       a: {
