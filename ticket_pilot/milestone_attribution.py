@@ -17,7 +17,7 @@ from .domain import is_milestone_gid, parse_milestone_gid
 from .milestone_state import branch as milestone_branch
 from .review_findings import has_findings_section_items, normalize_path
 
-ALGO_VERSION = 1
+ALGO_VERSION = 2
 
 ComboKey = tuple[str | None, str | None, str | None, bool | None]
 
@@ -459,6 +459,28 @@ def _fix_run_payload(run: sqlite3.Row, path: str) -> dict[str, Any]:
     }
 
 
+def _match_prior_fix_run(
+    path: str,
+    blamed_commits: list[str],
+    prior_fixes: list[tuple[sqlite3.Row, set[str], set[str], set[str]]],
+) -> sqlite3.Row | None:
+    """Match a review target to the responsible prior fix run.
+
+    When `git blame` provides commit evidence (`blamed_commits`), only commit matches
+    are accepted; path-based fallback (`fix_files`/`prev_paths`) is forbidden so lines
+    introduced by base-branch merges or other child tickets are never misattributed.
+    """
+    if blamed_commits:
+        for fix_run, _prev_paths, fix_commits, _fix_files in prior_fixes:
+            if any(b in fix_commits for b in blamed_commits):
+                return fix_run
+        return None
+    for fix_run, prev_paths, _fix_commits, fix_files in prior_fixes:
+        if path in fix_files or path in prev_paths:
+            return fix_run
+    return None
+
+
 def _compute_milestone_review_attributions(
     ms_gid: str,
     ms_reviews: list[sqlite3.Row],
@@ -591,14 +613,7 @@ def _compute_milestone_review_attributions(
                     if b is not None and b not in blamed_commits:
                         blamed_commits.append(b)
 
-            matched_fix: sqlite3.Row | None = None
-            for fix_run, prev_paths, fix_commits, fix_files in prior_fixes:
-                if blamed_commits and any(b in fix_commits for b in blamed_commits):
-                    matched_fix = fix_run
-                    break
-                if path in fix_files or path in prev_paths:
-                    matched_fix = fix_run
-                    break
+            matched_fix = _match_prior_fix_run(path, blamed_commits, prior_fixes)
             if matched_fix is not None:
                 attrs.append(_fix_run_payload(matched_fix, path))
                 continue

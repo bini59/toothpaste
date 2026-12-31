@@ -3545,6 +3545,83 @@ def check_architecture_layer_boundaries(
     return errors
 
 
+def check_milestone_attribution_blame_guard(source: str) -> list[str]:
+    """Ensure prior_fixes path fallback cannot bypass non-empty blamed_commits evidence."""
+    violations: list[str] = []
+    tree = ast.parse(source, filename="ticket_pilot/milestone_attribution.py")
+    funcs = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+    compute_fn = funcs.get("_compute_milestone_review_attributions")
+    if compute_fn is None:
+        return ["missing _compute_milestone_review_attributions"]
+
+    # 1) _compute_milestone_review_attributions must not reference fix_files/prev_paths directly
+    #    in comparisons/membership checks; it must delegate to _match_prior_fix_run.
+    for node in ast.walk(compute_fn):
+        if isinstance(node, ast.Compare):
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Name) and sub.id in ("fix_files", "prev_paths"):
+                    violations.append(
+                        f"_compute_milestone_review_attributions:{sub.lineno}: inline path fallback using "
+                        f"'{sub.id}' bypasses _match_prior_fix_run blame guard"
+                    )
+
+    # 2) _match_prior_fix_run must exist and guard any fix_files/prev_paths fallback behind empty blamed_commits.
+    helper_fn = funcs.get("_match_prior_fix_run")
+    if helper_fn is None:
+        violations.append("missing _match_prior_fix_run helper")
+        return violations
+
+    def _is_blamed_commits_truthy(test: ast.expr) -> bool:
+        return isinstance(test, ast.Name) and test.id == "blamed_commits"
+
+    def _is_blamed_commits_falsy(test: ast.expr) -> bool:
+        return (
+            isinstance(test, ast.UnaryOp)
+            and isinstance(test.op, ast.Not)
+            and _is_blamed_commits_truthy(test.operand)
+        )
+
+    def _always_returns(stmts: list[ast.stmt]) -> bool:
+        return any(isinstance(s, ast.Return) for s in stmts)
+
+    def _scan_stmts(stmts: list[ast.stmt], *, blame_known_empty: bool) -> None:
+        empty_here = blame_known_empty
+        for stmt in stmts:
+            if isinstance(stmt, ast.If):
+                if _is_blamed_commits_truthy(stmt.test):
+                    _scan_stmts(stmt.body, blame_known_empty=False)
+                    _scan_stmts(stmt.orelse, blame_known_empty=True)
+                    if _always_returns(stmt.body):
+                        empty_here = True
+                    continue
+                if _is_blamed_commits_falsy(stmt.test):
+                    _scan_stmts(stmt.body, blame_known_empty=True)
+                    _scan_stmts(stmt.orelse, blame_known_empty=False)
+                    continue
+            if not empty_here:
+                for sub in ast.walk(stmt):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id in (
+                        "fix_files",
+                        "prev_paths",
+                    ):
+                        violations.append(
+                            f"_match_prior_fix_run:{sub.lineno}: '{sub.id}' path fallback is not guarded "
+                            "by empty blamed_commits"
+                        )
+            else:
+                for child in ast.iter_child_nodes(stmt):
+                    if isinstance(child, ast.stmt):
+                        _scan_stmts([child], blame_known_empty=True)
+
+    _scan_stmts(helper_fn.body, blame_known_empty=False)
+    return violations
+
+
 def check_no_legacy_orca(rel_path: str, source: str) -> list[str]:
     if rel_path in LEGACY_ORCA_ALLOWLIST:
         return []
@@ -4702,6 +4779,38 @@ class RepoInvariantsTest(unittest.TestCase):
         missing_configured = {k: v for k, v in base_sources.items() if k != "ticket_pilot/chat_usage.py"}
         stale_errs = check_architecture_layer_boundaries(missing_configured, verify_configured_modules=True)
         self.assertTrue(any("stale architecture layer module entry: 'ticket_pilot.chat_usage'" in e for e in stale_errs), stale_errs)
+
+    def test_milestone_attribution_blame_guard(self):
+        src = (ROOT / "ticket_pilot" / "milestone_attribution.py").read_text(encoding="utf-8")
+        self.assertEqual(check_milestone_attribution_blame_guard(src), [])
+
+    def test_milestone_attribution_blame_guard_negative_self_tests(self):
+        inline_fallback = """
+def _compute_milestone_review_attributions():
+    for fix_run, prev_paths, fix_commits, fix_files in prior_fixes:
+        if blamed_commits and any(b in fix_commits for b in blamed_commits):
+            break
+        if path in fix_files or path in prev_paths:
+            break
+"""
+        inline_errs = check_milestone_attribution_blame_guard(inline_fallback)
+        self.assertTrue(any("inline path fallback" in e for e in inline_errs), inline_errs)
+        self.assertTrue(any("missing _match_prior_fix_run" in e for e in inline_errs), inline_errs)
+
+        unguarded_helper = """
+def _match_prior_fix_run(path, blamed_commits, prior_fixes):
+    for fix_run, prev_paths, fix_commits, fix_files in prior_fixes:
+        if blamed_commits and any(b in fix_commits for b in blamed_commits):
+            return fix_run
+        if path in fix_files or path in prev_paths:
+            return fix_run
+    return None
+
+def _compute_milestone_review_attributions():
+    return _match_prior_fix_run(path, blamed_commits, prior_fixes)
+"""
+        helper_errs = check_milestone_attribution_blame_guard(unguarded_helper)
+        self.assertTrue(any("not guarded by empty blamed_commits" in e for e in helper_errs), helper_errs)
 
 
 if __name__ == "__main__":
