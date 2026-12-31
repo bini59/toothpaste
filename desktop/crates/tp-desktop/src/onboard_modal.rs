@@ -210,6 +210,10 @@ pub struct OnboardModalState {
     pub checked_path: String,
     pub clone_job: Option<OnboardCloneJob>,
     pub clone_poll_abort: Option<AbortHandle>,
+    pub clone_preview_abort: Option<AbortHandle>,
+    pub clone_preview_req: RequestSlot<()>,
+    pub clone_preview_path: String,
+    pub clone_preview_exists: Option<bool>,
     pub repo_req: RequestSlot<()>,
     pub repo_error: Option<String>,
     pub repo_inputs_sync: PendingInputSync,
@@ -239,6 +243,7 @@ pub struct OnboardModalState {
 impl Drop for OnboardModalState {
     fn drop(&mut self) {
         self.abort_clone_polling();
+        self.clear_clone_preview();
     }
 }
 
@@ -247,6 +252,15 @@ impl OnboardModalState {
         if let Some(handle) = self.clone_poll_abort.take() {
             handle.abort();
         }
+    }
+
+    pub fn clear_clone_preview(&mut self) {
+        if let Some(handle) = self.clone_preview_abort.take() {
+            handle.abort();
+        }
+        self.clone_preview_req.invalidate();
+        self.clone_preview_path.clear();
+        self.clone_preview_exists = None;
     }
 
     pub fn effective_project_id(&self) -> String {
@@ -358,6 +372,7 @@ impl OnboardModalState {
 
     pub fn clear_selected_repo(&mut self, window: &mut Window, cx: &mut Context<DesktopShell>) {
         self.abort_clone_polling();
+        self.clear_clone_preview();
         self.invalidate_repo_requests();
         self.selected_gh = None;
         self.repo_name.clear();
@@ -561,6 +576,7 @@ impl DesktopShell {
                                 .repo_path
                                 .update(cx, |s, cx| s.set_value("", window, cx));
                         }
+                        this.onboard_schedule_clone_preview();
                         cx.notify();
                     }
                 }
@@ -617,6 +633,7 @@ impl DesktopShell {
                 {
                     m.create_name = entity.read(cx).value().to_string();
                     m.create_error = None;
+                    this.onboard_schedule_clone_preview();
                     cx.notify();
                 }
             },
@@ -674,6 +691,10 @@ impl DesktopShell {
             checked_path: String::new(),
             clone_job: None,
             clone_poll_abort: None,
+            clone_preview_abort: None,
+            clone_preview_req: RequestSlot::default(),
+            clone_preview_path: String::new(),
+            clone_preview_exists: None,
             repo_req: RequestSlot::default(),
             repo_error: None,
             repo_inputs_sync: PendingInputSync::default(),
@@ -772,6 +793,7 @@ impl DesktopShell {
         self.load_global_config(cx);
         self.onboard_load_asana_projects(false, cx);
         self.onboard_load_github_repos(false, cx);
+        self.onboard_schedule_clone_preview();
         cx.notify();
     }
 
@@ -788,6 +810,7 @@ impl DesktopShell {
         }
         if let Some(mut modal) = self.onboard_modal.take() {
             modal.abort_clone_polling();
+            modal.clear_clone_preview();
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -1198,6 +1221,107 @@ impl DesktopShell {
         cx.notify();
     }
 
+    pub(crate) fn onboard_schedule_clone_preview(&mut self) {
+        let clone_root = self
+            .global_settings_state
+            .config
+            .as_ref()
+            .map(|c| c.config.global.clone_root.clone())
+            .unwrap_or_default();
+        let existing_repos: Vec<String> = self
+            .global_settings_state
+            .config
+            .as_ref()
+            .map(|c| c.config.repo.keys().cloned().collect())
+            .unwrap_or_default();
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let Some(m) = self.onboard_modal.as_mut() else {
+            return;
+        };
+
+        let target: Option<(String, String)> = match m.repo_picker_mode {
+            RepoPickerMode::Existing => {
+                if m.checkout_mode == CheckoutMode::Clone
+                    && let Some(gh) = m.selected_gh.as_ref()
+                    && !m.is_cloning()
+                    && m.clone_job.is_none()
+                    && m.selected_repo_name_error(&existing_repos).is_none()
+                {
+                    let p = preview_clone_target_path(&clone_root, &m.repo_name);
+                    Some((p, gh.full_name.clone()))
+                } else {
+                    None
+                }
+            }
+            RepoPickerMode::Create => {
+                let taken = m.taken_repo_names(&existing_repos);
+                if !m.creating_repo
+                    && !m.is_cloning()
+                    && !m.create_name.trim().is_empty()
+                    && validate_create_repo_name(&m.create_name, &taken).is_none()
+                {
+                    let p = preview_clone_target_path(&clone_root, &m.create_name);
+                    Some((p, format!("owner/{}", m.create_name.trim())))
+                } else {
+                    None
+                }
+            }
+        };
+
+        let Some((target_path, github)) = target else {
+            m.clear_clone_preview();
+            return;
+        };
+        if m.clone_preview_path == target_path
+            && (m.clone_preview_exists.is_some() || m.clone_preview_req.is_in_flight())
+        {
+            return;
+        }
+
+        if let Some(prev) = m.clone_preview_abort.take() {
+            prev.abort();
+        }
+        let instance_id = m.instance_id;
+        let token = m.clone_preview_req.begin();
+        m.clone_preview_path = target_path.clone();
+        m.clone_preview_exists = None;
+        let tx = self.event_tx.clone();
+        let handle = self.runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let req = OnboardCheckPathRequest {
+                path: target_path.clone(),
+                github,
+            };
+            let res = client.check_onboard_path(&req).await;
+            let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(
+                Box::new(move |this, cx| {
+                    if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                        return;
+                    }
+                    let Some(m) = this
+                        .onboard_modal
+                        .as_mut()
+                        .filter(|m| m.instance_id == instance_id)
+                    else {
+                        return;
+                    };
+                    if m.clone_preview_req.finish(token).is_none() {
+                        return;
+                    }
+                    m.clone_preview_abort = None;
+                    if m.clone_preview_path != target_path {
+                        return;
+                    }
+                    m.clone_preview_exists = res.ok().map(|c| c.exists);
+                    cx.notify();
+                }),
+            )));
+        });
+        m.clone_preview_abort = Some(handle.abort_handle());
+    }
+
     pub(crate) fn onboard_check_path(&mut self, path: String, cx: &mut Context<Self>) {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
@@ -1273,6 +1397,7 @@ impl DesktopShell {
         let github = gh.full_name.clone();
         let name = m.repo_name.clone();
         m.abort_clone_polling();
+        m.clear_clone_preview();
         m.reset_repo_check();
         let req_token = m.repo_req.begin();
         let _ = window;
@@ -1809,9 +1934,9 @@ fn render_onboard_inner(
     };
     let close_label = if is_panel { "닫기" } else { "취소" };
     let header_sub = if is_panel {
-        "닫아도 작성 중인 내용은 유지돼요. 저장하면 목록이 갱신돼요."
+        "입력 내용은 자동 유지돼요."
     } else {
-        "한 단계씩 정해요. 이전으로 돌아가도 입력은 그대로예요. 검사, 배포 규칙, 에이전트는 등록한 뒤 설정 탭에서 바꿔요."
+        "검사·배포·에이전트는 등록 후 설정에서 변경"
     };
 
     let footer = h_flex()
@@ -1994,6 +2119,66 @@ fn render_onboard_inner(
                 ),
         )
         .child(footer)
+        .into_any_element()
+}
+
+fn preview_clone_target_path(clone_root: &str, repo_name: &str) -> String {
+    let root = clone_root.trim().trim_end_matches(['/', '\\']);
+    let root = if root.is_empty() {
+        "~/tp-work/repos"
+    } else {
+        root
+    };
+    let name = repo_name.trim();
+    if name.is_empty() {
+        format!("{root}/<레포 이름>")
+    } else {
+        format!("{root}/{name}")
+    }
+}
+
+fn resolve_clone_preview_badge(
+    is_create: bool,
+    preview_path: &str,
+    can_check: bool,
+    preview_checking: bool,
+    checked_path: &str,
+    checked_exists: Option<bool>,
+    job_status: Option<&OnboardCloneStatus>,
+) -> Option<(&'static str, PillTone)> {
+    if !is_create
+        && let Some(status) = job_status
+    {
+        return match status {
+            OnboardCloneStatus::Exists => Some(("기존 폴더 재사용", PillTone::Info)),
+            OnboardCloneStatus::Done => Some(("신규 클론", PillTone::Success)),
+            OnboardCloneStatus::Running => Some(("클론 중…", PillTone::Info)),
+            OnboardCloneStatus::Error | OnboardCloneStatus::Unknown => None,
+        };
+    }
+    if !can_check {
+        return None;
+    }
+    if preview_checking {
+        return Some(("확인 중…", PillTone::Neutral));
+    }
+    if checked_path == preview_path {
+        return match checked_exists {
+            Some(true) if !is_create => Some(("기존 폴더 재사용", PillTone::Info)),
+            Some(true) => Some(("기존 폴더 있음", PillTone::Warning)),
+            Some(false) => Some(("신규 클론", PillTone::Success)),
+            None => None,
+        };
+    }
+    None
+}
+
+fn flow_sep(symbol: &'static str, palette: &crate::theme::TpPalette) -> AnyElement {
+    div()
+        .text_size(text_secondary_size())
+        .font_semibold()
+        .text_color(palette.text_muted)
+        .child(symbol)
         .into_any_element()
 }
 
@@ -2181,10 +2366,20 @@ fn render_step_source_config(
             .border_1()
             .border_color(palette.border)
             .bg(palette.grey.s50)
-            .p_4()
-            .text_sm()
-            .text_color(palette.text_main)
-            .child("다음 단계에서 고르는 레포마다 `tp` 라벨이 붙은 열린 이슈가 티켓으로 들어와요. 라벨을 떼거나 이슈를 닫으면 보드에서 빠지고, 배포가 끝나면 이슈에 댓글을 남기고 닫아요. 레포에 tp 라벨이 있는지 GitHub에서 확인해 주세요.")
+            .p_3()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(pill_badge("라벨: tp", PillTone::Info, palette, None))
+                    .child(flow_sep("+", palette))
+                    .child(pill_badge("열린 이슈", PillTone::Neutral, palette, None))
+                    .child(flow_sep("→", palette))
+                    .child(pill_badge("보드 동기화", PillTone::Info, palette, None))
+                    .child(flow_sep("→", palette))
+                    .child(pill_badge("배포 시 자동 닫기", PillTone::Success, palette, None)),
+            )
             .into_any_element(),
         Some(OnboardSource::None) | None => div()
             .text_sm()
@@ -2720,12 +2915,42 @@ fn render_notion_source_config(
         );
 
         col = col.child(
-            div()
-                .text_size(text_secondary_size())
-                .text_color(palette.text_muted)
-                .child(format!(
-                    "해당 프로젝트에서 담당자·태그·상태 조건을 모두 만족하는 페이지를 가져와요. 태그 열에 `{work_tag}`가 있고 작업 레포가 정해진 티켓이 자동 시작 대상이에요."
-                )),
+            v_flex()
+                .gap_1p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.grey.s50)
+                .p_2p5()
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(pill_badge("담당자", PillTone::Neutral, palette, None))
+                        .child(flow_sep("+", palette))
+                        .child(pill_badge("태그", PillTone::Neutral, palette, None))
+                        .child(flow_sep("+", palette))
+                        .child(pill_badge("상태", PillTone::Neutral, palette, None))
+                        .child(flow_sep("→", palette))
+                        .child(pill_badge("보드 동기화", PillTone::Info, palette, None)),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(pill_badge(
+                            format!("태그: {work_tag}"),
+                            PillTone::Info,
+                            palette,
+                            None,
+                        ))
+                        .child(flow_sep("+", palette))
+                        .child(pill_badge("작업 레포", PillTone::Neutral, palette, None))
+                        .child(flow_sep("→", palette))
+                        .child(pill_badge("자동 시작", PillTone::Success, palette, None)),
+                ),
         );
 
         // Optional advanced settings toggle (contains text & project DB row)
@@ -3227,6 +3452,7 @@ fn render_step_repos(
                     m.repo_picker_mode = RepoPickerMode::Existing;
                     m.create_error = None;
                 }
+                this.onboard_schedule_clone_preview();
                 cx.notify();
             }))
         })
@@ -3245,6 +3471,7 @@ fn render_step_repos(
                     m.repo_picker_mode = RepoPickerMode::Create;
                     m.create_error = None;
                 }
+                this.onboard_schedule_clone_preview();
                 cx.notify();
             }))
         });
@@ -3325,6 +3552,7 @@ fn render_step_repos(
                                                 .repo_path
                                                 .update(cx, |s, cx| s.set_value("", window, cx));
                                         }
+                                        this.onboard_schedule_clone_preview();
                                         cx.notify();
                                     }))
                             })),
@@ -3400,6 +3628,7 @@ fn render_step_repos(
                                                     s.set_value(desc_v, window, cx)
                                                 });
                                             }
+                                            this.onboard_schedule_clone_preview();
                                             cx.notify();
                                         }))
                                 }),
@@ -3408,11 +3637,20 @@ fn render_step_repos(
         );
     }
 
+    let clone_root = shell
+        .global_settings_state
+        .config
+        .as_ref()
+        .map(|c| c.config.global.clone_root.as_str())
+        .unwrap_or("");
+
     if state.repo_picker_mode == RepoPickerMode::Create {
         picker = picker.child(render_create_repo_panel(
             state,
             existing_repos,
+            clone_root,
             palette,
+            mono,
             cx,
         ));
         return col.child(picker).into_any_element();
@@ -3518,6 +3756,7 @@ fn render_step_repos(
                                         .repo_path
                                         .update(cx, |s, cx| s.set_value("", window, cx));
                                 }
+                                this.onboard_schedule_clone_preview();
                                 cx.notify();
                             }))
                         })
@@ -3609,10 +3848,7 @@ fn render_step_repos(
             .child(
                 v_flex()
                     .gap_2()
-                    .child(field_label(
-                        "로컬 체크아웃 — 자동 클론은 설정의 클론 위치/<레포 이름>에 받아요. 폴더가 이미 있으면 덮어쓰지 않고 그 폴더를 확인해요.",
-                        palette,
-                    ))
+                    .child(field_label("로컬 체크아웃", palette))
                     .child(
                         h_flex()
                             .gap_2()
@@ -3639,6 +3875,7 @@ fn render_step_repos(
                                             .repo_path
                                             .update(cx, |s, cx| s.set_value("", window, cx));
                                     }
+                                    this.onboard_schedule_clone_preview();
                                     cx.notify();
                                 }))
                             })
@@ -3665,13 +3902,53 @@ fn render_step_repos(
                                             .repo_path
                                             .update(cx, |s, cx| s.set_value("", window, cx));
                                     }
+                                    this.onboard_schedule_clone_preview();
                                     cx.notify();
                                 }))
                             }),
                     )
                     .child(if state.checkout_mode == CheckoutMode::Clone {
+                        let preview_path = state
+                            .clone_job
+                            .as_ref()
+                            .map(|j| j.path.clone())
+                            .unwrap_or_else(|| preview_clone_target_path(clone_root, &state.repo_name));
+                        let badge = resolve_clone_preview_badge(
+                            false,
+                            &preview_path,
+                            name_err.is_none() && !cloning && state.clone_job.is_none(),
+                            state.clone_preview_req.is_in_flight(),
+                            &state.clone_preview_path,
+                            state.clone_preview_exists,
+                            state.clone_job.as_ref().map(|j| &j.status),
+                        );
                         v_flex()
-                            .gap_1p5()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.grey.s50)
+                                    .px_3()
+                                    .py_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_family(mono.to_string())
+                                            .text_size(text_secondary_size())
+                                            .text_color(palette.text_main)
+                                            .child(preview_path),
+                                    )
+                                    .when_some(badge, |row, (label, tone)| {
+                                        row.child(pill_badge(label, tone, palette, None))
+                                    }),
+                            )
                             .child(
                                 Button::new("onboard-start-clone")
                                     .primary()
@@ -3682,23 +3959,12 @@ fn render_step_repos(
                                         this.onboard_start_clone(window, cx);
                                     })),
                             )
-                            .when_some(state.clone_job.as_ref(), |c, job| {
-                                c.child(
-                                    div()
-                                        .font_family(mono.to_string())
-                                        .text_size(text_secondary_size())
-                                        .text_color(palette.text_muted)
-                                        .child(job.path.clone()),
-                                )
-                                .when(job.status == OnboardCloneStatus::Exists, |c| {
-                                    c.child(
-                                        div()
-                                            .text_size(text_secondary_size())
-                                            .text_color(palette.text_muted)
-                                            .child("폴더가 이미 있어서 클론하지 않고 확인했어요."),
-                                    )
-                                })
-                                .when(job.status == OnboardCloneStatus::Error, |c| {
+                            .when_some(
+                                state
+                                    .clone_job
+                                    .as_ref()
+                                    .filter(|j| j.status == OnboardCloneStatus::Error),
+                                |c, job| {
                                     c.child(
                                         div()
                                             .rounded_lg()
@@ -3712,8 +3978,8 @@ fn render_step_repos(
                                                     .unwrap_or_else(|| "클론 실패".to_string()),
                                             ),
                                     )
-                                })
-                            })
+                                },
+                            )
                             .into_any_element()
                     } else {
                         let p_check = state.repo_path.clone();
@@ -3802,7 +4068,9 @@ fn render_step_repos(
 fn render_create_repo_panel(
     state: &OnboardModalState,
     existing_repos: &[String],
+    clone_root: &str,
     palette: &crate::theme::TpPalette,
+    mono: &str,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let taken = state.taken_repo_names(existing_repos);
@@ -3826,14 +4094,46 @@ fn render_create_repo_panel(
         .unwrap_or_default();
 
     let existing_repos_owned = existing_repos.to_vec();
+    let create_preview_path = preview_clone_target_path(clone_root, &state.create_name);
+    let create_badge = resolve_clone_preview_badge(
+        true,
+        &create_preview_path,
+        !state.creating_repo
+            && !state.is_cloning()
+            && !state.create_name.trim().is_empty()
+            && name_err.is_none(),
+        state.clone_preview_req.is_in_flight(),
+        &state.clone_preview_path,
+        state.clone_preview_exists,
+        None,
+    );
 
     v_flex()
         .gap_3()
         .child(
-            div()
-                .text_size(text_secondary_size())
-                .text_color(palette.text_muted)
-                .child("GitHub에 새 레포를 만든 뒤 설정의 클론 위치/<레포 이름>으로 자동 클론해요."),
+            h_flex()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.grey.s50)
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(mono.to_string())
+                        .text_size(text_secondary_size())
+                        .text_color(palette.text_main)
+                        .child(create_preview_path),
+                )
+                .when_some(create_badge, |row, (label, tone)| {
+                    row.child(pill_badge(label, tone, palette, None))
+                }),
         )
         .child(
             h_flex()
@@ -4100,6 +4400,7 @@ pub(crate) fn apply_created_repo_to_modal(
 ) {
     let sel = build_created_repo_selection(created, local_name, desc, role, is_default);
     modal.abort_clone_polling();
+    modal.clear_clone_preview();
     modal.invalidate_repo_requests();
     modal.repo_picker_mode = sel.repo_picker_mode;
     modal.checkout_mode = sel.checkout_mode;
@@ -4908,5 +5209,70 @@ mod tests {
         assert_eq!(suggested[0].github, "acme/new-web");
         // create_repo suggestions are not duplicated by reconcile.
         assert_eq!(suggested_create.len(), 1);
+    }
+
+    #[test]
+    fn preview_clone_target_path_normalizes_root_and_empty_name() {
+        assert_eq!(
+            preview_clone_target_path("/tmp/repos/", "my-app"),
+            "/tmp/repos/my-app"
+        );
+        assert_eq!(
+            preview_clone_target_path("~/tp-work/repos", ""),
+            "~/tp-work/repos/<레포 이름>"
+        );
+        assert_eq!(
+            preview_clone_target_path("  ", "demo"),
+            "~/tp-work/repos/demo"
+        );
+    }
+
+    #[test]
+    fn resolve_clone_preview_badge_never_falsely_claims_new_clone_when_unchecked_or_failed() {
+        assert_eq!(
+            resolve_clone_preview_badge(false, "/r/a", false, false, "", None, None),
+            None
+        );
+        assert_eq!(
+            resolve_clone_preview_badge(false, "/r/a", true, false, "/r/a", None, None),
+            None
+        );
+        assert_eq!(
+            resolve_clone_preview_badge(false, "/r/a", true, false, "/r/a", Some(true), None),
+            Some(("기존 폴더 재사용", PillTone::Info))
+        );
+        assert_eq!(
+            resolve_clone_preview_badge(false, "/r/a", true, false, "/r/a", Some(false), None),
+            Some(("신규 클론", PillTone::Success))
+        );
+        assert_eq!(
+            resolve_clone_preview_badge(true, "/r/a", true, false, "/r/a", Some(true), None),
+            Some(("기존 폴더 있음", PillTone::Warning))
+        );
+        // Active/completed job status overrides stale preview check.
+        assert_eq!(
+            resolve_clone_preview_badge(
+                false,
+                "/r/a",
+                false,
+                false,
+                "/r/a",
+                Some(true),
+                Some(&OnboardCloneStatus::Done),
+            ),
+            Some(("신규 클론", PillTone::Success))
+        );
+        assert_eq!(
+            resolve_clone_preview_badge(
+                false,
+                "/r/a",
+                false,
+                false,
+                "/r/a",
+                Some(true),
+                Some(&OnboardCloneStatus::Error),
+            ),
+            None
+        );
     }
 }

@@ -4,6 +4,8 @@ import { Button, Card, Input, cn } from "../../ui";
 import type {
   Project, Routine, RoutineCreatePayload, RoutineNotifyMode, RoutineScheduleKind, RoutineScheduleSpec,
 } from "../../types";
+import { CronEditor } from "./CronEditor";
+import { parseCronExpr, validateTimezone } from "./cronHelpers";
 import { NOTIFY_MODE_INFO, SCHEDULE_KIND_LABELS, WEEKDAY_LABELS } from "./format";
 
 export type RoutineFormSubmitPayload = Omit<RoutineCreatePayload, "builder_chat_id">;
@@ -135,8 +137,9 @@ export function RoutineForm({
       setValidationError("실행 프롬프트를 입력해 주세요.");
       return;
     }
-    if (!cleanTz) {
-      setValidationError("타임존을 입력해 주세요.");
+    const tzRes = validateTimezone(cleanTz);
+    if (!tzRes.ok) {
+      setValidationError(tzRes.error);
       return;
     }
     const timeoutNum = Number(timeoutMin);
@@ -172,12 +175,12 @@ export function RoutineForm({
       }
       scheduleSpec = { days, hour: parsed.hour, minute: parsed.minute };
     } else {
-      const expr = cronExpr.trim().replace(/\s+/g, " ");
-      if (expr.split(" ").length !== 5) {
-        setValidationError("Cron 표현식은 5개 필드(분 시 일 월 요일)여야 해요.");
+      const parsedCron = parseCronExpr(cronExpr);
+      if (!parsedCron.ok) {
+        setValidationError(parsedCron.error);
         return;
       }
-      scheduleSpec = { expr };
+      scheduleSpec = { expr: parsedCron.parsed.normalized };
     }
 
     setValidationError("");
@@ -332,18 +335,12 @@ export function RoutineForm({
           )}
 
           {scheduleKind === "cron" && (
-            <div className="space-y-1.5">
-              <label htmlFor="routine-cron" className="block text-xs font-medium text-text-muted">
-                Cron 표현식 (5개 필드: 분 시 일 월 요일, 요일은 0=일..6=토)
-              </label>
-              <Input
-                id="routine-cron"
-                value={cronExpr}
-                onChange={(e) => setCronExpr(e.target.value)}
-                placeholder="0 9 * * 1-5"
-                className="font-mono"
-              />
-            </div>
+            <CronEditor
+              idPrefix="routine-cron"
+              value={cronExpr}
+              timezone={timezone}
+              onChange={setCronExpr}
+            />
           )}
 
           <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2">

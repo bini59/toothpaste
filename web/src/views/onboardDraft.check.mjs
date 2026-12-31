@@ -22,11 +22,13 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
       diffProjectDrafts,
       emptyCreateRepoForm,
       extractOwnerSuggestions,
+      joinClonePath,
       mergeNotionFilters,
       normalizeRole,
       partitionAiDraftFields,
       partitionDraftRepos,
       reconcileDraftAddedRepos,
+      resolveClonePreviewBadge,
       resolveDraftCreateRepoSpec,
       resolveDraftDefaultRepo,
       validateCreateRepoDescription,
@@ -101,6 +103,73 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
       },
     });
     assert.equal(buildCreateRepoPayload({ owner: "", name: "existing", description: "", isPrivate: true, initReadme: false }, ["existing"]).ok, false);
+
+    assert.equal(joinClonePath("/tmp/repos/", "my-app"), "/tmp/repos/my-app");
+    assert.equal(joinClonePath("~/tp-work/repos", ""), "~/tp-work/repos/<레포 이름>");
+    assert.equal(joinClonePath("", "demo"), "~/tp-work/repos/demo");
+
+    assert.equal(
+      resolveClonePreviewBadge({
+        mode: "existing",
+        previewPath: "/r/a",
+        canCheck: false,
+        previewChecking: false,
+        previewCheck: null,
+      }),
+      null,
+    );
+    assert.deepEqual(
+      resolveClonePreviewBadge({
+        mode: "existing",
+        previewPath: "/r/a",
+        canCheck: true,
+        previewChecking: false,
+        previewCheck: { path: "/r/a", exists: true },
+      }),
+      { label: "기존 폴더 재사용", status: "info" },
+    );
+    assert.deepEqual(
+      resolveClonePreviewBadge({
+        mode: "existing",
+        previewPath: "/r/a",
+        canCheck: true,
+        previewChecking: false,
+        previewCheck: { path: "/r/a", exists: false },
+      }),
+      { label: "신규 클론", status: "success" },
+    );
+    assert.deepEqual(
+      resolveClonePreviewBadge({
+        mode: "create",
+        previewPath: "/r/a",
+        canCheck: true,
+        previewChecking: false,
+        previewCheck: { path: "/r/a", exists: true },
+      }),
+      { label: "기존 폴더 있음", status: "warning" },
+    );
+    assert.deepEqual(
+      resolveClonePreviewBadge({
+        mode: "existing",
+        previewPath: "/r/a",
+        canCheck: false,
+        previewChecking: false,
+        previewCheck: { path: "/r/a", exists: true },
+        jobStatus: "done",
+      }),
+      { label: "신규 클론", status: "success" },
+    );
+    assert.equal(
+      resolveClonePreviewBadge({
+        mode: "existing",
+        previewPath: "/r/a",
+        canCheck: false,
+        previewChecking: false,
+        previewCheck: { path: "/r/a", exists: true },
+        jobStatus: "error",
+      }),
+      null,
+    );
 
     // 4. Owner suggestions extraction
     assert.deepEqual(
@@ -353,6 +422,10 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
     assert.ok(panelHtml.includes('value="Backend API"'));
     assert.ok(panelHtml.includes("비공개 (private)"));
     assert.ok(panelHtml.includes("새 레포 생성 및 클론 확정"));
+    assert.ok(panelHtml.includes("/tmp/repos/demo-app-api"));
+    assert.ok(panelHtml.includes("라벨: tp"));
+    assert.ok(panelHtml.includes("보드 동기화"));
+    assert.ok(panelHtml.includes("배포 시 자동 닫기"));
 
     // 9. SSR rendering of Onboard with TOOTHPASTE-544 schema (nested repos[].create_repo only, no top-level create_repo)
     const qc3 = createQueryClient();

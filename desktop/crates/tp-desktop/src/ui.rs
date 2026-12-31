@@ -2,6 +2,7 @@ use crate::theme::{TpPalette, TpTheme, profile_color_tokens};
 use chrono::{DateTime, Utc};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::component::text::{TextView, TextViewStyle};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{IconName, StyledExt as _, h_flex};
 use gpui_kit::{
     AnyElement, App, ClickEvent, ElementId, Hsla, InteractiveElement as _, IntoElement,
@@ -265,6 +266,30 @@ pub fn pill_badge(
         .font_semibold()
         .when_some(icon, |el, ic| el.child(ic))
         .child(text.into())
+        .into_any_element()
+}
+
+pub fn help_tip_badge(
+    id: impl Into<ElementId>,
+    tooltip_text: impl Into<String>,
+    palette: &TpPalette,
+) -> AnyElement {
+    let tip = tooltip_text.into();
+    h_flex()
+        .id(id)
+        .items_center()
+        .justify_center()
+        .size(rems(1.125))
+        .rounded_full()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.grey.s100)
+        .text_size(rems(0.6875))
+        .font_bold()
+        .text_color(palette.text_muted)
+        .cursor_default()
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .child("?")
         .into_any_element()
 }
 

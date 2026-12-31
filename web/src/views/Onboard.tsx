@@ -34,11 +34,13 @@ import {
   diffProjectDrafts,
   emptyCreateRepoForm,
   extractOwnerSuggestions,
+  joinClonePath,
   mergeNotionFilters,
   normalizeRole,
   partitionAiDraftFields,
   partitionDraftRepos,
   reconcileDraftAddedRepos,
+  resolveClonePreviewBadge,
   resolveDraftCreateRepoSpec,
   resolveDraftDefaultRepo,
   validateCreateRepoDescription,
@@ -90,6 +92,7 @@ type FormSnapshot = {
 function RepoPicker({
   taken,
   picked,
+  cloneRoot,
   compact = false,
   draftCreateRepo = null,
   suggestedPick = null,
@@ -100,6 +103,7 @@ function RepoPicker({
 }: {
   taken: string[];
   picked: string[];
+  cloneRoot: string;
   compact?: boolean;
   draftCreateRepo?: { key: string; spec: ProjectDraftCreateRepo } | null;
   suggestedPick?: { key: string; repo: SuggestedDraftRepo } | null;
@@ -134,9 +138,12 @@ function RepoPicker({
   const [creating, setCreating] = useState(false);
   const [createdRepo, setCreatedRepo] = useState<CreatedRepoInfo | null>(null);
   const [createError, setCreateError] = useState("");
+  const [previewCheck, setPreviewCheck] = useState<{ path: string; exists: boolean } | null>(null);
+  const [previewChecking, setPreviewChecking] = useState(false);
   const autoAddAfterCreateRef = useRef(false);
   const creatingRef = useRef(false);
   const checkSeqRef = useRef(0);
+  const previewSeqRef = useRef(0);
   const lastCreateKeyRef = useRef(draftCreateRepo?.key ?? "");
   const lastSuggestedKeyRef = useRef("");
 
@@ -381,6 +388,78 @@ function RepoPicker({
   };
 
   const nameErr = !name ? "이름을 정해 주세요" : !NAME_RE.test(name) ? "영문, 숫자, _ . - 만 써요" : taken.includes(name) ? "이미 있는 레포 이름이에요" : "";
+  const createOwnerErr = createdRepo ? "" : validateCreateRepoOwner(createForm.owner);
+  const createNameErr = createdRepo ? "" : validateCreateRepoName(createForm.name, taken);
+  const createDescErr = createdRepo ? "" : validateCreateRepoDescription(createForm.description);
+
+  const existingPreviewPath = joinClonePath(cloneRoot, name);
+  const createPreviewPath = joinClonePath(cloneRoot, createForm.name);
+  const canCheckExistingPreview = pickerMode === "existing" && mode === "clone" && !!gh && !nameErr && !cloning && !job;
+  const canCheckCreatePreview = pickerMode === "create"
+    && !createdRepo
+    && !creating
+    && !cloning
+    && !!createForm.name.trim()
+    && !createNameErr;
+  const activePreviewSpec = useMemo(() => {
+    if (canCheckExistingPreview && gh) {
+      return { path: existingPreviewPath, github: gh.full_name };
+    }
+    if (canCheckCreatePreview) {
+      return { path: createPreviewPath, github: `owner/${createForm.name.trim()}` };
+    }
+    return null;
+  }, [
+    canCheckExistingPreview,
+    canCheckCreatePreview,
+    gh,
+    existingPreviewPath,
+    createPreviewPath,
+    createForm.name,
+  ]);
+
+  useEffect(() => {
+    if (!activePreviewSpec) {
+      previewSeqRef.current += 1;
+      setPreviewCheck(null);
+      setPreviewChecking(false);
+      return;
+    }
+    const seq = ++previewSeqRef.current;
+    setPreviewChecking(true);
+    const timer = setTimeout(() => {
+      postJson<PathCheck>("/api/onboard/check-path", activePreviewSpec)
+        .then((res) => {
+          if (seq !== previewSeqRef.current) return;
+          setPreviewCheck({ path: activePreviewSpec.path, exists: Boolean(res.exists) });
+        })
+        .catch(() => {
+          if (seq !== previewSeqRef.current) return;
+          setPreviewCheck(null);
+        })
+        .finally(() => {
+          if (seq === previewSeqRef.current) setPreviewChecking(false);
+        });
+    }, 200);
+    return () => { clearTimeout(timer); };
+  }, [activePreviewSpec]);
+
+  const existingPreviewBadge = resolveClonePreviewBadge({
+    mode: "existing",
+    previewPath: existingPreviewPath,
+    canCheck: canCheckExistingPreview,
+    previewChecking,
+    previewCheck,
+    jobStatus: job?.status ?? null,
+  });
+  const createPreviewBadge = resolveClonePreviewBadge({
+    mode: "create",
+    previewPath: createPreviewPath,
+    canCheck: canCheckCreatePreview,
+    previewChecking,
+    previewCheck,
+  });
+
   const ready = !!gh && !nameErr && !cloning && !!check?.matches && check.path === path.trim();
   const clearExisting = () => {
     lastSuggestedKeyRef.current = suggestedPick?.key ?? "";
@@ -399,9 +478,6 @@ function RepoPicker({
     clearExisting();
   };
 
-  const createOwnerErr = createdRepo ? "" : validateCreateRepoOwner(createForm.owner);
-  const createNameErr = createdRepo ? "" : validateCreateRepoName(createForm.name, taken);
-  const createDescErr = createdRepo ? "" : validateCreateRepoDescription(createForm.description);
   const createReady = !createdRepo && !creating && !cloning && !createOwnerErr && !createNameErr && !createDescErr;
   const createTargetLabel = createForm.owner.trim()
     ? `${createForm.owner.trim()}/${createForm.name.trim() || "<레포 이름>"}`
@@ -475,7 +551,7 @@ function RepoPicker({
                 </label>
               </div>
               <div className="space-y-2">
-                <Label>로컬 체크아웃 — 자동 클론은 설정의 클론 위치/&lt;레포 이름&gt;에 받아요. 폴더가 이미 있으면 덮어쓰지 않고 그 폴더를 확인해요.</Label>
+                <Label>로컬 체크아웃</Label>
                 <div className="flex flex-wrap gap-4 text-sm">
                   {(["clone", "path"] as const).map((m) => (
                     <label key={m} className="inline-flex cursor-pointer items-center gap-2">
@@ -486,11 +562,17 @@ function RepoPicker({
                 </div>
                 {mode === "clone" ? (
                   <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-grey-50 px-3 py-2">
+                      <span className="min-w-0 break-all font-mono text-xs text-text-main">
+                        {job?.path || existingPreviewPath}
+                      </span>
+                      {existingPreviewBadge && (
+                        <Badge status={existingPreviewBadge.status}>{existingPreviewBadge.label}</Badge>
+                      )}
+                    </div>
                     <Button size="sm" disabled={busy || !!nameErr} loading={cloning} onClick={() => void startClone()}>
                       {`${gh.full_name} 클론`}
                     </Button>
-                    {job && <p className="break-all font-mono text-xs text-text-muted">{job.path}</p>}
-                    {job?.status === "exists" && <p className="text-xs text-text-muted">폴더가 이미 있어서 클론하지 않고 확인했어요.</p>}
                     {job?.status === "error" && <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg bg-danger-50 p-2 text-xs text-danger-700">{job.error}</pre>}
                   </div>
                 ) : (
@@ -517,10 +599,6 @@ function RepoPicker({
         </>
       ) : (
         <div className={cn("space-y-3", createRepoHighlighted && !createdRepo && "rounded-lg border border-primary-300 bg-primary-50 p-2.5 transition-colors")}>
-          <p className="text-xs text-text-muted">
-            입력한 설정을 확인하고 확정하면 GitHub에 새 레포를 만들고 자동으로 클론한 뒤, 설정 저장 미리보기(dry-run)로 넘어가요.
-          </p>
-
           <div className={cn("grid gap-3", !compact && "sm:grid-cols-2")}>
             <label className="block">
               <Label>owner (개인/조직, 비워 두면 개인 계정)</Label>
@@ -604,6 +682,12 @@ function RepoPicker({
                 </Badge>
                 <span className="break-all font-mono font-semibold">{createTargetLabel}</span>
                 {createForm.initReadme && <Badge status="info">README 포함</Badge>}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-surface px-2.5 py-1.5">
+                <span className="min-w-0 break-all font-mono text-xs text-text-muted">{createPreviewPath}</span>
+                {createPreviewBadge && (
+                  <Badge status={createPreviewBadge.status}>{createPreviewBadge.label}</Badge>
+                )}
               </div>
               {!createForm.isPrivate && (
                 <p className="text-xs text-warning-700">공개(public) 레포로 생성돼요. 누구나 코드와 이슈를 볼 수 있어요.</p>
@@ -1086,8 +1170,8 @@ export function Onboard({
           </div>
           <p className={cn("mt-1 text-text-muted", isPanel ? "text-xs" : "text-sm")}>
             {projectId
-              ? "GitHub 레포를 고르거나 새로 만들어 로컬 체크아웃을 확인해요."
-              : "한 단계씩 정해요. 이전으로 돌아가도 입력은 그대로예요."} 검사, 배포 규칙, 에이전트는 등록한 뒤 설정 탭에서 바꿔요.
+              ? "레포 선택·생성 후 로컬 경로 확인"
+              : "검사·배포·에이전트는 등록 후 설정에서 변경"}
           </p>
         </div>
         {onCancel && <Button size="sm" variant="secondary" onClick={onCancel}>{isPanel ? "닫기" : "취소"}</Button>}
@@ -1234,10 +1318,17 @@ export function Onboard({
             />
           </div>
         ) : source === "github" ? (
-          <p className="text-sm text-text-main">
-            다음 단계에서 고르는 레포마다 <code className="rounded bg-grey-50 px-1 font-mono">tp</code> 라벨이 붙은 열린 이슈가 티켓으로 들어와요.
-            라벨을 떼거나 이슈를 닫으면 보드에서 빠지고, 배포가 끝나면 이슈에 댓글을 남기고 닫아요. 레포에 tp 라벨이 있는지 GitHub에서 확인해 주세요.
-          </p>
+          <div className="rounded-lg border border-border bg-grey-50 p-3">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <Badge status="info">라벨: tp</Badge>
+              <span className="font-semibold text-text-muted" aria-hidden>+</span>
+              <Badge status="draft">열린 이슈</Badge>
+              <span className="font-semibold text-text-muted" aria-hidden>→</span>
+              <Badge status="info">보드 동기화</Badge>
+              <span className="font-semibold text-text-muted" aria-hidden>→</span>
+              <Badge status="success">배포 시 자동 닫기</Badge>
+            </div>
+          </div>
         ) : (
           <p className="text-sm text-text-muted">소스가 없어서 설정할 게 없어요. 다음으로 넘어가요.</p>
         ))}
@@ -1351,6 +1442,7 @@ export function Onboard({
             <RepoPicker
               taken={takenRepos}
               picked={added.map((r) => r.github)}
+              cloneRoot={c.config.global.clone_root}
               compact={isPanel}
               draftCreateRepo={draftCreateRepo}
               suggestedPick={suggestedPick}
