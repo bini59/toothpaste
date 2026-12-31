@@ -439,14 +439,21 @@ def read_run_log(con: sqlite3.Connection, run_id: int, *, tail_bytes: int = DEFA
     }
 
 
-def _manual_run_prompt(repo: str, run_id: int) -> str:
+def _manual_run_prompt(repo: str, run_id: int, *, force: bool = False) -> str:
     base = (runtime.ROOT / "prompts" / "automation_gardener.md").read_text(encoding="utf-8")
+    propose_flags = f"--run-id {run_id} --force" if force else f"--run-id {run_id}"
+    force_line = (
+        "- Force run (`force=true`): open gardener tickets/PRs or existing pending proposals do NOT block new proposals; pass `--force` to `{{TP}} gardener propose`.\n"
+        if force
+        else ""
+    )
     header = (
         "## Manual Single-Repo Run Context\n"
         f"- Target repository ONLY: `{repo}` (do not analyze or record other repositories in this run).\n"
         f"- Pre-created `gardener_runs` ID: `{run_id}`.\n"
         f"- Run `{{{{TP}}}} gardener queue --repo {repo} --all --json` to inspect this repository even if the regular interval has not elapsed.\n"
-        f"- Pass `--run-id {run_id}` to `{{{{TP}}}} gardener propose` and `{{{{TP}}}} gardener record`.\n\n"
+        f"{force_line}"
+        f"- Pass `{propose_flags}` to `{{{{TP}}}} gardener propose` and `--run-id {run_id}` to `{{{{TP}}}} gardener record`.\n\n"
     )
     return header + base
 
@@ -507,7 +514,7 @@ def trigger_manual_run(
         )
         run_id = cur.lastrowid
 
-    prompt_text = _manual_run_prompt(repo, run_id)
+    prompt_text = _manual_run_prompt(repo, run_id, force=bool(force))
     try:
         handle = runner.launch(
             str(runtime.ROOT),
@@ -517,6 +524,8 @@ def trigger_manual_run(
             split_stderr=True,
             repo=repo,
             wake_targets=("gardener",),
+            gardener_run_id=run_id,
+            gardener_force=bool(force),
         )
     except Exception as exc:  # noqa: BLE001
         err_msg = str(exc)

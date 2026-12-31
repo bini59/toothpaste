@@ -960,12 +960,17 @@ pub(crate) enum ShellAsyncEvent {
         profile_id: String,
         repo: String,
         status: Option<GardenerRunStatus>,
+        append: bool,
+        req_seq: RequestToken,
         result: Result<GardenerRunsResponse, String>,
     },
     GardenerRunLogLoaded {
         profile_id: String,
         run_id: i64,
         result: Result<GardenerRunLogResponse, String>,
+    },
+    GardenerPollTick {
+        profile_id: String,
     },
     GardenerFindingsLoaded {
         profile_id: String,
@@ -1153,6 +1158,7 @@ pub struct DesktopShell {
     dev_poll_abort: Option<tokio::task::AbortHandle>,
     run_stream_abort: Option<tokio::task::AbortHandle>,
     run_activity_poll_abort: Option<tokio::task::AbortHandle>,
+    gardener_poll_abort: Option<tokio::task::AbortHandle>,
 
     pub(crate) dashboard_state: Option<DashboardState>,
     active_stream_connected: bool,
@@ -1258,6 +1264,9 @@ impl Drop for DesktopShell {
             handle.abort();
         }
         if let Some(handle) = self.run_activity_poll_abort.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.gardener_poll_abort.take() {
             handle.abort();
         }
         let hub = self.inbox_hub.clone();
@@ -1987,6 +1996,7 @@ impl DesktopShell {
             dev_poll_abort: None,
             run_stream_abort: None,
             run_activity_poll_abort: None,
+            gardener_poll_abort: None,
             dashboard_state: None,
             active_stream_connected: false,
             active_status_error: None,
@@ -2318,9 +2328,9 @@ impl DesktopShell {
                         {
                             self.load_agent_usage(cx);
                         }
-                        if self.gardener_state.overview.is_none()
-                            && !self.gardener_state.overview_loading
-                            && self.gardener_state.overview_error.is_none()
+                        if self
+                            .gardener_state
+                            .should_auto_fetch_overview(std::time::Instant::now())
                         {
                             self.fetch_gardener_overview_data(cx);
                         }
@@ -4497,34 +4507,65 @@ impl DesktopShell {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                     return;
                 }
+                let was_unknown_repo = self.gardener_state.is_unknown_repo();
                 self.gardener_state.overview_loading = false;
                 match result {
                     Ok(ov) => {
                         self.gardener_state.overview = Some(ov);
                         self.gardener_state.overview_error = None;
+                        self.gardener_state.overview_retry_after = None;
+                        if !was_unknown_repo && self.gardener_state.is_unknown_repo() {
+                            self.gardener_state.runs.clear();
+                            self.gardener_state.runs_total = 0;
+                            self.gardener_state.runs_loading_more = false;
+                            self.fetch_gardener_runs_list(cx);
+                            if self.gardener_state.tab == GardenerTab::Findings {
+                                self.fetch_gardener_findings_list(cx);
+                            }
+                        }
                     }
                     Err(err) => {
                         self.gardener_state.overview_error = Some(err);
+                        self.gardener_state.overview_retry_after =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(15));
                     }
                 }
+                self.sync_gardener_poll();
                 cx.notify();
             }
             ShellAsyncEvent::GardenerRunsLoaded {
                 profile_id,
                 repo,
                 status,
+                append,
+                req_seq,
                 result,
             } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str())
-                    || self.gardener_state.selected_repo != repo
+                    || !self.gardener_state.runs_request_seq.is_current(req_seq)
+                    || self.gardener_state.effective_repo() != repo
                     || self.gardener_state.runs_status_filter != status
                 {
                     return;
                 }
-                self.gardener_state.runs_loading = false;
+                if append {
+                    self.gardener_state.runs_loading_more = false;
+                } else {
+                    self.gardener_state.runs_loading = false;
+                }
                 match result {
                     Ok(resp) => {
-                        self.gardener_state.runs = resp.runs;
+                        if append {
+                            let existing: std::collections::HashSet<i64> =
+                                self.gardener_state.runs.iter().map(|r| r.id).collect();
+                            for run in resp.runs {
+                                if !existing.contains(&run.id) {
+                                    self.gardener_state.runs.push(run);
+                                }
+                            }
+                        } else {
+                            self.gardener_state.runs = resp.runs;
+                        }
                         self.gardener_state.runs_total = resp.total;
                         self.gardener_state.runs_error = None;
                     }
@@ -4532,6 +4573,7 @@ impl DesktopShell {
                         self.gardener_state.runs_error = Some(err);
                     }
                 }
+                self.sync_gardener_poll();
                 cx.notify();
             }
             ShellAsyncEvent::GardenerRunLogLoaded {
@@ -4554,7 +4596,28 @@ impl DesktopShell {
                         }
                     }
                 }
+                self.sync_gardener_poll();
                 cx.notify();
+            }
+            ShellAsyncEvent::GardenerPollTick { profile_id } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                if !matches!(self.route, NavRoute::Gardener) || !self.gardener_state.has_running() {
+                    self.sync_gardener_poll();
+                    return;
+                }
+                if !self.gardener_state.overview_loading {
+                    self.fetch_gardener_overview_data(cx);
+                }
+                if !self.gardener_state.runs_loading {
+                    self.fetch_gardener_runs_list(cx);
+                }
+                if let Some(run_id) = self.gardener_state.selected_run_log_id
+                    && !self.gardener_state.run_log_loading
+                {
+                    self.open_gardener_run_log(run_id, cx);
+                }
             }
             ShellAsyncEvent::GardenerFindingsLoaded {
                 profile_id,
@@ -4564,7 +4627,7 @@ impl DesktopShell {
                 result,
             } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str())
-                    || self.gardener_state.selected_repo != repo
+                    || self.gardener_state.effective_repo() != repo
                     || self.gardener_state.finding_status_filter != status
                     || self.gardener_state.finding_category_filter != category
                 {
@@ -4745,10 +4808,11 @@ impl DesktopShell {
                     return;
                 }
                 self.gardener_state.busy_proposal_id = None;
-                self.gardener_state.dismiss_open_id = None;
-                self.gardener_state.dismiss_wontfix = false;
                 match result {
                     Ok(resp) => {
+                        self.gardener_state.dismiss_open_id = None;
+                        self.gardener_state.dismiss_wontfix = false;
+                        self.gardener_state.dismiss_input_sync.mark_pending();
                         self.gardener_state.proposal_errors.remove(&proposal_id);
                         let wf = resp.wontfix_finding_ids.len();
                         let msg = if wf > 0 {
@@ -5437,6 +5501,9 @@ impl DesktopShell {
         if let Some(handle) = self.run_activity_poll_abort.take() {
             handle.abort();
         }
+        if let Some(handle) = self.gardener_poll_abort.take() {
+            handle.abort();
+        }
         self.active_session.invalidate();
         let input = profile_id.and_then(|id| {
             self.cached_profile_inputs
@@ -5975,6 +6042,7 @@ impl DesktopShell {
         self.sync_dev_server_poll();
         self.sync_office_animation();
         self.sync_run_activity_poll();
+        self.sync_gardener_poll();
         self.sync_blocked_run_stream(cx);
         self.run_route_entry_load(entry_load, cx);
         self.sync_app_menus(cx);
@@ -6136,6 +6204,38 @@ impl DesktopShell {
             }
         });
         self.run_activity_poll_abort = Some(handle.abort_handle());
+    }
+
+    fn sync_gardener_poll(&mut self) {
+        let needs_poll =
+            matches!(self.route, NavRoute::Gardener) && self.gardener_state.has_running();
+        if !needs_poll {
+            if let Some(handle) = self.gardener_poll_abort.take() {
+                handle.abort();
+            }
+            return;
+        }
+        if self.gardener_poll_abort.is_some() {
+            return;
+        }
+        let Some(profile_id) = self.active_profile_id.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let handle = self.runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                if tx
+                    .send(ShellAsyncEvent::GardenerPollTick {
+                        profile_id: profile_id.clone(),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.gardener_poll_abort = Some(handle.abort_handle());
     }
 
     pub(crate) fn abort_blocked_run_stream(&mut self) {
@@ -13058,24 +13158,69 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
+        let req_seq = self.gardener_state.runs_request_seq.begin();
         self.gardener_state.runs_loading = true;
-        let selected_repo = self.gardener_state.selected_repo.clone();
+        self.gardener_state.runs_loading_more = false;
+        let selected_repo = self.gardener_state.effective_repo().to_string();
         let repo = (!selected_repo.is_empty()).then(|| selected_repo.clone());
         let status_filter = self.gardener_state.runs_status_filter;
         let status = status_filter.map(|s| s.as_str().to_string());
+        let limit = self.gardener_state.runs.len().clamp(50, 500) as u32;
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let result = client
-                .fetch_gardener_runs(repo.as_deref(), status.as_deref(), Some(50), Some(0))
+                .fetch_gardener_runs(repo.as_deref(), status.as_deref(), Some(limit), Some(0))
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(ShellAsyncEvent::GardenerRunsLoaded {
                 profile_id,
                 repo: selected_repo,
                 status: status_filter,
+                append: false,
+                req_seq,
                 result,
             });
         });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_more_gardener_runs(&mut self, cx: &mut Context<Self>) {
+        if self.gardener_state.runs_loading || self.gardener_state.runs_loading_more {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let req_seq = self.gardener_state.runs_request_seq.begin();
+        self.gardener_state.runs_loading_more = true;
+        let selected_repo = self.gardener_state.effective_repo().to_string();
+        let repo = (!selected_repo.is_empty()).then(|| selected_repo.clone());
+        let status_filter = self.gardener_state.runs_status_filter;
+        let status = status_filter.map(|s| s.as_str().to_string());
+        let offset = self.gardener_state.runs.len() as u32;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_gardener_runs(repo.as_deref(), status.as_deref(), Some(50), Some(offset))
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::GardenerRunsLoaded {
+                profile_id,
+                repo: selected_repo,
+                status: status_filter,
+                append: true,
+                req_seq,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn focus_gardener_proposal(&mut self, proposal_id: i64, cx: &mut Context<Self>) {
+        let repo_changed = self.gardener_state.focus_proposal(proposal_id);
+        if repo_changed {
+            self.fetch_gardener_runs_list(cx);
+        }
         cx.notify();
     }
 
@@ -13109,7 +13254,7 @@ impl DesktopShell {
             return;
         };
         self.gardener_state.findings_loading = true;
-        let selected_repo = self.gardener_state.selected_repo.clone();
+        let selected_repo = self.gardener_state.effective_repo().to_string();
         let repo = (!selected_repo.is_empty()).then(|| selected_repo.clone());
         let status_filter = self.gardener_state.finding_status_filter;
         let status = status_filter.as_query_str();
@@ -13290,7 +13435,7 @@ impl DesktopShell {
         proposal_id: i64,
         reason: String,
         mark_findings_wontfix: bool,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Ok((profile_id, client)) = self.active_client() else {
@@ -13298,8 +13443,6 @@ impl DesktopShell {
         };
         self.gardener_state.busy_proposal_id = Some(proposal_id);
         self.gardener_state.proposal_errors.remove(&proposal_id);
-        self.gardener_dismiss_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let result = client
@@ -14040,6 +14183,10 @@ impl DesktopShell {
         }
         if self.monitoring_state.mark_input_sync.take_pending() {
             self.monitoring_mark_label_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if self.gardener_state.dismiss_input_sync.take_pending() {
+            self.gardener_dismiss_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         if self.chat_state.search_input_sync.take_pending() {
@@ -16557,6 +16704,7 @@ fn apply_gardener_repo_selection(state: &mut GardenerViewState, repo: String) {
     state.selected_repo = repo;
     state.runs.clear();
     state.runs_total = 0;
+    state.runs_loading_more = false;
     state.findings_data = None;
 }
 

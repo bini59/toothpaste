@@ -2452,4 +2452,25 @@ impl DesktopShell {
     pub(crate) fn open_project_settings_tab(&mut self, project_id: String, cx: &mut Context<Self>) {
         self.open_project(project_id, ProjectTab::Settings, None, cx);
     }
+
+    pub(crate) fn open_repo_garden_settings(
+        &mut self,
+        repo: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project_id = self
+            .chat_state
+            .projects
+            .iter()
+            .find(|p| p.repos.iter().any(|r| r.name == repo))
+            .map(|p| p.id.clone());
+        if let Some(pid) = project_id {
+            self.open_project(pid, ProjectTab::Settings, None, cx);
+            self.select_project_settings_repo(repo, window, cx);
+            self.select_project_settings_section(ProjectSettingsSection::RepoGarden, window, cx);
+        } else {
+            self.open_global_settings_section(GlobalSettingsSection::Garden, cx);
+        }
+    }
 }
