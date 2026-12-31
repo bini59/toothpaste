@@ -22,7 +22,7 @@ import { ConfirmButton } from "../components/ConfirmButton";
 import { Select } from "../components/Select";
 import { ago } from "../lib";
 import type { GardenMode, GardenerRepoStatus, Project } from "../types";
-import { Badge, Button, Card, cn } from "../ui";
+import { Badge, Button, Card, HelpTip, cn } from "../ui";
 import { GardenerFindings } from "./gardener/GardenerFindings";
 import { GardenerHistory } from "./gardener/GardenerHistory";
 import { GardenerProposals } from "./gardener/GardenerProposals";
@@ -222,19 +222,23 @@ export function Gardener({ sub, projects }: { sub: string; projects: Project[] |
 
   return (
     <div className="mx-auto max-w-6xl space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <Sprout className="h-5 w-5 text-primary" aria-hidden />
-            <h1 className="text-xl font-bold text-text-main sm:text-2xl">정원사</h1>
-          </div>
-          <p className="text-xs text-text-muted sm:text-sm">
-            레포별 반복 실수 분석, 제안 승인 게이트, 실행 기록, 리뷰 지적 현황을 한곳에서 관리해요.
-          </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Sprout className="h-5 w-5 text-primary" aria-hidden />
+          <h1 className="text-xl font-bold text-text-main sm:text-2xl">정원사</h1>
+          {data && (
+            <Badge status={activeRepoCount > 0 ? "info" : "draft"}>
+              활성 {activeRepoCount}/{allRepos.length}
+            </Badge>
+          )}
+          <HelpTip
+            label="정원사 안내"
+            content="레포별 반복 실수 분석, 제안 승인 게이트, 실행 기록, 리뷰 지적 현황을 관리해요."
+          />
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-2 rounded-lg border border-border bg-surface px-3 py-1.5">
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface px-3 py-1.5">
             <span className="text-xs font-semibold text-text-main">전역 정원사</span>
             <button
               type="button"
@@ -255,9 +259,18 @@ export function Gardener({ sub, projects }: { sub: string; projects: Project[] |
                 )}
               />
             </button>
-            <Badge status={globalEnabled ? "success" : "draft"}>
-              {globalEnabled ? "켜짐" : "꺼짐"}
-            </Badge>
+            {data && !globalEnabled ? (
+              <Badge
+                status="warning"
+                title="전역 정원사(global.garden.enabled)가 꺼져 있어 정기 자동 분석은 돌지 않아요. 수동 분석 실행과 제안 승인/기각은 언제든 사용할 수 있으며, 이중 설치본에서는 한 곳에서만 켜세요."
+              >
+                정기 꺼짐 · 수동 가능
+              </Badge>
+            ) : (
+              <Badge status={globalEnabled ? "success" : "draft"}>
+                {globalEnabled ? "켜짐" : "꺼짐"}
+              </Badge>
+            )}
           </div>
 
           <a href="#settings/garden" className="ui-button ui-button-sm ui-button-secondary">
@@ -276,13 +289,6 @@ export function Gardener({ sub, projects }: { sub: string; projects: Project[] |
           </Button>
         </div>
       </div>
-
-      {data && !globalEnabled && (
-        <div role="status" className="rounded-lg border border-warning-200 bg-warning-50 px-4 py-3 text-xs leading-relaxed text-warning-800">
-          전역 정원사(<code className="font-mono">global.garden.enabled</code>)가 꺼져 있어 정기 자동 분석은 돌지 않아요.
-          수동 분석 실행과 제안 승인/기각은 언제든 사용할 수 있으며, Mac·서버 이중 설치본에서는 담당 설치본 한 곳에서만 켜세요.
-        </div>
-      )}
 
       {unknownRepo && (
         <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-200 bg-warning-50 px-4 py-2.5 text-xs text-warning-800">
@@ -396,11 +402,9 @@ export function Gardener({ sub, projects }: { sub: string; projects: Project[] |
         <div className="space-y-6">
           <section className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-base font-bold text-text-main sm:text-lg">레포별 상태 · 제어</h2>
-                <p className="text-xs text-text-muted">
-                  레포별로 정원사를 켜거나 발행 모드를 바꾸고, 지금 분석 실행이나 /no-prose 감사를 시작할 수 있어요.
-                </p>
+                <Badge status="draft">{visibleRepos.length}개</Badge>
               </div>
               {selectedRepo && !unknownRepo && (
                 <div className="flex items-center gap-2">

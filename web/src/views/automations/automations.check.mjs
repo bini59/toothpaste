@@ -9,6 +9,8 @@ import { createServer } from "vite";
 
 const UI_FILES = [
   "src/views/Automations.tsx",
+  "src/views/automations/CronEditor.tsx",
+  "src/views/automations/cronHelpers.ts",
   "src/views/automations/RoutineBuilder.tsx",
   "src/views/automations/RoutineBuilderChatPanel.tsx",
   "src/views/automations/RoutineDraftForm.tsx",
@@ -43,8 +45,56 @@ test("Automations UI adheres to design tokens and renders all routes cleanly", a
     const {
       formatDuration, formatSchedule, formatTokens, routineTargetLabel,
     } = await vite.ssrLoadModule("/src/views/automations/format.ts");
+    const {
+      computeNextCronRun, describeCronHuman, parseCronExpr, splitCronFields,
+    } = await vite.ssrLoadModule("/src/views/automations/cronHelpers.ts");
+    const { CronEditor } = await vite.ssrLoadModule("/src/views/automations/CronEditor.tsx");
     const { createQueryClient, queryKeys } = await vite.ssrLoadModule("/src/app/query.ts");
     const { Automations } = await vite.ssrLoadModule("/src/views/Automations.tsx");
+
+    assert.deepEqual(splitCronFields("0 9 * * 1-5"), ["0", "9", "*", "*", "1-5"]);
+    assert.deepEqual(splitCronFields("0  * * 1-5"), ["0", "", "*", "*", "1-5"]);
+    assert.equal(describeCronHuman("*/15 * * * *"), "15분마다");
+    assert.equal(describeCronHuman("0 * * * *"), "매시간 정각");
+    assert.equal(describeCronHuman("0 9 1 * *"), "매월 1일 09:00");
+    assert.equal(describeCronHuman("0 9 * * 1-5"), "평일 09:00");
+    assert.equal(parseCronExpr("0 9 31 2 *").ok, false);
+    assert.equal(parseCronExpr("60 9 * * *").ok, false);
+
+    const fixedNow = new Date("2026-12-31T00:00:00Z"); // 2026-12-31 09:00 KST (Thu)
+    const nextWeekday = computeNextCronRun("0 9 * * 1-5", "Asia/Seoul", fixedNow);
+    assert.equal(nextWeekday.ok, true);
+    if (nextWeekday.ok) {
+      assert.equal(nextWeekday.description, "평일 09:00");
+      assert.equal(nextWeekday.formatted, "2027-01-01 (금) 09:00");
+    }
+    // DST fall-back repeated hour in America/New_York: 2026-11-01 01:30 EDT (05:30Z) -> 01:00 EST (06:00Z)
+    const dstNow = new Date("2026-11-01T05:30:00Z");
+    const dstNext = computeNextCronRun("0 1 * * *", "America/New_York", dstNow);
+    assert.equal(dstNext.ok, true);
+    if (dstNext.ok) {
+      assert.equal(dstNext.nextDate.toISOString(), "2026-11-01T06:00:00.000Z");
+    }
+    // DST fall-back in Europe/Berlin: before 02:30 CEST (00:30Z) picks fold=0 (00:30Z), not fold=1 (01:30Z)
+    const berlinNext = computeNextCronRun("30 2 * * *", "Europe/Berlin", new Date("2026-10-25T00:00:00Z"));
+    assert.equal(berlinNext.ok, true);
+    if (berlinNext.ok) {
+      assert.equal(berlinNext.nextDate.toISOString(), "2026-10-25T00:30:00.000Z");
+    }
+    assert.equal(computeNextCronRun("0 9 * * *", "Invalid/Zone", fixedNow).ok, false);
+    const cronHtml = renderToStaticMarkup(
+      createElement(CronEditor, {
+        idPrefix: "test-cron",
+        value: "0 9 * * 1-5",
+        timezone: "Asia/Seoul",
+        onChange: () => {},
+      }),
+    );
+    assert.match(cronHtml, /매 15분/);
+    assert.match(cronHtml, /평일 09:00/);
+    assert.match(cronHtml, /다음 실행/);
+    assert.match(cronHtml, /id="test-cron-min"/);
+    assert.match(cronHtml, /id="test-cron-dow"/);
 
     assert.equal(formatSchedule("interval", { every_min: 15 }, "Asia/Seoul"), "15분마다");
     assert.equal(formatSchedule("interval", { every_min: 120 }, "Asia/Seoul"), "2시간마다");

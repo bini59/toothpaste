@@ -11,7 +11,7 @@ import { Select } from "../../components/Select";
 import { md } from "../../components/markdown";
 import { ago } from "../../lib";
 import type { GardenerProposal, GardenerProposalStatus } from "../../types";
-import { Badge, Button, Card, Input, SegmentedControl } from "../../ui";
+import { Badge, Button, Card, HelpTip, Input, SegmentedControl } from "../../ui";
 import {
   FINDING_CATEGORY_LABELS,
   GARDENER_PROPOSAL_STATUS_INFO,
@@ -162,11 +162,13 @@ export function GardenerProposals({
   return (
     <section id="gardener-proposals" className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
+        <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-base font-bold text-text-main sm:text-lg">승인 대기 제안</h2>
-          <p className="text-xs text-text-muted">
-            <code className="font-mono">propose</code> 모드에서 정원사가 등록한 구조적 강제 장치 제안이에요. 승인하면 티켓이 발행됩니다.
-          </p>
+          <Badge status={counts.pending > 0 ? "warning" : "draft"}>{counts.pending}건</Badge>
+          <HelpTip
+            label="승인 대기 제안 안내"
+            content="propose 모드에서 정원사가 등록한 구조적 강제 장치 제안이에요. 승인하면 티켓이 발행됩니다."
+          />
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Select

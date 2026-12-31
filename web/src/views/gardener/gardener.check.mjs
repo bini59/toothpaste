@@ -424,6 +424,7 @@ test("Gardener UI adheres to design tokens, helpers preserve repo fields, and al
       qc.setQueryData(queryKeys.gardenerRuns({ limit: 50, offset: 0 }), { runs: sampleRuns, total: sampleRuns.length });
     });
     assert.match(overviewHtml, /전역 정원사/);
+    assert.match(overviewHtml, /정기 꺼짐 · 수동 가능/);
     assert.match(overviewHtml, /global\.garden\.enabled/);
     assert.match(overviewHtml, /toothpaste/);
     assert.match(overviewHtml, /other-app/);
