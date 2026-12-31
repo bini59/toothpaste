@@ -3,12 +3,12 @@ use chrono::{DateTime, Utc};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{IconName, StyledExt as _, h_flex};
+use gpui_kit::component::{IconName, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ElementId, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Rems, RenderOnce, ScrollHandle, SharedString,
+    AnyElement, App, ClickEvent, ClipboardItem, ElementId, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Rems, RenderOnce, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window, div,
-    prelude::FluentBuilder as _, rems,
+    prelude::FluentBuilder as _, px, relative, rems,
 };
 use std::rc::Rc;
 use tp_core::ProfileColor;
@@ -620,6 +620,262 @@ pub fn selectable_code_block(
         .into_any_element()
 }
 
+/// Compact `?` circular badge that displays supplementary help text in a tooltip.
+pub fn help_tooltip_badge(
+    id: impl Into<ElementId>,
+    tip: impl Into<SharedString>,
+    palette: &TpPalette,
+) -> AnyElement {
+    let tip_str: SharedString = tip.into();
+    let hover_bg = palette.grey.s200;
+    let hover_fg = palette.text_main;
+    h_flex()
+        .id(id)
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(rems(1.05))
+        .rounded_full()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.grey.s100)
+        .text_size(rems(0.6875))
+        .font_semibold()
+        .text_color(palette.text_muted)
+        .cursor_default()
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .tooltip(move |window, cx| Tooltip::new(tip_str.clone()).build(window, cx))
+        .child("?")
+        .into_any_element()
+}
+
+/// Monospace command chip that copies its text to the clipboard on click.
+pub fn copy_command_chip(
+    id: impl Into<ElementId>,
+    cmd: impl Into<String>,
+    theme: &TpTheme,
+) -> AnyElement {
+    let palette = &theme.palette;
+    let cmd_str = cmd.into();
+    let cmd_copy = cmd_str.clone();
+    let hover_bg = palette.grey.s100;
+    let hover_border = palette.grey.s300;
+    h_flex()
+        .id(id)
+        .items_center()
+        .gap_1p5()
+        .rounded_md()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.grey.s50)
+        .px_2()
+        .py(rems(0.125))
+        .font_family(theme.typography.mono_family.clone())
+        .text_xs()
+        .text_color(palette.text_main)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .tooltip(|window, cx| Tooltip::new("클릭하여 명령 복사").build(window, cx))
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(cmd_copy.clone()));
+        })
+        .child(cmd_str)
+        .child(div().text_color(palette.text_muted).child(IconName::Copy))
+        .into_any_element()
+}
+
+/// Numeric input paired with a unit suffix (`%`, `분`, `개`, …) and range/default hint.
+pub fn unit_input_row(
+    input: AnyElement,
+    width_px: f32,
+    unit: &str,
+    hint: Option<&str>,
+    palette: &TpPalette,
+) -> AnyElement {
+    let has_unit = !unit.is_empty();
+    let unit_str = unit.to_string();
+    h_flex()
+        .gap_2()
+        .items_center()
+        .flex_wrap()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(div().w(px(width_px)).child(input))
+                .when(has_unit, |row| {
+                    row.child(
+                        div()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.grey.s50)
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(palette.text_muted)
+                            .child(unit_str),
+                    )
+                }),
+        )
+        .when_some(hint, |row, h| {
+            row.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child(h.to_string()),
+            )
+        })
+        .into_any_element()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentPriorityTier {
+    Global,
+    Repo,
+    Chat,
+}
+
+/// Compute the 3-tier labels for `agent_priority_chips`.
+pub fn agent_priority_tier_labels(pool_count: usize) -> [(AgentPriorityTier, String); 3] {
+    let global_label = if pool_count > 0 {
+        format!("전역 풀({pool_count}개)")
+    } else {
+        "전역 기본".to_string()
+    };
+    [
+        (AgentPriorityTier::Global, global_label),
+        (AgentPriorityTier::Repo, "레포 단일".to_string()),
+        (AgentPriorityTier::Chat, "대화별 선택".to_string()),
+    ]
+}
+
+/// Breadcrumb chip hierarchy: `전역 풀(N개) → 레포 단일 → 대화별 선택` with `적용 중` highlight.
+pub fn agent_priority_chips(
+    id_prefix: &'static str,
+    pool_count: usize,
+    active: AgentPriorityTier,
+    tip: Option<&str>,
+    palette: &TpPalette,
+) -> AnyElement {
+    let tiers = agent_priority_tier_labels(pool_count);
+    h_flex()
+        .gap_1p5()
+        .items_center()
+        .flex_wrap()
+        .children(tiers.into_iter().enumerate().map(|(idx, (tier, label))| {
+            let is_active = tier == active;
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .when(idx > 0, |row| {
+                    row.child(div().text_xs().text_color(palette.text_muted).child("→"))
+                })
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded_lg()
+                        .border_1()
+                        .px_2p5()
+                        .py_1()
+                        .text_xs()
+                        .font_medium()
+                        .when(is_active, |el| {
+                            el.border_color(palette.primary_scale.s300)
+                                .bg(palette.primary_scale.s50)
+                                .text_color(palette.primary_scale.s800)
+                        })
+                        .when(!is_active, |el| {
+                            el.border_color(palette.border)
+                                .bg(palette.grey.s50)
+                                .text_color(palette.text_muted)
+                        })
+                        .child(label)
+                        .when(is_active, |el| {
+                            el.child(pill_badge("적용 중", PillTone::Info, palette, None))
+                        }),
+                )
+        }))
+        .when_some(tip, |row, t| {
+            row.child(help_tooltip_badge(
+                format!("{id_prefix}-priority-tip"),
+                t.to_string(),
+                palette,
+            ))
+        })
+        .into_any_element()
+}
+
+/// Format remaining seconds as `MM:SS`.
+pub fn format_countdown_mm_ss(remaining_secs: u64) -> String {
+    let mins = remaining_secs / 60;
+    let secs = remaining_secs % 60;
+    format!("{mins:02}:{secs:02}")
+}
+
+/// Countdown progress bar for device-login code expiration.
+pub fn code_expiry_bar(
+    remaining_secs: u64,
+    total_secs: u64,
+    palette: &TpPalette,
+    mono_family: &str,
+) -> AnyElement {
+    let safe_total = total_secs.max(1);
+    let fraction = (remaining_secs as f32 / safe_total as f32).clamp(0.0, 1.0);
+    let urgent = remaining_secs <= 60;
+    v_flex()
+        .w_full()
+        .gap_1()
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .text_xs()
+                .child(
+                    div()
+                        .text_color(palette.text_muted)
+                        .child(if remaining_secs > 0 {
+                            "인증 대기 중"
+                        } else {
+                            "코드 만료됨"
+                        }),
+                )
+                .child(
+                    div()
+                        .font_family(mono_family.to_string())
+                        .font_medium()
+                        .text_color(if urgent {
+                            palette.warning.s700
+                        } else {
+                            palette.text_main
+                        })
+                        .child(format!("{} 남음", format_countdown_mm_ss(remaining_secs))),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(rems(0.375))
+                .rounded_full()
+                .bg(palette.grey.s200)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(fraction))
+                        .rounded_full()
+                        .bg(if urgent {
+                            palette.warning.s500
+                        } else {
+                            palette.primary
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
 pub fn format_relative_time(raw: &str) -> String {
     format_relative_time_from(raw, Utc::now())
 }
@@ -799,5 +1055,24 @@ mod tests {
         let card_w = card_min_width_px(320.0, 16.0, 1.0);
         assert_eq!(card_w, 354.0);
         assert_eq!(card_inner_width_px(card_w, 16.0, 1.0), 320.0);
+    }
+
+    #[test]
+    fn agent_priority_tier_labels_reflect_pool_count() {
+        let no_pool = agent_priority_tier_labels(0);
+        assert_eq!(no_pool[0], (AgentPriorityTier::Global, "전역 기본".to_string()));
+        assert_eq!(no_pool[1], (AgentPriorityTier::Repo, "레포 단일".to_string()));
+        assert_eq!(no_pool[2], (AgentPriorityTier::Chat, "대화별 선택".to_string()));
+
+        let with_pool = agent_priority_tier_labels(3);
+        assert_eq!(with_pool[0], (AgentPriorityTier::Global, "전역 풀(3개)".to_string()));
+    }
+
+    #[test]
+    fn format_countdown_mm_ss_pads_minutes_and_seconds() {
+        assert_eq!(format_countdown_mm_ss(0), "00:00");
+        assert_eq!(format_countdown_mm_ss(59), "00:59");
+        assert_eq!(format_countdown_mm_ss(60), "01:00");
+        assert_eq!(format_countdown_mm_ss(900), "15:00");
     }
 }
