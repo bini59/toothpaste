@@ -1,8 +1,8 @@
 import { Fragment, useEffect, useState } from "react";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Badge, Button, Card, SegmentedControl, cn, type ButtonProps } from "../ui";
+import { Badge, Button, Card, SegmentedControl, Switch, cn, type ButtonProps } from "../ui";
 import { ConfirmButton } from "../components/ConfirmButton";
 import { StageBadge } from "../components/StageBadge";
 import { Table } from "../components/Table";
@@ -165,6 +165,24 @@ interface Props {
 function flow(r: Rule) {
   return [r.staging?.branch, r.via, r.prod.branch].filter(Boolean) as string[];
 }
+function flowLabel(r: Rule) {
+  return flow(r).join(" → ");
+}
+function directFlowLabel(r: Rule, pr: PR, mode: "direct" | "promote") {
+  const parts: string[] = [];
+  if (mode === "promote" && r.staging?.branch) parts.push(r.staging.branch);
+  else parts.push(`PR #${pr.number}`);
+  if (r.via) parts.push(r.via);
+  parts.push(r.prod.branch);
+  return parts.join(" → ");
+}
+function pipelineStatus(pipeline: string): Status {
+  const p = pipeline.toLowerCase();
+  if (p === "green" || p === "success" || p === "passed") return "success";
+  if (p === "red" || p === "failed" || p === "error" || p === "broken") return "danger";
+  if (p === "running" || p === "pending" || p === "building") return "info";
+  return "draft";
+}
 function verifyText(r: Rule) {
   const p = r.prod;
   const parts = [p.pipeline ? `CodePipeline ${p.pipeline}` : p.workflow ? `GitHub Actions ${p.workflow}` : p.release ? "GitHub Release" : "확인 방법 없음"];
@@ -172,17 +190,18 @@ function verifyText(r: Rule) {
   if (p.smoke?.length) parts.push(`스모크 ${p.smoke.length}개`);
   return parts.join(" + ");
 }
-/** what the host will do for a ticket-level prod deploy (shown in the confirm) */
-function directPlan(r: Rule, pr: PR, mode: "direct" | "promote") {
-  const prod = r.prod.branch;
-  const plain = mode === "direct" && pr.base === r.target && !r.version;
-  const steps = plain
-    ? [`PR #${pr.number}을 ${r.target}에 ${r.merge === "squash" ? "squash " : ""}머지`]
-    : [`${r.target}에서 release 브랜치를 따서 PR #${pr.number}의 커밋만 cherry-pick${r.version ? " + 버전 올림" : ""} → ${r.target}에 머지`];
-  if (mode === "direct" && !plain && pr.base !== r.target) steps.push(`원래 PR은 ${pr.base}에도 머지`);
-  if (r.via) steps.push(`${r.via} → ${prod} 머지${r.version ? " + 태그·GitHub 릴리스" : ""}`);
-  steps.push(`${verifyText(r)}로 반영 확인 → Asana 완료`);
-  return steps.join(" → ");
+type ImpactChip = { label: string; status: Status; icon?: "warning" };
+function DeployImpactChips({ chips }: { chips: ImpactChip[] }) {
+  return (
+    <span className="flex flex-wrap items-center gap-1.5">
+      {chips.map((c) => (
+        <Badge key={`${c.status}-${c.label}`} status={c.status}>
+          {c.icon === "warning" && <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />}
+          {c.label}
+        </Badge>
+      ))}
+    </span>
+  );
 }
 
 function itemLine(i: DiffItem, github: string) {
@@ -207,30 +226,59 @@ function itemLine(i: DiffItem, github: string) {
 export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
   const [openDiffNotes, setOpenDiffNotes] = useState<Record<string, boolean>>({});
   const [openDiffItems, setOpenDiffItems] = useState<Record<string, boolean>>({});
+  const [openDiffHotfixes, setOpenDiffHotfixes] = useState<Record<string, boolean>>({});
+  const [confirmHold, setConfirmHold] = useState<boolean | null>(null);
   const toggleDiffNote = (repo: string) => setOpenDiffNotes((prev) => ({ ...prev, [repo]: !prev[repo] }));
   const toggleDiffItems = (repo: string) => setOpenDiffItems((prev) => ({ ...prev, [repo]: !prev[repo] }));
+  const toggleDiffHotfixes = (repo: string) => setOpenDiffHotfixes((prev) => ({ ...prev, [repo]: !prev[repo] }));
   const rules = s.meta.rules ?? {};
   const modes = s.meta.modes ?? ({} as Record<Mode, string>);
   const rel = s.meta.settings.release as { at: string } | undefined;
+  const releaseAt = rel?.at ?? "10:00";
   const hold = s.meta.release_hold;
+  useEffect(() => {
+    if (confirmHold === null) return;
+    if (confirmHold === hold) {
+      setConfirmHold(null);
+      return;
+    }
+    const id = setTimeout(() => setConfirmHold(null), 15000);
+    return () => clearTimeout(id);
+  }, [confirmHold, hold]);
   const live = s.releases.filter((r) => LIVE_RELEASE.includes(r.status));
   const history = s.releases.filter((r) => !LIVE_RELEASE.includes(r.status));
   const trainRepos = Object.entries(rules).filter(([, r]) => r.train).map(([n]) => n);
+  const trainFlows = [...new Set(
+    trainRepos
+      .map((name) => rules[name])
+      .filter((r): r is Rule => Boolean(r))
+      .map((r) => flowLabel(r))
+      .filter(Boolean),
+  )];
   const stagedCount = (name: string) => s.staged_pr_urls[name]?.length ?? 0;
   const tickets = new Map(s.tickets.map((t) => [t.gid, t]));
   const prsByUrl = new Map(s.prs.map((pr) => [pr.url, pr]));
   const diffs = (s.staging_diffs ?? []).filter((d) => d.verdict !== "none");
+  const diffsByRepo = new Map((s.staging_diffs ?? []).map((d) => [d.repo, d]));
   const repoVersions = s.meta.repo_versions ?? {};
   const allButton = (name: string, r: Rule, label = "staging 전체 → prod") => {
     if (!r.modes.includes("all") || !r.staging) return null;
     const busyAll = s.releases.some((x) => x.repo === name && x.mode === "all" && LIVE_RELEASE.includes(x.status));
-    const msg = (
-      <>
-        <b>{r.staging.branch}</b> 전체를 <b>{r.prod.branch}</b>로 내보낼까요? 추적 중인 PR {stagedCount(name)}개가 포함되고, toothpaste 밖에서
-        들어간 커밋도 같이 나가요.{r.via ? ` ${r.via}를 거쳐 ${r.prod.branch}까지 머지하고 버전 태그를 붙여요.` : ""}{" "}
-        {r.staging.pipeline ? `${r.staging.pipeline}가 초록일 때만 시작해요.` : ""}
-      </>
-    );
+    const repoDiff = diffsByRepo.get(name);
+    const directCommitCount = repoDiff && repoDiff.verdict !== "error"
+      ? pendingItems(repoDiff).filter((i) => i.kind === "commit").length
+      : null;
+    const chips: ImpactChip[] = [
+      { label: flowLabel(r), status: "info" },
+      { label: `PR ${stagedCount(name)}건`, status: "draft" },
+      directCommitCount !== null
+        ? { label: `직접 커밋 ${directCommitCount}건`, status: directCommitCount > 0 ? "warning" : "draft" }
+        : { label: "직접 커밋 포함 가능", status: "warning" },
+    ];
+    if (r.staging.pipeline) chips.push({ label: `CI ${r.staging.pipeline} 통과 시 시작`, status: "draft" });
+    if (r.version || r.prod.release) chips.push({ label: "버전 태그", status: "info" });
+    chips.push({ label: "자동 롤백 없음", status: "warning", icon: "warning" });
+    const msg = <DeployImpactChips chips={chips} />;
     if (supportsVersionBump(r)) {
       return (
         <DeployConfirmButton
@@ -287,7 +335,14 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
       if (r.modes.includes("staging") && r.staging && pr.base === r.staging.branch)
         out.push(
           <ConfirmButton key="stg" size="sm" variant="secondary" disabled={busy}
-            message={<>PR #{pr.number}을 <b>{r.staging.branch}</b>에 머지할까요? (5분 안에 머지)</>}
+            message={
+              <DeployImpactChips
+                chips={[
+                  { label: `PR #${pr.number} → ${r.staging.branch}`, status: "info" },
+                  { label: "5분 내 머지", status: "draft" },
+                ]}
+              />
+            }
             confirmLabel="staging 머지" onConfirm={() => onDeploy({ mode: "staging", ticket: t.gid })}>
             {r.staging.branch} 머지
           </ConfirmButton>,
@@ -295,12 +350,29 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
       else if (r.modes.includes("staging") && r.preview_label)
         out.push(
           <ConfirmButton key="pv" size="sm" variant="secondary" disabled={busy}
-            message={<>PR #{pr.number}에 <b>{r.preview_label}</b> 라벨을 달까요? 프리뷰 슬롯은 하나라 이전 프리뷰를 대체해요.</>}
+            message={
+              <DeployImpactChips
+                chips={[
+                  { label: `PR #${pr.number}`, status: "info" },
+                  { label: `라벨: ${r.preview_label}`, status: "draft" },
+                  { label: "이전 프리뷰 대체", status: "warning", icon: "warning" },
+                ]}
+              />
+            }
             confirmLabel="프리뷰 배포" onConfirm={() => onDeploy({ mode: "staging", ticket: t.gid })}>
             프리뷰
           </ConfirmButton>,
         );
       if (r.modes.includes("direct") && !pr.direct_deploy_error) {
+        const plain = pr.base === r.target && !r.version;
+        const directChips: ImpactChip[] = [
+          { label: directFlowLabel(r, pr, "direct"), status: "info" },
+          { label: "PR 1건", status: "draft" },
+          ...(plain ? [] : [{ label: "cherry-pick", status: "draft" as Status }]),
+          ...(r.version || r.prod.release ? [{ label: "버전 태그", status: "info" as Status }] : []),
+          { label: "자동 롤백 없음", status: "warning", icon: "warning" },
+        ];
+        const directMsg = <DeployImpactChips chips={directChips} />;
         if (supportsVersionBump(r)) {
           out.push(
             <DeployConfirmButton
@@ -309,11 +381,7 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
               disabled={busy}
               rule={r}
               currentVersion={repoVersions[pr.repo]}
-              renderMessage={() => (
-                <>
-                  <b>프로덕션({r.prod.branch})</b>에 바로 내보낼까요? {directPlan(r, pr, "direct")}
-                </>
-              )}
+              renderMessage={() => directMsg}
               confirmLabel="prod 배포"
               onConfirm={(bump) => onDeploy({ mode: "direct", ticket: t.gid, bump })}
             >
@@ -323,7 +391,7 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
         } else {
           out.push(
             <ConfirmButton key="dir" size="sm" disabled={busy}
-              message={<><b>프로덕션({r.prod.branch})</b>에 바로 내보낼까요? {directPlan(r, pr, "direct")}</>}
+              message={directMsg}
               confirmLabel="prod 배포" onConfirm={() => onDeploy({ mode: "direct", ticket: t.gid })}>
               prod 직행
             </ConfirmButton>,
@@ -334,6 +402,14 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
     if (staged && r.modes.includes("promote")) {
       if (pr.awaiting_milestone_round)
         return <span className="text-xs text-text-muted">다음 마일스톤 PR 머지 대기</span>;
+      const promoteChips: ImpactChip[] = [
+        { label: directFlowLabel(r, pr, "promote"), status: "info" },
+        { label: `PR #${pr.number}`, status: "draft" },
+        { label: "cherry-pick", status: "draft" },
+        ...(r.version || r.prod.release ? [{ label: "버전 태그", status: "info" as Status }] : []),
+        { label: "자동 롤백 없음", status: "warning", icon: "warning" },
+      ];
+      const promoteMsg = <DeployImpactChips chips={promoteChips} />;
       if (supportsVersionBump(r)) {
         out.push(
           <DeployConfirmButton
@@ -342,11 +418,7 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
             disabled={busy}
             rule={r}
             currentVersion={repoVersions[pr.repo]}
-            renderMessage={() => (
-              <>
-                PR #{pr.number}을 <b>프로덕션({r.prod.branch})</b>에 내보낼까요? {directPlan(r, pr, "promote")}
-              </>
-            )}
+            renderMessage={() => promoteMsg}
             confirmLabel="prod 반영"
             onConfirm={(bump) => onDeploy({ mode: "promote", ticket: t.gid, pr_url: pr.url, bump })}
           >
@@ -356,7 +428,7 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
       } else {
         out.push(
           <ConfirmButton key="pro" size="sm" disabled={busy}
-            message={<>PR #{pr.number}을 <b>프로덕션({r.prod.branch})</b>에 내보낼까요? {directPlan(r, pr, "promote")}</>}
+            message={promoteMsg}
             confirmLabel="prod 반영" onConfirm={() => onDeploy({ mode: "promote", ticket: t.gid, pr_url: pr.url })}>
             prod 반영
           </ConfirmButton>,
@@ -370,17 +442,24 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
   return (
     <>
       <div className="mb-6">
-        <h1 className="text-xl font-bold text-text-main sm:text-2xl">배포</h1>
-        <p className="mt-1 text-sm text-text-muted">
-          레포별 규칙대로 티켓이나 staging을 프로덕션으로 내보내요. 누르면 요청만 기록되고 호스트가 5분 안에 바로 시작해요. 프로덕션 반영이 확인되면
-          Asana 작업을 완료 처리해서, 이 티켓을 기다리던 후속 티켓도 다음 동기화 때 풀려요. 자동 롤백은 없어요.
-        </p>
-        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <h1 className="text-xl font-bold text-text-main sm:text-2xl">배포</h1>
+          <Badge status="draft">요청 → 5분 내 실행</Badge>
+          <Badge status="info">반영 확인 시 자동 완료</Badge>
+          <Badge status="warning">
+            <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
+            자동 롤백 없음
+          </Badge>
+        </div>
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
           {MODE_HELP.map(([m, help]) => (
-            <div key={m} className="rounded-lg border border-border bg-surface px-3 py-2">
-              <p className="text-xs font-semibold text-text-main">{modes[m] ?? m}</p>
-              <p className="mt-0.5 text-xs text-text-muted">{help}</p>
-            </div>
+            <span
+              key={m}
+              title={help}
+              className="inline-flex items-center gap-1 rounded-full border border-border bg-surface px-2.5 py-0.5 text-xs font-medium text-text-muted"
+            >
+              <span className="font-semibold text-text-main">{modes[m] ?? m}</span>
+            </span>
           ))}
         </div>
       </div>
@@ -402,7 +481,12 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
               const noteFresh = !!d.note_md && d.note_head === d.staging_head;
               const noteOpen = !!openDiffNotes[d.repo] && !!d.note_md;
               const itemsOpen = !!openDiffItems[d.repo] && items.length > 0;
-              const expanded = noteOpen || itemsOpen;
+              const hasHotfixes = !!d.hotfixes && d.hotfixes > 0;
+              const hotfixOpen = !!openDiffHotfixes[d.repo] && hasHotfixes;
+              const expanded = noteOpen || itemsOpen || hotfixOpen;
+              const ticketN = kinds("ticket");
+              const prN = kinds("pr");
+              const commitN = kinds("commit");
               return (
                 <Fragment key={d.repo}>
                   <tr>
@@ -417,29 +501,47 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
                       </div>
                     </td>
                     <td className="min-w-[18rem]">
-                      {d.verdict === "error" ? (
-                        <p className="text-xs font-medium text-danger-700">{d.error}</p>
-                      ) : (
-                        <p className="text-xs leading-relaxed text-text-muted">
-                          <a href={`https://github.com/${d.github}/compare/${d.prod_branch}...${d.staging_branch}`} target="_blank" rel="noreferrer" className={link}>
-                            {d.prod_branch}...{d.staging_branch}
-                          </a>{" "}
-                          커밋 {d.ahead} · 나갈 것 {pending.length} (티켓 {kinds("ticket")} · PR {kinds("pr")} · 직접 커밋 {kinds("commit")})
-                          {liveN > 0 && ` · cherry-pick으로 이미 반영 ${liveN}`}
-                          {d.oldest_at && ` · 가장 오래된 커밋 ${ago(d.oldest_at)}`}
-                          {d.pipeline && ` · staging 파이프라인 ${d.pipeline}`}
-                        </p>
-                      )}
-                      {!!d.hotfixes && d.hotfixes > 0 && (
-                        <p className="mt-1 text-xs font-medium text-warning-700">
-                          {d.prod_branch}에만 있는 커밋 {d.hotfixes}개 (staging에 없음): 전체 배포 전에 충돌 여부를 확인하세요
-                        </p>
-                      )}
-                      {!!d.via_ahead && (
-                        <p className="mt-1 text-xs font-medium text-warning-700">
-                          {r?.via}에 {d.prod_branch} 미반영 커밋 {d.via_ahead}개
-                        </p>
-                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {d.verdict === "error" ? (
+                          <span className="text-xs font-medium text-danger-700">{d.error}</span>
+                        ) : (
+                          <>
+                            <a
+                              href={`https://github.com/${d.github}/compare/${d.prod_branch}...${d.staging_branch}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center rounded-full bg-grey-100 px-2.5 py-0.5 text-xs font-semibold text-primary hover:bg-primary-50 hover:underline"
+                            >
+                              {d.prod_branch}...{d.staging_branch}
+                            </a>
+                            <Badge status="draft">커밋 {d.ahead ?? 0}</Badge>
+                            <Badge status={ticketN > 0 ? "info" : "draft"}>티켓 {ticketN}</Badge>
+                            <Badge status="draft">PR {prN}</Badge>
+                            {commitN > 0 && <Badge status="warning">직접 커밋 {commitN}</Badge>}
+                            {liveN > 0 && <Badge status="success">반영됨 {liveN}</Badge>}
+                            {d.oldest_at && <Badge status="draft">가장 오래됨 {ago(d.oldest_at)}</Badge>}
+                            {d.pipeline && <Badge status={pipelineStatus(d.pipeline)}>CI {d.pipeline}</Badge>}
+                          </>
+                        )}
+                        {hasHotfixes && (
+                          <button
+                            type="button"
+                            aria-expanded={hotfixOpen}
+                            onClick={() => toggleDiffHotfixes(d.repo)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-warning-300 bg-warning-100 px-2.5 py-0.5 text-xs font-semibold text-warning-800 transition-colors hover:bg-warning-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-warning-400"
+                          >
+                            <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
+                            <span>{d.prod_branch} 전용 +{d.hotfixes}</span>
+                            {hotfixOpen ? <ChevronDown className="h-3 w-3 shrink-0" aria-hidden /> : <ChevronRight className="h-3 w-3 shrink-0" aria-hidden />}
+                          </button>
+                        )}
+                        {!!d.via_ahead && (
+                          <Badge status="warning">
+                            <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
+                            {r?.via ?? "via"} 미반영 +{d.via_ahead}
+                          </Badge>
+                        )}
+                      </div>
                     </td>
                     <td className="whitespace-nowrap">
                       {d.note_md || items.length > 0 ? (
@@ -488,6 +590,28 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
                     <tr>
                       <td colSpan={5} className="bg-grey-50">
                         <div className="flex flex-col gap-3">
+                          {hotfixOpen && hasHotfixes && (
+                            <div className="rounded-lg border border-warning-200 bg-warning-50 px-3.5 py-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-warning-800">
+                                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                                    {d.prod_branch} 전용 커밋 +{d.hotfixes}개
+                                  </span>
+                                  <Badge status="warning">staging 미반영</Badge>
+                                  <Badge status="draft">배포 전 충돌 확인</Badge>
+                                </div>
+                                <a
+                                  href={`https://github.com/${d.github}/compare/${d.staging_branch}...${d.prod_branch}`}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className={`text-xs font-semibold ${link}`}
+                                >
+                                  GitHub에서 핫픽스 커밋 비교 ↗
+                                </a>
+                              </div>
+                            </div>
+                          )}
                           {noteOpen && d.note_md && (
                             <div className="rounded-lg border border-border bg-surface px-3.5 py-2.5">
                               <p className="mb-1.5 text-xs font-semibold text-text-main">AI 메모 ({ago(d.note_at)})</p>
@@ -560,7 +684,21 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
                       <ConfirmButton
                         size="sm"
                         variant="secondary"
-                        message={r.mode ? "이 배포 요청을 취소할까요?" : "이 레포의 오늘 자동 배포를 취소할까요? PR은 staging에 남아 다음 자동 배포에 다시 들어가요."}
+                        message={
+                          <DeployImpactChips
+                            chips={
+                              r.mode
+                                ? [
+                                    { label: "배포 요청 취소", status: "warning", icon: "warning" },
+                                    { label: r.repo, status: "draft" },
+                                  ]
+                                : [
+                                    { label: "오늘 자동 배포 취소", status: "warning", icon: "warning" },
+                                    { label: "PR은 staging 유지", status: "draft" },
+                                  ]
+                            }
+                          />
+                        }
                         confirmLabel={r.mode ? "요청 취소" : "배포 취소"}
                         onConfirm={() => onCancelDeploy(r.id)}
                       >
@@ -609,7 +747,8 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
               <Card key={name} className="flex flex-col gap-2.5 px-5 py-4">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <p className="mr-1 text-sm font-bold text-text-main">{name}</p>
-                  {r.train && <Badge status="info">평일 {rel?.at} 자동 배포</Badge>}
+                  {chain.length > 1 && <Badge status="draft">{chain.join(" → ")}</Badge>}
+                  {r.train && <Badge status="info">평일 {releaseAt}</Badge>}
                   {r.prod.release && <Badge>GitHub Release</Badge>}
                   {r.version && <Badge>버전 태그</Badge>}
                   <Badge status="draft">{r.merge}</Badge>
@@ -643,35 +782,71 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
       </section>
 
       <section className="mb-8">
-        <h2 className="mb-1 text-base font-bold text-text-main sm:text-lg">평일 자동 배포</h2>
-        <p className="mb-3 text-sm text-text-muted">
-          {trainRepos.join(", ")}: staging에 승인 머지된 PR을 평일 {rel?.at}에 staging → main으로 내보내요. 승인 안 된 커밋이 섞여 있으면 그날은 중단해요.
-        </p>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-base font-bold text-text-main sm:text-lg">평일 자동 배포</h2>
+            {trainRepos.length > 0 ? (
+              <>
+                {trainFlows.map((label) => (
+                  <Badge key={label} status="draft">{label}</Badge>
+                ))}
+                <Badge status="info">평일 {releaseAt}</Badge>
+                <Badge status="warning">미승인 커밋 시 중단</Badge>
+                {trainRepos.map((repo) => (
+                  <Badge key={repo} status="draft">{repo}</Badge>
+                ))}
+              </>
+            ) : (
+              <Badge status="draft">대상 레포 없음</Badge>
+            )}
+          </div>
+          <Switch
+            checked={hold}
+            label={hold ? "배포 보류 중" : "배포 보류"}
+            aria-label="평일 자동 배포 보류"
+            onChange={(next) => setConfirmHold((prev) => (prev !== null ? null : next))}
+          />
+        </div>
+        {confirmHold !== null && confirmHold !== hold && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary-200 bg-primary-50 px-3.5 py-2.5">
+            <DeployImpactChips
+              chips={[
+                ...trainFlows.map((label) => ({ label, status: "draft" as Status })),
+                ...(trainRepos.length > 0 ? [{ label: `평일 ${releaseAt}`, status: "info" as Status }] : []),
+                confirmHold
+                  ? { label: "자동 배포 보류", status: "warning", icon: "warning" }
+                  : { label: "자동 배포 재개", status: "success" },
+              ]}
+            />
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                onClick={() => {
+                  const next = confirmHold;
+                  setConfirmHold(null);
+                  onHold(next);
+                }}
+              >
+                {confirmHold ? "보류" : "보류 해제"}
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => setConfirmHold(null)}>
+                취소
+              </Button>
+            </div>
+          </div>
+        )}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Card className="px-5 py-4">
             <p className="text-xs font-medium text-text-muted">다음 배포</p>
             <p className={`mt-1 text-2xl font-extrabold tracking-tight ${hold ? "text-text-muted line-through" : "text-text-main"}`}>{fmt(s.meta.next_release_at)}</p>
-            <p className="mt-1 text-xs text-text-muted">{hold ? "보류 중: 해제할 때까지 배포하지 않아요" : "10:00~12:00 사이 5분 주기로 시작"}</p>
+            <p className="mt-1 text-xs text-text-muted">{hold ? "보류 중 · 해제 시 재개" : `${releaseAt} 기준 5분 주기 실행`}</p>
           </Card>
           <Card className="px-5 py-4">
             <p className="text-xs font-medium text-text-muted">자동 배포 레포의 staging 대기 PR</p>
             <p className="mt-1 text-2xl font-extrabold tracking-tight text-primary">
               {trainRepos.reduce((total, name) => total + stagedCount(name), 0)}
             </p>
-            <p className="mt-1 text-xs text-text-muted">머지 진행 중 {s.tickets.filter((t) => t.stage === "approving").length}</p>
-            <p className="mt-1 text-xs text-text-muted">다른 배포에서 처리 중이거나 다음 마일스톤 PR을 기다리는 PR도 포함해요.</p>
-          </Card>
-          <Card className="flex flex-col justify-between gap-3 px-5 py-4">
-            <p className="text-xs font-medium text-text-muted">배포 보류</p>
-            <ConfirmButton
-              size="sm"
-              variant={hold ? "primary" : "secondary"}
-              message={hold ? "배포 보류를 해제할까요? 다음 평일 10:00에 배포돼요." : "다음 배포를 보류할까요? 해제할 때까지 평일 배포가 멈춰요."}
-              confirmLabel={hold ? "보류 해제" : "보류"}
-              onConfirm={() => onHold(!hold)}
-            >
-              {hold ? "보류 해제" : "배포 보류"}
-            </ConfirmButton>
+            <p className="mt-1 text-xs text-text-muted">머지 진행 중 {s.tickets.filter((t) => t.stage === "approving").length} · 진행·대기 PR 포함</p>
           </Card>
         </div>
       </section>

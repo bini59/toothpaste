@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button, Card, Input } from "../ui";
+import { Badge, Button, Card, Input } from "../ui";
 import { ConfirmButton } from "./ConfirmButton";
 import { PortConflict, devCheck, devStart, post } from "../api";
 import { ago, milestoneRepo } from "../lib";
@@ -154,7 +154,10 @@ export function DevServerPanel({ t, s, onReload }: { t: Ticket; s: State; onRelo
       ) : check ? (
         <Preflight c={check} busy={busy} onStart={doStart} onClose={() => setCheck(null)} />
       ) : (
-        <Button size="sm" disabled={!!busy} loading={busy === "check"} onClick={doCheck}>dev 서버 띄우기</Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" disabled={!!busy} loading={busy === "check"} onClick={doCheck}>dev 서버 띄우기</Button>
+          <Badge status="draft">.env · 포트 자동 점검</Badge>
+        </div>
       )}
       {err && <p className="mt-2 text-xs text-danger-700">{err}</p>}
     </Card>
