@@ -176,6 +176,15 @@ export function formatRecurrenceRate(rate: number | null): string {
   return `${Math.round(rate * 100)}%`;
 }
 
+export function recurrenceTicketKey(item: GardenerRecurrenceTicket): string {
+  if (item.proposal_id !== null) return `proposal:${item.proposal_id}`;
+  return `ticket:${item.repo}:${item.ticket_gid || item.ticket_key || item.title}:${item.completed_at}`;
+}
+
+export function formatRecurrenceSource(proposalId: number | null): string {
+  return proposalId !== null ? `제안 #${proposalId}` : "자동 발행";
+}
+
 export function summarizeRecurrence(
   tickets: GardenerRecurrenceTicket[],
   windowDays = 30,

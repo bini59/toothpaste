@@ -110,7 +110,8 @@ pub use gardener::{
     GardenerRunLogResponse, GardenerRunLogTail, GardenerRunStatus, GardenerRunTrigger,
     GardenerRunTriggerResponse, GardenerRunsResponse, GardenerTicketRef, RepoGardenConf,
     ReviewFinding, ReviewFindingStatus, ReviewFindingSummary, build_repo_garden_patch,
-    finding_category_label, format_gardener_target, format_pr_label, format_recurrence_change,
+    finding_category_label, format_gardener_target, format_observed_days, format_pr_label,
+    format_recurrence_change,
     format_recurrence_rate, summarize_recurrence,
 };
 pub use inbox::{

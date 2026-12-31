@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { ModelEvalAxis } from "../../types";
-import { Card, cn } from "../../ui";
+import { Card, HelpTip, cn } from "../../ui";
 import {
   computeGroupedBarLayout,
   computeScatterLayout,
@@ -61,6 +61,7 @@ export function ModelEvalCharts({
           onHover={setHoveredKey}
         />
         <ScatterChartCard
+          axes={axes}
           series={series}
           formula={formula}
           bubbleSizing={bubbleSizing}
@@ -241,7 +242,108 @@ function RadarChartCard({
   );
 }
 
+const WEIGHT_BAR_SEGMENTS = [
+  "bg-primary-600",
+  "bg-success-600",
+  "bg-info-600",
+  "bg-warning-500",
+  "bg-secondary-600",
+  "bg-grey-500",
+] as const;
+
+const AXIS_TOOLTIP_MAP: Record<string, string> = {
+  accuracy: "전체 케이스 중 기대 판정과 일치한 비율",
+  recall: "결함/수정 필요 케이스를 놓치지 않고 잡아낸 비율",
+  specificity: "정상(승인) 케이스를 오탐 없이 통과시킨 비율 (1 - FP율)",
+  format: "출력 스키마·형식 규칙을 준수한 비율",
+};
+
+function ScoreWeightBar({
+  axes,
+  formula,
+}: {
+  axes: readonly ModelEvalAxis[];
+  formula: string;
+}) {
+  const [hoveredAxis, setHoveredAxis] = useState<string | null>(null);
+  const weighted = axes.filter((a) => a.weight > 0);
+  const totalWeight = weighted.reduce((sum, a) => sum + a.weight, 0);
+
+  if (weighted.length === 0 || totalWeight <= 0) {
+    return formula ? (
+      <div className="flex items-center gap-1.5 text-xs text-text-muted">
+        <span className="font-semibold text-text-main">종합 점수 가중치</span>
+        <HelpTip label="종합 점수 산식" content={formula} />
+      </div>
+    ) : null;
+  }
+
+  const active = weighted.find((a) => a.key === hoveredAxis);
+
+  return (
+    <div className="rounded-lg border border-border bg-grey-50 px-3 py-2.5">
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <span className="text-[11px] font-semibold text-text-main">종합 점수 가중치</span>
+          {formula && <HelpTip label="종합 점수 상세 산식" content={formula} />}
+        </div>
+        {active && (
+          <span className="truncate text-[11px] text-text-muted">
+            {AXIS_TOOLTIP_MAP[active.key] ?? `${active.label} ${Math.round((active.weight / totalWeight) * 100)}%`}
+          </span>
+        )}
+      </div>
+      <div
+        className="flex h-2.5 w-full overflow-hidden rounded-full bg-grey-200"
+        role="img"
+        aria-label={weighted.map((a) => `${a.label} ${Math.round((a.weight / totalWeight) * 100)}%`).join(", ")}
+      >
+        {weighted.map((axis, idx) => {
+          const pct = (axis.weight / totalWeight) * 100;
+          const color = WEIGHT_BAR_SEGMENTS[idx % WEIGHT_BAR_SEGMENTS.length] ?? "bg-primary-600";
+          const desc = AXIS_TOOLTIP_MAP[axis.key] ?? axis.label;
+          const dimmed = hoveredAxis !== null && hoveredAxis !== axis.key;
+          return (
+            <div
+              key={axis.key}
+              style={{ width: `${pct}%` }}
+              title={`${axis.label} ${Math.round(pct)}% — ${desc}`}
+              onMouseEnter={() => setHoveredAxis(axis.key)}
+              onMouseLeave={() => setHoveredAxis(null)}
+              className={cn("h-full cursor-help transition-opacity", color, dimmed && "opacity-40")}
+            />
+          );
+        })}
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+        {weighted.map((axis, idx) => {
+          const pct = Math.round((axis.weight / totalWeight) * 100);
+          const color = WEIGHT_BAR_SEGMENTS[idx % WEIGHT_BAR_SEGMENTS.length] ?? "bg-primary-600";
+          const desc = AXIS_TOOLTIP_MAP[axis.key] ?? axis.label;
+          return (
+            <span
+              key={axis.key}
+              title={`${axis.label} ${pct}% — ${desc}`}
+              onMouseEnter={() => setHoveredAxis(axis.key)}
+              onMouseLeave={() => setHoveredAxis(null)}
+              className={cn(
+                "inline-flex cursor-help items-center gap-1 tabular-nums text-text-muted",
+                hoveredAxis === axis.key && "font-semibold text-text-main",
+              )}
+            >
+              <span className={cn("h-2 w-2 shrink-0 rounded-full", color)} aria-hidden />
+              <span>{axis.label}</span>
+              <span className="font-semibold text-text-main">{pct}%</span>
+            </span>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function ScatterChartCard({
+  axes,
   series,
   formula,
   bubbleSizing,
@@ -249,6 +351,7 @@ function ScatterChartCard({
   hoveredKey,
   onHover,
 }: {
+  axes: readonly ModelEvalAxis[];
   series: readonly ChartModelSeries[];
   formula: string;
   bubbleSizing: boolean;
@@ -419,10 +522,7 @@ function ScatterChartCard({
         </svg>
       )}
 
-      <div className="rounded-lg border border-border bg-grey-50 px-3 py-2 text-[11px] leading-relaxed text-text-muted">
-        <span className="font-semibold text-text-main">종합 점수 산식: </span>
-        {formula}
-      </div>
+      <ScoreWeightBar axes={axes} formula={formula} />
     </Card>
   );
 }

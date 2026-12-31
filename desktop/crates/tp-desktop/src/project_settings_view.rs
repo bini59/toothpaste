@@ -6,7 +6,8 @@ use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
     AgentPriorityTier, PillTone, SegmentedOption, agent_priority_chips, pill_badge,
-    segmented_control, text_secondary_size, toggle_switch, unit_input_row,
+    segmented_control, text_badge_size, text_secondary_size, toggle_switch, toggle_switch_disabled,
+    unit_input_row,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -2797,6 +2798,70 @@ fn render_repo_garden_section(
         ),
         palette,
     ))
+    .child(setting_row(
+        "분석 대상 (scope)",
+        Some("하나 이상 선택해야 해요.".to_string()),
+        {
+            let mut row = h_flex().flex_wrap().gap_3();
+            for (key, label) in GARDEN_SCOPE_OPTIONS {
+                let checked = g.scope.iter().any(|s| s == *key);
+                let is_last_checked = checked && g.scope.len() == 1;
+                let id = gpui_kit::SharedString::from(format!("repo-garden-scope-{key}"));
+                let toggle = if is_last_checked {
+                    toggle_switch_disabled(id, true, true, *label, palette, |_, _, _| {})
+                } else {
+                    let key_owned = (*key).to_string();
+                    toggle_switch(
+                        id,
+                        checked,
+                        *label,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            let entry = this
+                                .project_settings_state
+                                .repo_draft
+                                .garden
+                                .get_or_insert_with(RepoGardenConf::default);
+                            toggle_garden_scope(&mut entry.scope, &key_owned, !checked);
+                            cx.notify();
+                        }),
+                    )
+                };
+                row = row.child(toggle);
+            }
+            row.into_any_element()
+        },
+        palette,
+    ))
+    .child(setting_row(
+        "수동 /no-prose 감사 허용",
+        Some("정기 실행에는 넣지 않고, 수동 버튼이나 CLI(tp gardener prose-audit)로 실행할 때만 사용해요.".to_string()),
+        {
+            let cur = g.prose_audit;
+            toggle_switch(
+                "repo-garden-prose-audit",
+                cur,
+                if cur { "허용" } else { "꺼짐" },
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    let entry = this
+                        .project_settings_state
+                        .repo_draft
+                        .garden
+                        .get_or_insert_with(RepoGardenConf::default);
+                    entry.prose_audit = !cur;
+                    cx.notify();
+                }),
+            )
+        },
+        palette,
+    ))
+    .child(
+        div()
+            .text_size(text_badge_size())
+            .text_color(palette.text_muted)
+            .child("수동 /no-prose 감사 티켓 발행은 웹 설정 또는 CLI(tp gardener prose-audit)에서 실행할 수 있어요."),
+    )
     .into_any_element()
 }
 
@@ -3053,6 +3118,33 @@ fn apply_notion_draft_reset(
     contains
 }
 
+const GARDEN_SCOPE_OPTIONS: &[(&str, &str)] = &[
+    ("findings", "리뷰 지적 (findings)"),
+    ("checks", "로컬 체크 (checks)"),
+    ("reverts", "리버트 커밋 (reverts)"),
+];
+
+fn toggle_garden_scope(scope: &mut Vec<String>, item: &str, checked: bool) {
+    if !checked && scope.len() <= 1 && scope.iter().any(|s| s == item) {
+        return;
+    }
+    let next: Vec<String> = GARDEN_SCOPE_OPTIONS
+        .iter()
+        .map(|(k, _)| *k)
+        .filter(|k| {
+            if *k == item {
+                checked
+            } else {
+                scope.iter().any(|s| s == k)
+            }
+        })
+        .map(ToOwned::to_owned)
+        .collect();
+    if !next.is_empty() {
+        *scope = next;
+    }
+}
+
 fn garden_input_values(garden: Option<&RepoGardenConf>) -> [String; 3] {
     let Some(g) = garden else {
         return [String::new(), String::new(), String::new()];
@@ -3151,6 +3243,51 @@ mod tests {
         assert!(!garden_obj.contains_key("max_prs"));
         assert!(!garden_obj.contains_key("min_occurrences"));
         assert!(!garden_obj.contains_key("min_merged_prs"));
+    }
+
+    #[test]
+    fn repo_garden_prose_audit_and_scope_round_trip_and_min_one_invariant() {
+        let orig = RepoConf {
+            garden: Some(RepoGardenConf {
+                enabled: true,
+                prose_audit: true,
+                scope: vec!["findings".to_string(), "reverts".to_string()],
+                ..RepoGardenConf::default()
+            }),
+            ..RepoConf::default()
+        };
+        let [max_prs, min_occ, min_merged] = garden_input_values(orig.garden.as_ref());
+        let mut draft = orig.clone();
+        apply_garden_inputs(&mut draft.garden, &max_prs, &min_occ, &min_merged);
+        // Clean round-trip preserves prose_audit and scope.
+        assert_eq!(serialize_repo_draft(&draft), serialize_repo_draft(&orig));
+
+        // Toggling prose_audit makes the draft dirty.
+        let mut toggled_audit = draft.clone();
+        toggled_audit.garden.as_mut().unwrap().prose_audit = false;
+        assert_ne!(
+            serialize_repo_draft(&toggled_audit),
+            serialize_repo_draft(&orig)
+        );
+        assert_eq!(
+            serialize_repo_draft(&toggled_audit)["garden"]["prose_audit"],
+            serde_json::json!(false)
+        );
+
+        // Scope toggle maintains canonical order and enforces at least 1 selected item.
+        let scope = &mut draft.garden.as_mut().unwrap().scope;
+        toggle_garden_scope(scope, "checks", true);
+        assert_eq!(scope, &vec!["findings", "checks", "reverts"]);
+
+        toggle_garden_scope(scope, "checks", false);
+        assert_eq!(scope, &vec!["findings", "reverts"]);
+
+        toggle_garden_scope(scope, "reverts", false);
+        assert_eq!(scope, &vec!["findings"]);
+
+        // Cannot remove the last remaining scope item.
+        toggle_garden_scope(scope, "findings", false);
+        assert_eq!(scope, &vec!["findings"]);
     }
 
     fn make_check(name: &str, cmd: &str, off: Option<bool>) -> CheckCmd {
