@@ -134,10 +134,40 @@ test("Milestones List filters empty teammate milestones and collapses completed/
     assert.match(closedDetailHtml, /← 마일스톤 목록/);
     assert.doesNotMatch(closedDetailHtml, /<button[^>]*>마일스톤 작업 완료<\/button>|dev 서버/);
 
-    // Active milestone detail renders TicketCard with pause action from shared BoardActions
+    // Active milestone detail renders 4-step stepper, compact dev badge, and TicketCard pause action
     const activeDetailHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:ms-active", ...detailProps }));
+    assert.match(activeDetailHtml, /1·하위작업 완료율/);
+    assert.match(activeDetailHtml, /2·작업 완료/);
+    assert.match(activeDetailHtml, /3·PR·AI 리뷰/);
+    assert.match(activeDetailHtml, /4·staging 승인/);
+    assert.match(activeDetailHtml, /aria-current="step"/);
+    assert.match(activeDetailHtml, /\.env · 포트 자동 점검/);
+    assert.doesNotMatch(activeDetailHtml, /'마일스톤 작업 완료'를 누르면/);
+    assert.doesNotMatch(activeDetailHtml, /띄우기 전에 \.env와 포트를 점검해요/);
     assert.match(activeDetailHtml, /진행 하위 작업/);
     assert.match(activeDetailHtml, /일시정지/);
+
+    // Empty state shows source-specific condition chips + create CTA (no long 3-source prose)
+    const emptyState = { ...s, tickets: [] };
+    const emptyI = indexState(emptyState);
+    const ghEmptyHtml = renderToStaticMarkup(createElement(List, { s: emptyState, I: emptyI, project: { id: "gh-proj", name: "GH", source: "github", repos: [] } }));
+    assert.match(ghEmptyHtml, /라벨: tp-milestone/);
+    assert.match(ghEmptyHtml, /sub-issue 연결/);
+    assert.match(ghEmptyHtml, /마일스톤 만들기/);
+    assert.doesNotMatch(ghEmptyHtml, /Asana에서는/);
+    assert.doesNotMatch(ghEmptyHtml, /Notion에서는/);
+
+    const notionEmptyHtml = renderToStaticMarkup(createElement(List, { s: emptyState, I: emptyI, project: { id: "nt-proj", name: "NT", source: "notion", repos: [] } }));
+    assert.match(notionEmptyHtml, /마일스톤 DB/);
+    assert.match(notionEmptyHtml, /관계형 행 연결/);
+    assert.match(notionEmptyHtml, /마일스톤 만들기/);
+    assert.doesNotMatch(notionEmptyHtml, /GitHub에서는/);
+
+    const asanaEmptyHtml = renderToStaticMarkup(createElement(List, { s: emptyState, I: emptyI, project: { id: "as-proj", name: "AS", source: "asana", repos: [] } }));
+    assert.match(asanaEmptyHtml, /태그: tp-milestone/);
+    assert.match(asanaEmptyHtml, /하위 태스크 연결/);
+    assert.match(asanaEmptyHtml, /마일스톤 만들기/);
+    assert.doesNotMatch(asanaEmptyHtml, /GitHub에서는/);
 
     const withBackDetailHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:ms-closed", canGoBack: true, ...detailProps }));
     assert.match(withBackDetailHtml, /← 돌아가기/);

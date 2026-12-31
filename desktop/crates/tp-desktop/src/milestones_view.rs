@@ -1,6 +1,6 @@
 use crate::board_view::{filter_chip, render_ticket_card, tone_to_pill};
 use crate::context_menu::{MilestoneMenuContext, build_milestone_menu_items};
-use crate::shell::{DesktopShell, DirectNavRoute};
+use crate::shell::{DesktopShell, DirectNavRoute, ProjectTab};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
     HorizontalScrollRow, PillTone, format_relative_time, pill_badge, server_color_badge,
@@ -69,6 +69,316 @@ impl MilestonesViewState {
         self.dev_panels.clear();
         self.active_dev_port_gid = None;
     }
+}
+
+fn empty_condition_chips(source: Option<&str>, tag: &str) -> Vec<String> {
+    match source {
+        Some("github") => vec![
+            "GitHub".to_string(),
+            format!("라벨: {tag}"),
+            "sub-issue 연결".to_string(),
+        ],
+        Some("asana") => vec![
+            "Asana".to_string(),
+            format!("태그: {tag}"),
+            "하위 태스크 연결".to_string(),
+        ],
+        Some("notion") => vec![
+            "Notion".to_string(),
+            "마일스톤 DB".to_string(),
+            "관계형 행 연결".to_string(),
+        ],
+        _ => vec![
+            format!("라벨·태그: {tag}"),
+            "sub-issue·하위작업".to_string(),
+            "Notion DB".to_string(),
+        ],
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepState {
+    Done,
+    Current,
+    Pending,
+}
+
+fn build_milestone_steps(m: &MilestoneData) -> [(&'static str, String, StepState); 4] {
+    let total = m.total_subtasks();
+    let done = m.landed_subtasks();
+    let pct = if total > 0 {
+        ((done as f32 / total as f32) * 100.0).round() as usize
+    } else {
+        0
+    };
+    let busy = m.busy_subtasks_count;
+    let active_ms: Vec<&Ticket> = {
+        let open: Vec<&Ticket> = m
+            .ms
+            .iter()
+            .filter(|t| t.stage != "closed" && t.stage != "skipped")
+            .collect();
+        if open.is_empty() {
+            m.ms.iter().collect()
+        } else {
+            open
+        }
+    };
+    let is_all_finished = !m.ms.is_empty()
+        && m.ms.iter().all(|t| {
+            matches!(
+                t.stage.as_str(),
+                "staged" | "merged" | "done" | "closed" | "skipped"
+            )
+        });
+    let has_deploying = active_ms.iter().any(|t| t.stage == "deploying");
+    let has_approval = active_ms
+        .iter()
+        .any(|t| matches!(t.stage.as_str(), "reviewed" | "approving"));
+    let has_pr_review = active_ms.iter().any(|t| {
+        matches!(
+            t.stage.as_str(),
+            "agent_done"
+                | "pr_open"
+                | "rework"
+                | "conflict"
+                | "reviewed"
+                | "approving"
+                | "deploying"
+                | "staged"
+                | "merged"
+                | "done"
+        )
+    });
+    let done_marked = active_ms.iter().any(|t| t.ms_done_at.is_some())
+        || has_pr_review
+        || is_all_finished;
+
+    let step4 = if is_all_finished {
+        StepState::Done
+    } else if has_approval || has_deploying {
+        StepState::Current
+    } else {
+        StepState::Pending
+    };
+    let step3 = if step4 != StepState::Pending {
+        StepState::Done
+    } else if done_marked {
+        StepState::Current
+    } else {
+        StepState::Pending
+    };
+    let step2 = if done_marked {
+        StepState::Done
+    } else if total > 0 && busy == 0 && done > 0 {
+        StepState::Current
+    } else {
+        StepState::Pending
+    };
+    let step1 = if done_marked || (total > 0 && busy == 0 && done > 0) {
+        StepState::Done
+    } else {
+        StepState::Current
+    };
+
+    [
+        (
+            "1·하위작업 완료율",
+            if total > 0 {
+                format!("{done}/{total} · {pct}%")
+            } else {
+                "0/0".to_string()
+            },
+            step1,
+        ),
+        (
+            "2·작업 완료",
+            if done_marked {
+                "완료됨".to_string()
+            } else if busy > 0 {
+                format!("진행 중 {busy}")
+            } else if total > 0 {
+                "완료 대기".to_string()
+            } else {
+                "-".to_string()
+            },
+            step2,
+        ),
+        (
+            "3·PR·AI 리뷰",
+            match step3 {
+                StepState::Done => "리뷰 완료".to_string(),
+                StepState::Current => "리뷰 중".to_string(),
+                StepState::Pending => "-".to_string(),
+            },
+            step3,
+        ),
+        (
+            "4·staging 승인",
+            if is_all_finished {
+                "완료".to_string()
+            } else if has_deploying {
+                "반영 중".to_string()
+            } else if has_approval {
+                "승인 대기".to_string()
+            } else {
+                "-".to_string()
+            },
+            step4,
+        ),
+    ]
+}
+
+fn render_milestone_stepper(m: &MilestoneData, palette: &TpPalette) -> AnyElement {
+    let steps = build_milestone_steps(m);
+    let mut row = h_flex().w_full().flex_wrap().items_stretch().gap_2();
+    for (label, meta, state) in steps {
+        let (border, bg, title_fg, meta_fg, indicator): (_, _, _, _, AnyElement) = match state {
+            StepState::Done => (
+                palette.success.s200,
+                palette.success.s50,
+                palette.success.s800,
+                palette.success.s700,
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .size(rems(1.0))
+                    .rounded_full()
+                    .bg(palette.success.s100)
+                    .text_color(palette.success.s800)
+                    .child(Icon::new(IconName::Check).size(rems(0.65)))
+                    .into_any_element(),
+            ),
+            StepState::Current => (
+                palette.primary_scale.s300,
+                palette.primary_scale.s50,
+                palette.primary_scale.s700,
+                palette.primary_scale.s700,
+                div()
+                    .flex_shrink_0()
+                    .size(rems(0.6))
+                    .rounded_full()
+                    .bg(palette.primary)
+                    .into_any_element(),
+            ),
+            StepState::Pending => (
+                palette.border,
+                palette.grey.s50,
+                palette.text_muted,
+                palette.text_muted,
+                div()
+                    .flex_shrink_0()
+                    .size(rems(0.6))
+                    .rounded_full()
+                    .bg(palette.grey.s300)
+                    .into_any_element(),
+            ),
+        };
+        row = row.child(
+            v_flex()
+                .flex_1()
+                .min_w(rems(9.5))
+                .gap_1()
+                .rounded_lg()
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .px_3()
+                .py_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(indicator)
+                        .child(
+                            div()
+                                .text_size(text_badge_size())
+                                .font_semibold()
+                                .text_color(title_fg)
+                                .child(label),
+                        ),
+                )
+                .child(
+                    div()
+                        .pl_4()
+                        .text_size(text_badge_size())
+                        .when(state == StepState::Current, |d| d.font_medium())
+                        .text_color(meta_fg)
+                        .child(meta),
+                ),
+        );
+    }
+    row.into_any_element()
+}
+
+fn render_empty_milestones(
+    scoped_project: Option<&Project>,
+    projects: &[Project],
+    milestone_tag: &str,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let inferred_source: Option<&str> = if let Some(p) = scoped_project {
+        p.source.as_deref()
+    } else {
+        let mut unique: Vec<&str> = projects
+            .iter()
+            .filter_map(|p| p.source.as_deref())
+            .filter(|s| !s.is_empty() && *s != "none")
+            .collect();
+        unique.sort_unstable();
+        unique.dedup();
+        (unique.len() == 1).then(|| unique[0])
+    };
+    let chips = empty_condition_chips(inferred_source, milestone_tag);
+    let mut chip_row = h_flex().flex_wrap().justify_center().items_center().gap_1p5();
+    for label in chips {
+        chip_row = chip_row.child(pill_badge(label, PillTone::Neutral, palette, None));
+    }
+    let project_id_for_chat = scoped_project.map(|p| p.id.clone());
+
+    v_flex()
+        .w_full()
+        .items_center()
+        .gap_3()
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .p_6()
+        .child(
+            div()
+                .text_sm()
+                .font_medium()
+                .text_color(palette.text_main)
+                .child(if scoped_project.is_some() {
+                    "이 프로젝트의 마일스톤이 없어요."
+                } else {
+                    "아직 마일스톤이 없어요."
+                }),
+        )
+        .child(chip_row)
+        .child(
+            Button::new("ms-empty-create")
+                .primary()
+                .small()
+                .icon(IconName::Plus)
+                .label("마일스톤 만들기")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(pid) = project_id_for_chat.clone() {
+                        this.open_project(pid, ProjectTab::Chat, None, cx);
+                    } else {
+                        this.set_route(
+                            DirectNavRoute::GlobalChat {
+                                conversation_id: None,
+                            },
+                            cx,
+                        );
+                    }
+                })),
+        )
+        .into_any_element()
 }
 
 pub fn render_milestones_view(
@@ -183,26 +493,13 @@ pub fn render_milestones_view(
         .pb_6();
 
     if snapshot.active.is_empty() && snapshot.finished.is_empty() {
-        let hint = format!(
-            "{} Asana/GitHub에서는 부모 항목에 '{}' 태그·라벨을 붙이고 하위 작업을 연결하세요. Notion에서는 마일스톤 DB를 연결하세요.",
-            if scoped_project.is_some() {
-                "이 프로젝트의 마일스톤이 없어요."
-            } else {
-                "아직 마일스톤이 없어요."
-            },
-            snapshot.milestone_tag
-        );
-        content = content.child(
-            div()
-                .rounded_xl()
-                .border_1()
-                .border_color(palette.border)
-                .bg(palette.surface)
-                .p_6()
-                .text_sm()
-                .text_color(palette.text_muted)
-                .child(hint),
-        );
+        content = content.child(render_empty_milestones(
+            scoped_project,
+            &shell.chat_state.projects,
+            &snapshot.milestone_tag,
+            &palette,
+            cx,
+        ));
     } else {
         if snapshot.active.is_empty() {
             content = content.child(
@@ -666,6 +963,7 @@ fn render_milestone_detail(
                 ),
         )
         .child(title_el)
+        .child(render_milestone_stepper(&m, &palette))
         .child(render_repo_badges(&m, &palette))
         .child(render_progress(&m, &palette))
         .when(m.has_open_ms, |card| {
@@ -698,17 +996,23 @@ fn render_milestone_detail(
             .w_full()
             .gap_2p5()
             .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(palette.text_main)
-                    .child("staging으로 가는 마일스톤 PR"),
-            )
-            .child(
-                div()
-                    .text_size(text_badge_size())
-                    .text_color(palette.text_muted)
-                    .child("'마일스톤 작업 완료'를 누르면 레포마다 PR이 열려요. 리뷰가 끝나면 여기서 staging 머지를 승인해요."),
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(palette.text_main)
+                            .child("staging으로 가는 마일스톤 PR"),
+                    )
+                    .child(pill_badge(
+                        format!("{} → staging", m.branch),
+                        PillTone::Neutral,
+                        &palette,
+                        None,
+                    )),
             )
             .child(grid)
     });
@@ -733,19 +1037,22 @@ fn render_milestone_detail(
             .w_full()
             .gap_2p5()
             .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(palette.text_main)
-                    .child("dev 서버"),
-            )
-            .child(
-                div()
-                    .text_size(text_badge_size())
-                    .text_color(palette.text_muted)
-                    .child(format!(
-                        "레포마다 {} 브랜치로 dev 서버를 띄워 하위작업을 합쳐서 확인해요. 띄우기 전에 .env와 포트를 점검해요.",
-                        m.branch
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(palette.text_main)
+                            .child("dev 서버"),
+                    )
+                    .child(pill_badge(
+                        m.branch.clone(),
+                        PillTone::Neutral,
+                        &palette,
+                        None,
                     )),
             )
             .child(grid)
@@ -941,15 +1248,19 @@ fn render_done_controls(
         return h_flex()
             .flex_wrap()
             .items_center()
-            .gap_2p5()
-            .child(
-                div()
-                    .text_size(text_secondary_size())
-                    .text_color(palette.text_muted)
-                    .child(format!(
-                        "작업 완료 {ago} · staging으로 가는 마일스톤 PR이 열리고 리뷰를 받아요. 하위작업이 다시 진행되면 자동으로 취소돼요."
-                    )),
-            )
+            .gap_2()
+            .child(pill_badge(
+                format!("작업 완료 {ago}"),
+                PillTone::Success,
+                palette,
+                None,
+            ))
+            .child(pill_badge(
+                "하위작업 재진행 시 자동 취소",
+                PillTone::Neutral,
+                palette,
+                None,
+            ))
             .child(
                 Button::new("ms-done-cancel")
                     .secondary()
@@ -974,15 +1285,12 @@ fn render_done_controls(
                     .disabled(true)
                     .label("마일스톤 작업 완료"),
             )
-            .child(
-                div()
-                    .text_size(text_secondary_size())
-                    .text_color(palette.text_muted)
-                    .child(format!(
-                        "하위작업 {}개가 아직 진행 중이에요",
-                        m.busy_subtasks_count
-                    )),
-            )
+            .child(pill_badge(
+                format!("진행 중 하위작업 {}개", m.busy_subtasks_count),
+                PillTone::Warning,
+                palette,
+                None,
+            ))
             .into_any_element();
     }
 
@@ -999,10 +1307,24 @@ fn render_done_controls(
             .bg(palette.primary_scale.s50)
             .p_3()
             .child(
-                div()
-                    .text_size(text_secondary_size())
-                    .text_color(palette.text_main)
-                    .child("하위작업을 다 끝냈나요? 누르면 레포마다 staging으로 가는 마일스톤 PR이 열리고 AI 리뷰를 받아요. staging 머지는 그 다음에 따로 승인해요. 나중에 하위작업이 다시 진행되면 이 표시는 자동으로 취소되고 대기로 돌아가요."),
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(pill_badge("PR 오픈", PillTone::Info, palette, None))
+                    .child(pill_badge("AI 리뷰", PillTone::Info, palette, None))
+                    .child(pill_badge(
+                        "staging 별도 승인",
+                        PillTone::Warning,
+                        palette,
+                        None,
+                    ))
+                    .child(pill_badge(
+                        "재진행 시 자동 취소",
+                        PillTone::Neutral,
+                        palette,
+                        None,
+                    )),
             )
             .child(
                 h_flex()
@@ -1332,14 +1654,26 @@ fn render_dev_server_panel(
         )
     } else {
         let gid_check = ticket.gid.clone();
-        Button::new(("dev-check-btn", idx))
-            .primary()
-            .loading(busy == Some("check"))
-            .disabled(busy.is_some())
-            .label("dev 서버 띄우기")
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.dev_server_check(&gid_check, window, cx);
-            }))
+        h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new(("dev-check-btn", idx))
+                    .primary()
+                    .loading(busy == Some("check"))
+                    .disabled(busy.is_some())
+                    .label("dev 서버 띄우기")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.dev_server_check(&gid_check, window, cx);
+                    })),
+            )
+            .child(pill_badge(
+                ".env · 포트 자동 점검",
+                PillTone::Neutral,
+                &palette,
+                None,
+            ))
             .into_any_element()
     };
 
@@ -1728,4 +2062,101 @@ fn render_loading_or_error(
                 .child(div().text_sm().text_color(palette.text_muted).child(detail)),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_ms(ms_stages: &[(&str, Option<&str>)], total: usize, landed: usize, busy: usize) -> MilestoneData {
+        let mut column_counts = [0usize; 5];
+        column_counts[4] = landed;
+        let subtasks = (0..total)
+            .map(|i| Ticket {
+                gid: format!("sub-{i}"),
+                key: format!("S-{i}"),
+                name: format!("Sub {i}"),
+                stage: if i < landed { "done" } else { "in_progress" }.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        let ms = ms_stages
+            .iter()
+            .enumerate()
+            .map(|(i, (stage, done_at))| Ticket {
+                gid: format!("ms:p:r{i}"),
+                key: format!("MS-{i}"),
+                name: format!("MS {i}"),
+                stage: (*stage).to_string(),
+                ms_done_at: done_at.map(str::to_string),
+                ..Default::default()
+            })
+            .collect();
+        MilestoneData {
+            gid: "p".to_string(),
+            name: "Demo".to_string(),
+            url: None,
+            project: Some("App".to_string()),
+            branch: "milestone/p".to_string(),
+            subtasks,
+            ms,
+            column_counts,
+            finished: false,
+            busy_subtasks_count: busy,
+            done_at: ms_stages.iter().find_map(|(_, d)| d.map(str::to_string)),
+            has_open_ms: true,
+        }
+    }
+
+    #[test]
+    fn empty_condition_chips_match_project_source() {
+        assert_eq!(
+            empty_condition_chips(Some("github"), "tp-ms"),
+            vec!["GitHub", "라벨: tp-ms", "sub-issue 연결"]
+        );
+        assert_eq!(
+            empty_condition_chips(Some("asana"), "tp-ms"),
+            vec!["Asana", "태그: tp-ms", "하위 태스크 연결"]
+        );
+        assert_eq!(
+            empty_condition_chips(Some("notion"), "tp-ms"),
+            vec!["Notion", "마일스톤 DB", "관계형 행 연결"]
+        );
+        assert_eq!(
+            empty_condition_chips(None, "tp-ms"),
+            vec!["라벨·태그: tp-ms", "sub-issue·하위작업", "Notion DB"]
+        );
+    }
+
+    #[test]
+    fn milestone_stepper_tracks_current_phase() {
+        let s1 = build_milestone_steps(&mk_ms(&[("collecting", None)], 3, 1, 2));
+        assert_eq!(s1[0].2, StepState::Current);
+        assert_eq!(s1[1].2, StepState::Pending);
+
+        let s2 = build_milestone_steps(&mk_ms(&[("collecting", None)], 2, 2, 0));
+        assert_eq!(s2[0].2, StepState::Done);
+        assert_eq!(s2[1].2, StepState::Current);
+        assert_eq!(s2[2].2, StepState::Pending);
+
+        let s3 = build_milestone_steps(&mk_ms(&[("pr_open", Some("2026-12-30T00:00:00Z"))], 2, 2, 0));
+        assert_eq!(s3[0].2, StepState::Done);
+        assert_eq!(s3[1].2, StepState::Done);
+        assert_eq!(s3[2].2, StepState::Current);
+        assert_eq!(s3[3].2, StepState::Pending);
+
+        let s4 = build_milestone_steps(&mk_ms(&[("reviewed", Some("2026-12-30T00:00:00Z"))], 2, 2, 0));
+        assert_eq!(s4[2].2, StepState::Done);
+        assert_eq!(s4[3].2, StepState::Current);
+
+        let s_done = build_milestone_steps(&mk_ms(&[("done", Some("2026-12-30T00:00:00Z"))], 2, 2, 0));
+        assert!(s_done.iter().all(|(_, _, st)| *st == StepState::Done));
+
+        let s_skipped = build_milestone_steps(&mk_ms(&[("done", None), ("skipped", None)], 2, 2, 0));
+        assert!(s_skipped.iter().all(|(_, _, st)| *st == StepState::Done));
+
+        let s_unstarted = build_milestone_steps(&mk_ms(&[("collecting", None)], 3, 0, 0));
+        assert_eq!(s_unstarted[0].2, StepState::Current);
+        assert_eq!(s_unstarted[1].2, StepState::Pending);
+    }
 }
