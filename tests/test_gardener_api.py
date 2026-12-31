@@ -433,6 +433,83 @@ class GardenerHTTPTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/gardener/recurrence?repo=missing")[0], 404)
         self.assertEqual(self.call("GET", "/api/gardener/recurrence?window_days=0")[0], 400)
 
+    def test_force_run_endpoint_and_auto_ticket_recurrence_api(self):
+        # Seed an open gardener ticket + existing pending proposal
+        self.con.execute(
+            """INSERT INTO tickets(gid, key, name, url, tags, completed, assigned, stage, repo_override, skip)
+               VALUES('gh:org/app#300', 'APP-300', '[gardener][app] open blocker',
+                      'https://github.com/org/app/issues/300', '["tp","gardener"]', 0, 1, 'in_progress', 'app', 0)"""
+        )
+        self.con.commit()
+        gardener.create_proposal(
+            self.con,
+            "app",
+            title="[gardener][app] existing pending",
+            body="pending body",
+            force=True,
+            now_dt=NOW,
+        )
+
+        # POST /api/gardener/run with force=False -> 409
+        code_no_force, _ = self.call("POST", "/api/gardener/run", {"repo": "app", "force": False})
+        self.assertEqual(code_no_force, 409)
+
+        # POST /api/gardener/run with force=True -> 200 and passes run_id + force to runner.launch
+        log_path = self.tmp / "force-api.log"
+        with mock.patch.object(runner, "launch", return_value="404 " + str(log_path)) as launch_mock, \
+                mock.patch.object(runner, "log_path", return_value=log_path), \
+                mock.patch.object(runner, "agent_state", return_value=(True, None)):
+            code_force, res_force = self.call("POST", "/api/gardener/run", {"repo": "app", "force": True})
+            self.assertEqual(code_force, 200)
+            run_id = res_force["run"]["id"]
+            self.assertEqual(launch_mock.call_args.kwargs["gardener_run_id"], run_id)
+            self.assertTrue(launch_mock.call_args.kwargs["gardener_force"])
+
+        # Proposal registered using injected env vars links to run_id and bypasses open work/pending conflict
+        with mock.patch.dict(os.environ, {"TP_GARDENER_RUN_ID": str(run_id), "TP_GARDENER_FORCE": "1"}):
+            prop = gardener.create_proposal(
+                self.con,
+                "app",
+                title="[gardener][app] forced from api run",
+                body="forced body",
+                category="boundary",
+                now_dt=NOW,
+            )
+            self.assertEqual(prop["run_id"], run_id)
+
+        # Completed auto_ticket appears in GET /api/gardener/recurrence with proposal_id=None
+        done_at = NOW - timedelta(days=3)
+        fid = self._seed_finding("api", 310, category="security")
+        self.con.execute(
+            "UPDATE review_findings SET created_at=? WHERE id=?",
+            ((done_at - timedelta(days=1)).isoformat(timespec="seconds"), fid),
+        )
+        review_findings.update_findings_status(self.con, [fid], "encoded", encoded_by="API-310")
+        self.con.execute(
+            """INSERT INTO tickets(gid, key, name, url, completed, stage, done_at, skip)
+               VALUES('gh:org/api#310', 'API-310', '[gardener][api] guard auth header',
+                      'https://github.com/org/api/issues/310', 1, 'done', ?, 0)""",
+            (done_at.isoformat(timespec="seconds"),),
+        )
+        gardener.record_run(
+            self.con,
+            "api",
+            tickets=["API-310"],
+            status="created",
+            note="auto ticket",
+            now_dt=done_at - timedelta(hours=6),
+        )
+        self.con.commit()
+
+        code_rec, rec = self.call("GET", "/api/gardener/recurrence?repo=api&window_days=30")
+        self.assertEqual(code_rec, 200)
+        self.assertEqual(rec["summary"]["completed_tickets"], 1)
+        self.assertIsNone(rec["tickets"][0]["proposal_id"])
+        self.assertEqual(rec["tickets"][0]["ticket_key"], "API-310")
+        self.assertEqual(rec["tickets"][0]["category"], "security")
+        self.assertEqual(rec["tickets"][0]["before_findings"], 1)
+        self.assertEqual(rec["tickets"][0]["after_findings"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

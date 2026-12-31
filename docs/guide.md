@@ -586,7 +586,7 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
 - **전용 대시보드(`#gardener`, `#gardener/<레포>`)**:
   - 승인 대기 제안이 있으면 사이드바 **더보기** 버튼에 개수 배지(`N`)와 툴팁이, **더보기 → 정원사**에 `정원사 · N`이 표시되고, 수신함 `#gardener` 알림을 누르면 바로 이동해요.
   - **승인 대기 제안**: 유형·대상 경로/심볼·근거 PR 수·연결 지적 수·마크다운 본문을 확인하고 **[티켓 발행]**(승인 후 생성된 티켓 링크 표시) 또는 사유와 함께 **[기각]**할 수 있어요. 제안에 연결된 `review_findings`가 있으면 기각 시 **연결된 리뷰 지적 N건도 함께 무시(wontfix) 처리** 체크박스로 해당 `open` 지적을 한꺼번에 `wontfix`로 전환할 수 있어요.
-  - **재발률 추적**: 승인 후 발행·완료된 정원사 티켓 기준으로 완료 전후(`window_days`, 기본 30일) 해당 `category`의 `review_findings` 건수·PR 비율·변화율과 카테고리별 요약을 비교해 표시해요.
+  - **재발률 추적**: 완료된 정원사 티켓(제안 승인·자동 발행 `auto_ticket` 포함) 기준으로 완료 전후(`window_days`, 기본 30일) 해당 `category`의 `review_findings` 건수·PR 비율·변화율과 카테고리별 요약을 비교해 표시해요.
   - **레포별 실행 기록**: 실행 시각, 트리거(정기/수동), 결과 배지(`실행 중` / `제안 생성` / `티켓 발행` / `반복 실수 없음` / `건너뜀` / `실패`), 요약·메모, 연결된 티켓·제안 링크, 실행 로그(`stdout`/`stderr`)를 조회해요.
   - **리뷰 지적 현황 탭**: `review_findings`를 레포·유형·상태(`open` / `encoded` / `wontfix`)별로 필터링하고 **무시 (wontfix)** 또는 **다시 open**으로 상태를 전환해요.
 - **Precheck 조건**(`tp precheck-gardener`): 아래 4가지를 모두 만족하는 레포가 1개 이상일 때만 AI 분석을 실행해요.
@@ -598,7 +598,7 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
 - **분석과 제안·티켓 내용**: `open` 상태 `review_findings`, `verdict='changes'` 리뷰, `checks` 실패/소요시간 이력(실수 차단 없이 시간만 쓰는 체크 제거 제안 포함), 리버트 커밋, `AGENTS.md` 규칙↔강제 장치 표와 함께 `gardener queue`가 제공하는 최근 기각 제안 목록(`dismissed_proposals` 및 `dismiss_reason`)을 확인해요. `(category, path, symbol)` 기준으로 **서로 다른 PR 수 ≥ `min_occurrences`** 인 반복 실수만 선별하며, 기각된 제안은 충분한 새 근거나 기각 사유를 해소하는 다른 접근이 없으면 중복 제출하지 않아요. 제안/티켓 본문에는 `/correct` 5단계 지침(가장 높은 강제 단계 선택, 과거 실수 커밋/diff 실패 증명 로그 첨부, `repos.<이름>.checks` 등록 제안, `AGENTS.md` 표 갱신·중복 문장 제거·예외 표기, `review_findings`를 `encoded`로 갱신)이 포함돼요.
 - **무알림 no-op**: 발행할 제안이나 티켓이 없으면 `tp gardener record --repo <레포> --note "..."`만 기록하고 수신함 알림을 보내지 않아요.
 - **수동 `/no-prose` 감사**: `prose_audit`는 기본 `false`이며 정기 자동화에서는 실행하지 않아요. 레포 설정에서 **수동 `/no-prose` 감사 허용**을 켜고 저장한 뒤 대시보드의 **/no-prose 감사 티켓 발행** 버튼 또는 `bin/tp gardener prose-audit --repo <레포>`(강제 실행 `--force`)로 별도 티켓을 1건 발행해요.
-- **CLI**: `bin/tp gardener status [--json]`, `bin/tp gardener queue [--repo R] [--all] [--json]`, `bin/tp gardener propose --repo R --title "..." --body "..." [--json]`, `bin/tp gardener proposals [--repo R] [--status pending|approved|dismissed|all] [--json]`, `bin/tp gardener runs [--repo R] [--json]`, `bin/tp gardener approve <id>`, `bin/tp gardener dismiss <id> [--reason "..."] [--wontfix]`, `bin/tp gardener recurrence [--repo R] [--window-days 30] [--json]`, `bin/tp gardener run --repo R [--force]`, `bin/tp gardener record --repo R [--ticket KEY ...] [--proposal-id ID ...] [--status ...] [--url URL] [--note "..."]`, `bin/tp gardener prose-audit --repo R [--force]`, `bin/tp precheck-gardener`.
+- **CLI**: `bin/tp gardener status [--json]`, `bin/tp gardener queue [--repo R] [--all] [--json]`, `bin/tp gardener propose --repo R --title "..." --body "..." [--force] [--json]`, `bin/tp gardener proposals [--repo R] [--status pending|approved|dismissed|all] [--json]`, `bin/tp gardener runs [--repo R] [--json]`, `bin/tp gardener approve <id>`, `bin/tp gardener dismiss <id> [--reason "..."] [--wontfix]`, `bin/tp gardener recurrence [--repo R] [--window-days 30] [--json]`, `bin/tp gardener run --repo R [--force]`, `bin/tp gardener record --repo R [--ticket KEY ...] [--proposal-id ID ...] [--status ...] [--url URL] [--note "..."]`, `bin/tp gardener prose-audit --repo R [--force]`, `bin/tp precheck-gardener`.
 
 ## agent · 에이전트 규칙
 에이전트(티켓, 채팅)가 해도 되는 것과 안 되는 것.

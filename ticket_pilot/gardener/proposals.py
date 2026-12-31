@@ -47,6 +47,10 @@ def _proposal_lock():
                 fcntl.flock(lock_fh, fcntl.LOCK_UN)
 
 
+def _env_truthy(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes")
+
+
 def create_proposal(
     con: sqlite3.Connection,
     repo: str,
@@ -60,6 +64,7 @@ def create_proposal(
     finding_ids: list[int] | None = None,
     evidence: dict | list | str | None = None,
     run_id: int | None = None,
+    force: bool = False,
     now_dt: datetime | None = None,
 ) -> dict:
     """Register a pending gardener proposal (`mode: propose`) for owner approval."""
@@ -73,6 +78,8 @@ def create_proposal(
         raise GardenerError("제안 본문(body)이 필요해요")
     if isinstance(pr_count, bool) or not isinstance(pr_count, int) or pr_count < 0:
         raise GardenerError("pr_count는 0 이상 정수여야 해요")
+    if not isinstance(force, bool):
+        raise GardenerError("force는 true/false여야 해요")
 
     clean_title = title.strip()
     clean_body = body.strip()
@@ -98,8 +105,9 @@ def create_proposal(
 
     if run_id is not None and not _is_pos_int(run_id):
         raise GardenerError(f"run_id는 1 이상 정수여야 해요: {run_id!r}")
+    raw_env_run = (os.environ.get("TP_GARDENER_RUN_ID") or "").strip()
+    env_run_matched = False
     if run_id is None:
-        raw_env_run = (os.environ.get("TP_GARDENER_RUN_ID") or "").strip()
         if raw_env_run.isdigit():
             cand = int(raw_env_run)
             if cand > 0:
@@ -109,6 +117,12 @@ def create_proposal(
                 ).fetchone()
                 if env_row:
                     run_id = cand
+                    env_run_matched = True
+    elif raw_env_run.isdigit() and int(raw_env_run) == run_id:
+        env_run_matched = True
+
+    env_force_allowed = _env_truthy("TP_GARDENER_FORCE") and (not raw_env_run or env_run_matched)
+    effective_force = force or env_force_allowed
 
     cfg = repo_config(repos_map[repo])
     ts_str = _utc_now(now_dt).isoformat(timespec="seconds")
@@ -123,24 +137,30 @@ def create_proposal(
             if rrow["status"] != "running":
                 raise GardenerConflict(f"이미 종료된 정원사 실행이에요 (#{run_id}, 상태: {rrow['status']})")
 
-        open_tickets, open_prs = _open_gardener_work(con, doc, repo)
-        if open_tickets or open_prs:
-            raise GardenerConflict(
-                f"{repo}: 이미 열려 있는 정원사 티켓/PR이 있어 새 제안을 등록할 수 없어요"
-            )
+        if not effective_force:
+            open_tickets, open_prs = _open_gardener_work(con, doc, repo)
+            if open_tickets or open_prs:
+                raise GardenerConflict(
+                    f"{repo}: 이미 열려 있는 정원사 티켓/PR이 있어 새 제안을 등록할 수 없어요"
+                )
 
         pending = _pending_proposals(con, repo)
         if pending:
-            same_run_allowed = (
-                run_id is not None
-                and all(p["run_id"] == run_id for p in pending)
-                and len(pending) < cfg["max_prs"]
-            )
-            if not same_run_allowed:
-                raise GardenerConflict(
-                    f"{repo}: 이미 승인 대기 중인 정원사 제안이 있어요 (#{pending[0]['id']})"
+            if effective_force:
+                dup_candidates = [p for p in pending if run_id is not None and p["run_id"] == run_id]
+            else:
+                same_run_allowed = (
+                    run_id is not None
+                    and all(p["run_id"] == run_id for p in pending)
+                    and len(pending) < cfg["max_prs"]
                 )
-            for p in pending:
+                if not same_run_allowed:
+                    raise GardenerConflict(
+                        f"{repo}: 이미 승인 대기 중인 정원사 제안이 있어요 (#{pending[0]['id']})"
+                    )
+                dup_candidates = pending
+
+            for p in dup_candidates:
                 has_key = bool(clean_category or clean_path or clean_symbol)
                 same_key = has_key and (p["category"], p["path"], p["symbol"]) == (
                     clean_category,

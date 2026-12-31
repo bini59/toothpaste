@@ -97,7 +97,7 @@ export type GardenerRecurrenceStatus =
   | "recurred";
 
 export interface GardenerRecurrenceTicket {
-  proposal_id: number;
+  proposal_id: number | null;
   repo: string;
   title: string;
   category: string;
