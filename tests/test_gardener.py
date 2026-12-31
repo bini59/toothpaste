@@ -1245,6 +1245,382 @@ class GardenerTest(unittest.TestCase):
         self.assertEqual(cli_metrics["summary"]["completed_tickets"], 1)
         self.assertEqual(cli_metrics["tickets"][0]["ticket_key"], "APP-500")
 
+    def test_force_manual_run_allows_propose_and_keeps_same_run_dedup(self):
+        # Seed an open gardener ticket and an existing pending proposal from an earlier run
+        self.con.execute(
+            """INSERT INTO tickets(gid, key, name, url, tags, completed, assigned, stage, repo_override, skip)
+               VALUES('gh:org/app#901', 'APP-901', '[gardener][app] open work',
+                      'https://github.com/org/app/issues/901', '["tp","gardener"]', 0, 1, 'in_progress', 'app', 0)"""
+        )
+        self.con.commit()
+
+        # Without force, create_proposal is blocked by open gardener ticket
+        with self.assertRaises(gardener.GardenerConflict):
+            gardener.create_proposal(
+                self.con,
+                "app",
+                title="[gardener][app] blocked without force",
+                body="body",
+                now_dt=NOW,
+            )
+
+        # Force create an existing pending proposal (simulating a previous pending proposal)
+        existing_prop = gardener.create_proposal(
+            self.con,
+            "app",
+            title="[gardener][app] earlier pending proposal",
+            body="earlier body",
+            category="naming",
+            path="src/old.py",
+            symbol="old_fn",
+            force=True,
+            now_dt=NOW - timedelta(hours=1),
+        )
+        self.assertEqual(existing_prop["status"], "pending")
+
+        # trigger_manual_run(force=False) is blocked; force=True succeeds and passes run_id + force
+        with self.assertRaises(gardener.GardenerConflict):
+            gardener.trigger_manual_run(self.con, "app", actor="tester", force=False, now_dt=NOW)
+
+        log_path = self.tmp / "force-manual.log"
+        with mock.patch.object(runner, "launch", return_value="301 " + str(log_path)) as launch_mock, \
+                mock.patch.object(runner, "log_path", return_value=log_path), \
+                mock.patch.object(runner, "agent_state", return_value=(True, None)):
+            started = gardener.trigger_manual_run(self.con, "app", actor="tester", force=True, now_dt=NOW)
+            run_id = started["run"]["id"]
+            launch_mock.assert_called_once()
+            self.assertEqual(launch_mock.call_args.kwargs["gardener_run_id"], run_id)
+            self.assertTrue(launch_mock.call_args.kwargs["gardener_force"])
+            self.assertIn(f"--run-id {run_id} --force", launch_mock.call_args.args[1])
+
+        # Without force or TP_GARDENER_FORCE, proposing into the running run still raises 409
+        with self.assertRaises(gardener.GardenerConflict):
+            gardener.create_proposal(
+                self.con,
+                "app",
+                title="[gardener][app] blocked non-force",
+                body="body",
+                run_id=run_id,
+                force=False,
+                now_dt=NOW,
+            )
+
+        # With CLI --force (and explicit --run-id), proposing succeeds despite open ticket + earlier pending proposal
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main([
+                "gardener", "propose",
+                "--repo", "app",
+                "--title", "[gardener][app] forced proposal A",
+                "--body", "body A",
+                "--category", "boundary",
+                "--path", "src/auth.py",
+                "--symbol", "verify_token",
+                "--run-id", str(run_id),
+                "--force",
+                "--json",
+            ])
+        prop_a = json.loads(out.getvalue())
+        self.assertEqual(prop_a["run_id"], run_id)
+        self.assertEqual(prop_a["status"], "pending")
+
+        # Same-run duplicate key is still rejected even with force=True / TP_GARDENER_FORCE=1
+        with mock.patch.dict(os.environ, {"TP_GARDENER_FORCE": "1", "TP_GARDENER_RUN_ID": str(run_id)}):
+            with self.assertRaises(gardener.GardenerConflict):
+                gardener.create_proposal(
+                    self.con,
+                    "app",
+                    title="[gardener][app] different title same key",
+                    body="body dup key",
+                    category="boundary",
+                    path="src/auth.py",
+                    symbol="verify_token",
+                    now_dt=NOW,
+                )
+
+            # Same-run duplicate title is also rejected even with force=True
+            with self.assertRaises(gardener.GardenerConflict):
+                gardener.create_proposal(
+                    self.con,
+                    "app",
+                    title="[gardener][app] FORCED PROPOSAL A",
+                    body="body dup title",
+                    category="security",
+                    path="src/other.py",
+                    symbol="other_fn",
+                    force=True,
+                    now_dt=NOW,
+                )
+
+            # Distinct proposal in the same forced run succeeds using env fallback (no --run-id, no force=True arg)
+            prop_b = gardener.create_proposal(
+                self.con,
+                "app",
+                title="[gardener][app] forced proposal B",
+                body="body B",
+                category="security",
+                path="src/other.py",
+                symbol="other_fn",
+                now_dt=NOW,
+            )
+            self.assertEqual(prop_b["run_id"], run_id)
+
+            # TP_GARDENER_FORCE=1 scoped to app's TP_GARDENER_RUN_ID must NOT bypass conflicts on another repo (`api`)
+            gardener.create_proposal(
+                self.con,
+                "api",
+                title="[gardener][api] api pending",
+                body="api body",
+                force=True,
+                now_dt=NOW,
+            )
+            with self.assertRaises(gardener.GardenerConflict):
+                gardener.create_proposal(
+                    self.con,
+                    "api",
+                    title="[gardener][api] should stay blocked",
+                    body="api body 2",
+                    now_dt=NOW,
+                )
+
+    def test_manual_run_env_injection_auto_links_run_id_and_finalizes_proposed(self):
+        logs_dir = self.tmp / "agents"
+        procs: list[subprocess.Popen] = []
+        real_popen = subprocess.Popen
+
+        def capture_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            procs.append(proc)
+            return proc
+
+        env_cmd = [
+            "sh",
+            "-c",
+            'printf "RUN_ID=%s\\nFORCE=%s\\n" "$TP_GARDENER_RUN_ID" "$TP_GARDENER_FORCE"',
+        ]
+        with mock.patch.object(runner, "LOGS", logs_dir), \
+                mock.patch.object(runner, "settings", return_value={"agent": "claude", "owner_name": "Tester"}), \
+                mock.patch.object(runner, "asana_rules", return_value=""), \
+                mock.patch.object(runner, "gh_env", side_effect=lambda env, **_: env), \
+                mock.patch.object(accounts, "agent_env", return_value={}), \
+                mock.patch.object(runner, "command", return_value=env_cmd), \
+                mock.patch.object(runner.subprocess, "Popen", side_effect=capture_popen):
+            # 1. Non-force manual run injects TP_GARDENER_RUN_ID and strips stale TP_GARDENER_FORCE
+            with mock.patch.dict(os.environ, {"TP_GARDENER_FORCE": "1", "TP_GARDENER_RUN_ID": "999"}):
+                started = gardener.trigger_manual_run(self.con, "app", actor="tester", force=False, now_dt=NOW)
+            procs[-1].wait(timeout=10)
+            run_id = started["run"]["id"]
+            log_file = Path(started["run"]["log_path"])
+            lines = dict(
+                line.split("=", 1)
+                for line in log_file.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(lines["RUN_ID"], str(run_id))
+            self.assertEqual(lines["FORCE"], "")
+
+            # Agent calls `tp gardener propose` WITHOUT `--run-id`, relying on TP_GARDENER_RUN_ID env var
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"TP_GARDENER_RUN_ID": str(run_id)}), \
+                    contextlib.redirect_stdout(out):
+                cli.main([
+                    "gardener", "propose",
+                    "--repo", "app",
+                    "--title", "[gardener][app] env-linked proposal",
+                    "--body", "auto linked body",
+                    "--category", "boundary",
+                    "--json",
+                ])
+            prop = json.loads(out.getvalue())
+            self.assertEqual(prop["run_id"], run_id)
+
+            # finalize_running marks the exited manual run as `proposed` (not `noop`)
+            done = gardener.finalize_running(self.con, repo="app", now_dt=NOW + timedelta(seconds=5))
+            self.assertEqual(len(done), 1)
+            self.assertEqual(done[0]["id"], run_id)
+            self.assertEqual(done[0]["status"], "proposed")
+            self.assertEqual(done[0]["proposal_ids"], [prop["id"]])
+
+            # 2. Force manual run injects both TP_GARDENER_RUN_ID and TP_GARDENER_FORCE=1
+            started_force = gardener.trigger_manual_run(self.con, "app", actor="tester", force=True, now_dt=NOW)
+            procs[-1].wait(timeout=10)
+            force_run_id = started_force["run"]["id"]
+            force_lines = dict(
+                line.split("=", 1)
+                for line in Path(started_force["run"]["log_path"]).read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(force_lines["RUN_ID"], str(force_run_id))
+            self.assertEqual(force_lines["FORCE"], "1")
+
+            # 3. Non-gardener launch strips TP_GARDENER_FORCE as well
+            with mock.patch.dict(os.environ, {"TP_GARDENER_FORCE": "1", "TP_GARDENER_RUN_ID": str(force_run_id)}):
+                other_handle = runner.launch(str(self.tmp), "review", "auto-review", role="review")
+                procs[-1].wait(timeout=10)
+            other_lines = dict(
+                line.split("=", 1)
+                for line in runner.log_path(other_handle).read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(other_lines["RUN_ID"], "")
+            self.assertEqual(other_lines["FORCE"], "")
+
+    def test_recurrence_metrics_includes_auto_ticket_and_dedups_approved(self):
+        completed_at = NOW - timedelta(days=10)
+
+        # Findings for `app` (boundary) before and after completion
+        f_b1 = self._insert_finding(
+            "app", 701, category="boundary", path="src/auth.py", symbol="verify",
+            created_at=completed_at - timedelta(days=6), status="open",
+        )
+        f_b2 = self._insert_finding(
+            "app", 702, category="boundary", path="src/auth.py", symbol="verify",
+            created_at=completed_at - timedelta(days=3), status="open",
+        )
+        # Unrelated finding encoded by APP-7000 must NOT match APP-700
+        f_other = self._insert_finding(
+            "app", 703, category="security", path="src/sec.py", symbol="hash_pw",
+            created_at=completed_at - timedelta(days=4), status="open",
+        )
+        review_findings.update_findings_status(
+            self.con, [f_b1], "encoded", encoded_by="https://github.com/org/app/pull/750"
+        )
+        review_findings.update_findings_status(self.con, [f_b2], "encoded", encoded_by="APP-700")
+        review_findings.update_findings_status(self.con, [f_other], "encoded", encoded_by="APP-7000")
+        self.con.commit()
+
+        # 1. Completed auto_ticket recorded in gardener_runs (status='created'), category resolved via encoded_by
+        self.con.execute(
+            """INSERT INTO tickets(gid, key, name, url, completed, stage, done_at, skip)
+               VALUES('gh:org/app#700', 'APP-700', '[gardener][app] add token guard',
+                      'https://github.com/org/app/issues/700', 1, 'done', ?, 0)""",
+            (completed_at.isoformat(timespec="seconds"),),
+        )
+        self.con.execute(
+            """INSERT INTO prs(url, ticket_gid, repo, github, number, title, state, is_draft, created_at, updated_at, merged_at, prod_at)
+               VALUES('https://github.com/org/app/pull/750', 'gh:org/app#700', 'app', 'org/app', 750, 'fix', 'MERGED', 0, ?, ?, ?, ?)""",
+            (
+                completed_at.isoformat(timespec="seconds"),
+                completed_at.isoformat(timespec="seconds"),
+                completed_at.isoformat(timespec="seconds"),
+                completed_at.isoformat(timespec="seconds"),
+            ),
+        )
+        gardener.record_run(
+            self.con,
+            "app",
+            tickets=["APP-700"],
+            status="created",
+            note="자동 티켓 발행",
+            now_dt=completed_at - timedelta(days=1),
+        )
+
+        # 2. Completed auto_ticket without encoded_by findings: category resolved from Markdown bold label in `tickets.notes`
+        self._insert_finding(
+            "api", 801, category="type-safety", created_at=completed_at - timedelta(days=5), status="open"
+        )
+        self._insert_finding(
+            "api", 802, category="type-safety", created_at=completed_at + timedelta(days=2), status="open"
+        )
+        self.con.execute(
+            """INSERT INTO tickets(gid, key, name, url, notes, completed, stage, done_at, skip)
+               VALUES('gh:org/api#800', 'API-800', '[gardener][api] strict typing check',
+                      'https://github.com/org/api/issues/800', '## 근거\n- **카테고리**: `type-safety`\n', 1, 'done', ?, 0)""",
+            (completed_at.isoformat(timespec="seconds"),),
+        )
+        gardener.record_run(
+            self.con,
+            "api",
+            tickets=["API-800"],
+            status="created",
+            note="타입 체크 티켓",
+            now_dt=completed_at - timedelta(days=1),
+        )
+
+        # 3. Approved proposal ALSO recorded in gardener_runs(status='created') -> must NOT be duplicated!
+        prop = gardener.create_proposal(
+            self.con,
+            "app",
+            title="[gardener][app] dead code check",
+            body="body",
+            category="dead-code",
+            now_dt=completed_at - timedelta(days=2),
+        )
+        with mock.patch.object(github, "gh_api", return_value={
+            "number": 710,
+            "html_url": "https://github.com/org/app/issues/710",
+            "labels": [{"name": "tp"}, {"name": "gardener"}],
+            "assignees": [],
+        }):
+            gardener.approve_proposal(self.con, prop["id"], actor="owner", now_dt=completed_at - timedelta(days=2))
+        self.con.execute(
+            """INSERT INTO tickets(gid, key, name, url, completed, stage, done_at, skip)
+               VALUES('gh:org/app#710', 'APP-710', '[gardener][app] dead code check',
+                      'https://github.com/org/app/issues/710', 1, 'done', ?, 0)""",
+            (completed_at.isoformat(timespec="seconds"),),
+        )
+        gardener.record_run(
+            self.con,
+            "app",
+            tickets=["APP-710"],
+            status="created",
+            note="duplicate run record for approved proposal",
+            now_dt=completed_at - timedelta(days=2),
+        )
+
+        # 4. Open auto_ticket and skipped auto_ticket must NOT be included
+        self.con.execute(
+            """INSERT INTO tickets(gid, key, name, url, notes, completed, stage, skip)
+               VALUES('gh:org/app#720', 'APP-720', '[gardener][app] open auto', '', 'category: naming', 0, 'in_progress', 0)"""
+        )
+        self.con.execute(
+            """INSERT INTO tickets(gid, key, name, url, notes, completed, stage, done_at, skip)
+               VALUES('gh:org/app#721', 'APP-721', '[gardener][app] skipped auto', '', 'category: naming', 1, 'done', ?, 1)""",
+            (completed_at.isoformat(timespec="seconds"),),
+        )
+        gardener.record_run(
+            self.con,
+            "app",
+            tickets=["APP-720", "APP-721"],
+            status="created",
+            now_dt=completed_at - timedelta(days=1),
+        )
+        self.con.commit()
+
+        metrics = gardener.recurrence_metrics(self.con, window_days=30, now_dt=NOW)
+        # Exactly 3 tickets: APP-700 (auto_ticket), API-800 (auto_ticket), APP-710 (approved proposal, deduplicated)
+        self.assertEqual(metrics["summary"]["completed_tickets"], 3)
+        by_key = {t["ticket_key"]: t for t in metrics["tickets"]}
+        self.assertEqual(set(by_key), {"APP-700", "API-800", "APP-710"})
+
+        auto_app = by_key["APP-700"]
+        self.assertIsNone(auto_app["proposal_id"])
+        self.assertEqual(auto_app["category"], "boundary")
+        self.assertEqual(auto_app["path"], "src/auth.py")
+        self.assertEqual(auto_app["symbol"], "verify")
+        self.assertEqual(auto_app["before_findings"], 2)
+        self.assertEqual(auto_app["after_findings"], 0)
+        self.assertEqual(auto_app["status"], "no_recurrence")
+
+        auto_api = by_key["API-800"]
+        self.assertIsNone(auto_api["proposal_id"])
+        self.assertEqual(auto_api["category"], "type-safety")
+        self.assertEqual(auto_api["before_findings"], 1)
+        self.assertEqual(auto_api["after_findings"], 1)
+        self.assertEqual(auto_api["status"], "unchanged")
+
+        approved_app = by_key["APP-710"]
+        self.assertEqual(approved_app["proposal_id"], prop["id"])
+        self.assertEqual(approved_app["category"], "dead-code")
+
+        # Non-JSON CLI output renders auto_ticket cleanly without `#None`
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main(["gardener", "recurrence", "--window-days", "30"])
+        cli_text = out.getvalue()
+        self.assertIn("APP-700", cli_text)
+        self.assertNotIn("#None", cli_text)
+
 
 if __name__ == "__main__":
     unittest.main()
