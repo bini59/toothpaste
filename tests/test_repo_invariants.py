@@ -2228,6 +2228,131 @@ def check_desktop_horizontal_scroll_and_layout_invariants(
     return errors
 
 
+def _extract_rust_struct_bodies(code: str) -> list[tuple[str, int, str]]:
+    """Extract `(struct_name, line_no, body_text)` for brace-delimited Rust structs."""
+    results: list[tuple[str, int, str]] = []
+    struct_re = re.compile(r"\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{;]*\{")
+    for m in struct_re.finditer(code):
+        name = m.group(1)
+        line_no = code.count("\n", 0, m.start()) + 1
+        brace_open = m.end() - 1
+        depth = 0
+        i = brace_open
+        n = len(code)
+        while i < n:
+            ch = code[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    results.append((name, line_no, code[brace_open + 1 : i]))
+                    break
+            i += 1
+    return results
+
+
+def check_desktop_render_cache_key_invariants(desktop_src_files: dict[str, str]) -> list[str]:
+    """Enforce full `TpPaletteFingerprint` in tp-desktop `*CacheKey` / `RenderImage` caches.
+
+    Using only `is_dark: bool` (or `is_light` / `dark_mode`) breaks cache invalidation when
+    switching between custom themes that share the same light/dark polarity.
+    """
+    errors: list[str] = []
+    polarity_bool_field_re = re.compile(
+        r"\b(?:pub(?:\([^)]*\))?\s+)?(?:is_dark|is_light|dark_mode)\s*:\s*bool\b"
+    )
+    fingerprint_field_re = re.compile(
+        r"\b(?:pub(?:\([^)]*\))?\s+)?[A-Za-z_][A-Za-z0-9_]*\s*:\s*(?:crate::theme::)?TpPaletteFingerprint\b"
+    )
+    polarity_literal_assign_re = re.compile(r"\b(?:is_dark|is_light|dark_mode)\s*:")
+
+    theme_rs = desktop_src_files.get("desktop/crates/tp-desktop/src/theme.rs")
+    if theme_rs is not None:
+        theme_code = _strip_rust_comments_keep_strings(theme_rs)
+        fp_decl = re.search(
+            r"(#\[derive\([^)]*\)\]\s*)+pub\s+struct\s+TpPaletteFingerprint\b",
+            theme_code,
+        )
+        if fp_decl is None:
+            errors.append(
+                "desktop/crates/tp-desktop/src/theme.rs: missing `pub struct TpPaletteFingerprint` with derives"
+            )
+        else:
+            derives = fp_decl.group(0)
+            for req_derive in ("Eq", "Hash"):
+                if not re.search(rf"\b{req_derive}\b", derives):
+                    errors.append(
+                        f"desktop/crates/tp-desktop/src/theme.rs: `TpPaletteFingerprint` must derive `{req_derive}`"
+                    )
+        if "pub fn fingerprint(&self) -> TpPaletteFingerprint" not in theme_code:
+            errors.append(
+                "desktop/crates/tp-desktop/src/theme.rs: missing `pub fn fingerprint(&self) -> TpPaletteFingerprint` on `TpPalette`"
+            )
+
+    for rel_path, source in sorted(desktop_src_files.items()):
+        code = _strip_rust_comments_keep_strings(source)
+        uses_render_image = bool(re.search(r"\bRenderImage\b", code))
+        structs = _extract_rust_struct_bodies(code)
+        cache_key_names: list[str] = []
+
+        for struct_name, line_no, body in structs:
+            if struct_name.endswith("CacheKey"):
+                cache_key_names.append(struct_name)
+                if polarity_bool_field_re.search(body):
+                    errors.append(
+                        f"{rel_path}:{line_no}: `{struct_name}` uses polarity-only bool field; "
+                        "use `TpPaletteFingerprint` (`palette.fingerprint()`) instead"
+                    )
+                if uses_render_image and not fingerprint_field_re.search(body):
+                    errors.append(
+                        f"{rel_path}:{line_no}: `RenderImage` cache key `{struct_name}` must include a "
+                        "`TpPaletteFingerprint` field"
+                    )
+            elif "RenderImage" in body and polarity_bool_field_re.search(body):
+                errors.append(
+                    f"{rel_path}:{line_no}: `{struct_name}` caches `RenderImage` with polarity-only bool field; "
+                    "key it by `TpPaletteFingerprint` (`palette.fingerprint()`)"
+                )
+
+        if uses_render_image and not cache_key_names:
+            # Skip files that only re-export/mention RenderImage without constructing one.
+            if re.search(r"\bRenderImage::new\s*\(", code):
+                errors.append(
+                    f"{rel_path}: constructs `RenderImage::new(...)` without a `*CacheKey` struct containing `TpPaletteFingerprint`"
+                )
+
+        for key_name in cache_key_names:
+            lit_re = re.compile(rf"\b{re.escape(key_name)}\s*\{{")
+            for m in lit_re.finditer(code):
+                prefix = code[: m.start()].rstrip()
+                if re.search(r"\b(?:struct|enum|union|impl|trait|for)$", prefix):
+                    continue
+                brace_open = m.end() - 1
+                depth = 0
+                i = brace_open
+                n = len(code)
+                lit_body = ""
+                while i < n:
+                    ch = code[i]
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            lit_body = code[brace_open + 1 : i]
+                            break
+                    i += 1
+                if polarity_literal_assign_re.search(lit_body):
+                    line_no = code.count("\n", 0, m.start()) + 1
+                    errors.append(
+                        f"{rel_path}:{line_no}: `{key_name}` literal assigns polarity bool field; "
+                        "use `palette.fingerprint()`"
+                    )
+
+    return errors
+
+
 def check_desktop_api_and_enum_invariants(desktop_src_files: dict[str, str]) -> list[str]:
     """Enforce shared tp-core domain enums and non-empty Option<String> checks in tp-desktop."""
     errors: list[str] = []
@@ -4070,6 +4195,62 @@ class RepoInvariantsTest(unittest.TestCase):
             ),
         }
         self.assertEqual(check_desktop_horizontal_scroll_and_layout_invariants(comment_only), [])
+
+    def test_desktop_render_cache_key_invariants(self):
+        tp_desktop_src = ROOT / "desktop" / "crates" / "tp-desktop" / "src"
+        desktop_files = {
+            f"desktop/crates/tp-desktop/src/{p.name}": p.read_text(encoding="utf-8")
+            for p in sorted(tp_desktop_src.glob("*.rs"))
+        }
+        self.assertEqual(check_desktop_render_cache_key_invariants(desktop_files), [])
+
+        bad_files = {
+            "desktop/crates/tp-desktop/src/theme.rs": (
+                "#[derive(Debug, Clone, Copy, PartialEq)]\n"
+                "pub struct TpPaletteFingerprint { is_dark: bool }\n"
+            ),
+            "desktop/crates/tp-desktop/src/office_view.rs": (
+                "struct OfficeCanvasCacheKey {\n"
+                "    is_dark: bool,\n"
+                "    repo_filter: String,\n"
+                "}\n"
+                "struct OfficeCanvasCache { image: Arc<RenderImage> }\n"
+                "fn f() { let _k = OfficeCanvasCacheKey { is_dark: palette.is_dark, repo_filter: String::new() }; }\n"
+            ),
+            "desktop/crates/tp-desktop/src/custom_canvas.rs": (
+                "struct SpriteCache { is_dark: bool, image: Arc<RenderImage> }\n"
+                "struct PlainCacheKey { dark_mode: bool }\n"
+            ),
+        }
+        errs = check_desktop_render_cache_key_invariants(bad_files)
+        self.assertTrue(any("derive `Eq`" in e for e in errs), errs)
+        self.assertTrue(any("derive `Hash`" in e for e in errs), errs)
+        self.assertTrue(any("pub fn fingerprint" in e for e in errs), errs)
+        self.assertTrue(any("OfficeCanvasCacheKey" in e and "polarity-only bool" in e for e in errs), errs)
+        self.assertTrue(any("OfficeCanvasCacheKey" in e and "must include a `TpPaletteFingerprint` field" in e for e in errs), errs)
+        literal_errs = [e for e in errs if "literal assigns polarity bool field" in e]
+        self.assertEqual(len(literal_errs), 1, literal_errs)
+        self.assertIn("office_view.rs:6:", literal_errs[0])
+        self.assertTrue(any("SpriteCache" in e and "RenderImage" in e for e in errs), errs)
+        self.assertTrue(any("PlainCacheKey" in e and "polarity-only bool" in e for e in errs), errs)
+
+        comment_only = {
+            "desktop/crates/tp-desktop/src/office_view.rs": (
+                "// Previously used is_dark: bool inside OfficeCanvasCacheKey.\n"
+                "struct OfficeCanvasCacheKey {\n"
+                "    palette: TpPaletteFingerprint,\n"
+                "}\n"
+                "struct OfficeCanvasCache { key: OfficeCanvasCacheKey, image: Arc<RenderImage> }\n"
+                "impl OfficeCanvasCacheKey {\n"
+                "    fn from_parts(is_dark: bool, p: &TpPalette) -> Self {\n"
+                "        let _ = is_dark;\n"
+                "        Self { palette: p.fingerprint() }\n"
+                "    }\n"
+                "}\n"
+                "fn f(p: &TpPalette) { let _k = OfficeCanvasCacheKey { palette: p.fingerprint() }; }\n"
+            ),
+        }
+        self.assertEqual(check_desktop_render_cache_key_invariants(comment_only), [])
 
     def test_desktop_api_and_enum_invariants(self):
         tp_desktop_src = ROOT / "desktop" / "crates" / "tp-desktop" / "src"

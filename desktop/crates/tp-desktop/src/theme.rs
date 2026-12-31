@@ -206,6 +206,143 @@ pub struct TpPalette {
     pub white: Hsla,
 }
 
+#[inline]
+fn f32_canonical_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        0x7fc0_0000
+    } else if v == 0.0 {
+        0
+    } else {
+        v.to_bits()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct HslaBits([u32; 4]);
+
+impl From<Hsla> for HslaBits {
+    fn from(c: Hsla) -> Self {
+        Self([
+            f32_canonical_bits(c.h),
+            f32_canonical_bits(c.s),
+            f32_canonical_bits(c.l),
+            f32_canonical_bits(c.a),
+        ])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ColorScaleFingerprint {
+    s50: HslaBits,
+    s100: HslaBits,
+    s200: HslaBits,
+    s300: HslaBits,
+    s400: HslaBits,
+    s500: HslaBits,
+    s600: HslaBits,
+    s700: HslaBits,
+    s800: HslaBits,
+    s900: HslaBits,
+}
+
+impl From<ColorScale> for ColorScaleFingerprint {
+    fn from(scale: ColorScale) -> Self {
+        let ColorScale {
+            s50,
+            s100,
+            s200,
+            s300,
+            s400,
+            s500,
+            s600,
+            s700,
+            s800,
+            s900,
+        } = scale;
+        Self {
+            s50: s50.into(),
+            s100: s100.into(),
+            s200: s200.into(),
+            s300: s300.into(),
+            s400: s400.into(),
+            s500: s500.into(),
+            s600: s600.into(),
+            s700: s700.into(),
+            s800: s800.into(),
+            s900: s900.into(),
+        }
+    }
+}
+
+/// Deterministic, collision-free `Eq + Hash` fingerprint over every field of `TpPalette`.
+///
+/// Use this in `RenderImage` / canvas cache keys instead of `is_dark: bool` so switching
+/// between custom themes with the same light/dark polarity invalidates cached textures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TpPaletteFingerprint {
+    is_dark: bool,
+    grey: ColorScaleFingerprint,
+    primary_scale: ColorScaleFingerprint,
+    secondary_scale: ColorScaleFingerprint,
+    success: ColorScaleFingerprint,
+    warning: ColorScaleFingerprint,
+    danger: ColorScaleFingerprint,
+    info: ColorScaleFingerprint,
+    background: HslaBits,
+    surface: HslaBits,
+    primary: HslaBits,
+    secondary: HslaBits,
+    text_main: HslaBits,
+    text_muted: HslaBits,
+    accent: HslaBits,
+    border: HslaBits,
+    white: HslaBits,
+}
+
+impl TpPalette {
+    /// Compute an exact `Eq + Hash` fingerprint covering polarity, all color scales, and tokens.
+    pub fn fingerprint(&self) -> TpPaletteFingerprint {
+        let TpPalette {
+            is_dark,
+            grey,
+            primary_scale,
+            secondary_scale,
+            success,
+            warning,
+            danger,
+            info,
+            background,
+            surface,
+            primary,
+            secondary,
+            text_main,
+            text_muted,
+            accent,
+            border,
+            white,
+        } = *self;
+        TpPaletteFingerprint {
+            is_dark,
+            grey: grey.into(),
+            primary_scale: primary_scale.into(),
+            secondary_scale: secondary_scale.into(),
+            success: success.into(),
+            warning: warning.into(),
+            danger: danger.into(),
+            info: info.into(),
+            background: background.into(),
+            surface: surface.into(),
+            primary: primary.into(),
+            secondary: secondary.into(),
+            text_main: text_main.into(),
+            text_muted: text_muted.into(),
+            accent: accent.into(),
+            border: border.into(),
+            white: white.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProfileColorTokens {
     pub label: &'static str,
@@ -893,5 +1030,136 @@ mod tests {
         assert_eq!(ThemePreference::System.as_theme_id(), None);
         assert_eq!(ThemePreference::Light.as_theme_id(), Some("light"));
         assert_eq!(ThemePreference::Dark.as_theme_id(), Some("dark"));
+    }
+
+    #[test]
+    fn palette_fingerprint_is_deterministic_and_tracks_every_field() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        fn hash_of<T: Hash>(v: &T) -> u64 {
+            let mut h = DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        }
+
+        let base = dark_palette();
+        let base_fp = base.fingerprint();
+        assert_eq!(base_fp, base.fingerprint());
+        assert_eq!(hash_of(&base_fp), hash_of(&base.fingerprint()));
+        assert_ne!(base_fp, light_palette().fingerprint());
+
+        // Signed zero normalizes to the same canonical bits.
+        let mut neg_zero = base;
+        neg_zero.background.h = -0.0;
+        let mut pos_zero = base;
+        pos_zero.background.h = 0.0;
+        assert_eq!(neg_zero.fingerprint(), pos_zero.fingerprint());
+        assert_eq!(
+            hash_of(&neg_zero.fingerprint()),
+            hash_of(&pos_zero.fingerprint())
+        );
+
+        // Changing any scale shade or standalone token under the same is_dark alters the fingerprint.
+        let marker = hex(0x123456);
+        let variants: Vec<TpPalette> = vec![
+            {
+                let mut p = base;
+                p.is_dark = false;
+                p
+            },
+            {
+                let mut p = base;
+                p.grey.s50 = marker;
+                p
+            },
+            {
+                let mut p = base;
+                p.primary_scale.s400 = marker;
+                p
+            },
+            {
+                let mut p = base;
+                p.secondary_scale.s500 = marker;
+                p
+            },
+            {
+                let mut p = base;
+                p.success.s600 = marker;
+                p
+            },
+            {
+                let mut p = base;
+                p.warning.s300 = marker;
+                p
+            },
+            {
+                let mut p = base;
+                p.danger.s700 = marker;
+                p
+            },
+            {
+                let mut p = base;
+                p.info.s900 = marker;
+                p
+            },
+            {
+                let mut p = base;
+                p.background = marker;
+                p
+            },
+            {
+                let mut p = base;
+                p.surface = marker;
+                p
+            },
+            {
+                let mut p = base;
+                p.primary = marker;
+                p
+            },
+            {
+                let mut p = base;
+                p.secondary = marker;
+                p
+            },
+            {
+                let mut p = base;
+                p.text_main = marker;
+                p
+            },
+            {
+                let mut p = base;
+                p.text_muted = marker;
+                p
+            },
+            {
+                let mut p = base;
+                p.accent = marker;
+                p
+            },
+            {
+                let mut p = base;
+                p.border = marker;
+                p
+            },
+            {
+                let mut p = base;
+                p.white = hex(0xfeffff);
+                p
+            },
+        ];
+        for (idx, variant) in variants.iter().enumerate() {
+            assert_ne!(
+                variant.fingerprint(),
+                base_fp,
+                "variant {idx} failed to change palette fingerprint"
+            );
+            assert_ne!(
+                hash_of(&variant.fingerprint()),
+                hash_of(&base_fp),
+                "variant {idx} collided in palette fingerprint hash"
+            );
+        }
     }
 }
