@@ -76,13 +76,13 @@ function ProjectEditor({ project, c, s, repoParam, part, onReload, onRegister, o
         <Row label="이름">
           <Input className={inputCls} value={d.name} onChange={(e) => set((x) => void (x.name = e.target.value))} />
         </Row>
-        <Row label="id" desc="주소(#projects/<id>)에 쓰여요. 만든 뒤에는 바꿀 수 없어요">
+        <Row label="id" tip="주소(#projects/<id>)에 쓰여요. 만든 뒤에는 바꿀 수 없어요.">
           <Input className={cn(inputCls, "font-mono")} value={id} disabled />
         </Row>
       </Section>
     )}
     {shown === "repos" && (
-      <Section title="레포" desc="한 레포를 여러 프로젝트에 넣을 수 있어요.">
+      <Section title="레포" tip="한 레포를 여러 프로젝트에 넣을 수 있어요.">
         <Block>
           {d.repos.length ? (
             <Table head={["레포", "role", "기본 레포", ""]}>
@@ -108,7 +108,7 @@ function ProjectEditor({ project, c, s, repoParam, part, onReload, onRegister, o
             <p className="text-sm text-text-muted">아직 레포가 없어요.</p>
           )}
         </Block>
-        <Row group label="등록된 레포 추가" desc="이미 등록된 레포를 이 프로젝트에 연결해요. 처음 넣는 레포가 기본 레포가 돼요.">
+        <Row group label="등록된 레포 추가" tip="이미 등록된 레포를 이 프로젝트에 연결해요. 처음 넣는 레포가 기본 레포가 돼요.">
           <div className="flex items-center gap-2">
             <Select className="h-9 min-w-0 flex-1 sm:max-w-72" value={free.includes(add) ? add : ""} disabled={!free.length}
               onChange={(e) => setAdd(e.target.value)} aria-label="등록된 레포 고르기">
@@ -121,7 +121,7 @@ function ProjectEditor({ project, c, s, repoParam, part, onReload, onRegister, o
             </Button>
           </div>
         </Row>
-        <Row group label="새 레포 등록" desc="GitHub에서 레포를 골라 등록하고 이 프로젝트에 연결해요.">
+        <Row group label="새 레포 등록">
           <Button size="sm" variant="secondary" onClick={onRegister}><Plus className="h-4 w-4" /> GitHub에서 새 레포 등록</Button>
         </Row>
       </Section>

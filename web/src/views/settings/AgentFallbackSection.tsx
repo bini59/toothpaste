@@ -2,8 +2,8 @@ import { useState } from "react";
 import { ArrowDown, ArrowUp, RotateCcw } from "lucide-react";
 import { clearAgentFallbackCooldown } from "../../api";
 import type { AgentAccounts, AgentFallbackConf, AgentFallbackCooldown, AgentFallbackStatus } from "../../types";
-import { Badge, Button, Input } from "../../ui";
-import { CheckRow, Key, Row, Section, numCls } from "./Form";
+import { Badge, Button } from "../../ui";
+import { CheckRow, Key, Row, Section, UnitInput } from "./Form";
 import { fmt, num, text } from "./values";
 
 const DEFAULT_FALLBACK_ORDER = ["claude", "codex", "agy"];
@@ -92,27 +92,20 @@ export function AgentFallbackSection({
   return (
     <Section
       title="한도 도달 시 다른 제공사로 자동 폴백"
-      desc={
-        <>
-          주 에이전트가 사용량 한도(rate limit / quota)에 도달하면 로그인된 다른 제공사로 자동 전환해요. 기본값은 꺼짐이에요 ·{" "}
-          <Key k="agent_fallback" />
-        </>
-      }
+      tip="주 에이전트가 사용량 한도(rate limit / quota)에 도달하면 로그인된 다른 제공사로 자동 전환해요. 기본값은 꺼짐이에요."
+      desc={<Key k="agent_fallback" />}
     >
       <CheckRow
         label="자동 폴백 활성화"
-        desc="켜면 주 제공사가 쿨다운 중이거나 사용량이 임계치에 도달했을 때 아래 우선순위의 다음 제공사로 자동 전환해요."
+        tip="주 제공사가 쿨다운 중이거나 사용량이 임계치에 도달했을 때 아래 우선순위의 다음 제공사로 자동 전환해요."
         checked={fb.enabled}
         onChange={(checked) => patch({ enabled: checked })}
       />
       <Row
         group
         label="폴백 우선순위 순서"
-        desc={
-          <>
-            위에서 아래 순서대로 로그인된 제공사를 선택해요 · <Key k="agent_fallback.order" />
-          </>
-        }
+        desc={<Key k="agent_fallback.order" />}
+        tip="위에서 아래 순서대로 로그인된 제공사를 선택해요."
       >
         <div className="space-y-2">
           {fb.order.map((provider, idx) => {
@@ -165,41 +158,33 @@ export function AgentFallbackSection({
         </div>
       </Row>
       <Row
-        label="사전 회피 임계치 (%)"
-        desc={
-          <>
-            캐시된 5시간·7일 사용량이 이 값 이상이면 실행 전 미리 다음 제공사로 전환해요 · 50~100 (기본 98) ·{" "}
-            <Key k="agent_fallback.utilization_threshold" />
-          </>
-        }
+        label="사전 회피 임계치"
+        desc={<Key k="agent_fallback.utilization_threshold" />}
+        tip="캐시된 5시간·7일 사용량이 이 값 이상이면 실행 전 미리 다음 제공사로 전환해요."
       >
-        <Input
-          className={numCls}
-          inputMode="numeric"
+        <UnitInput
+          unit="%"
+          hint="50–100 · 기본 98"
           value={text(fb.utilization_threshold)}
-          onChange={(e) => patch({ utilization_threshold: num(e.target.value) })}
+          onChange={(v) => patch({ utilization_threshold: num(v) })}
         />
       </Row>
       <Row
-        label="기본 쿨다운 (분)"
-        desc={
-          <>
-            한도 초과 시 리셋 시각을 알 수 없을 때 이 시간 동안 해당 제공사를 건너뛰어요 · 5~720 (기본 30) ·{" "}
-            <Key k="agent_fallback.cooldown_minutes" />
-          </>
-        }
+        label="기본 쿨다운"
+        desc={<Key k="agent_fallback.cooldown_minutes" />}
+        tip="한도 초과 시 리셋 시각을 알 수 없을 때 이 시간 동안 해당 제공사를 건너뛰어요."
       >
-        <Input
-          className={numCls}
-          inputMode="numeric"
+        <UnitInput
+          unit="분"
+          hint="5–720 · 기본 30"
           value={text(fb.cooldown_minutes)}
-          onChange={(e) => patch({ cooldown_minutes: num(e.target.value) })}
+          onChange={(v) => patch({ cooldown_minutes: num(v) })}
         />
       </Row>
       <Row
         group
         label="활성 쿨다운 상태"
-        desc="한도 도달로 건너뛰고 있는 제공사와 해제 예정 시각이에요. 필요하면 수동으로 바로 해제할 수 있어요."
+        tip="한도 도달로 건너뛰고 있는 제공사와 해제 예정 시각이에요. 필요하면 수동으로 바로 해제할 수 있어요."
       >
         <div className="space-y-2">
           {activeCooldowns.length === 0 ? (

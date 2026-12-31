@@ -20,7 +20,7 @@ import { AgentMcp } from "./AgentMcp";
 import { AgentPreview } from "./AgentPreview";
 import { AsanaConnect } from "./AsanaConnect";
 import { ChangeTable, Errors } from "./ConfigFeedback";
-import { Block, Check, CheckRow, Key, Row, Section, inputCls, numCls, selectCls } from "./Form";
+import { AgentPriorityTrail, Block, Check, CheckRow, HelpTooltip, Key, Row, Section, UnitInput, inputCls, selectCls } from "./Form";
 import { GitHubConnect } from "./GitHubConnect";
 import { SaveBar } from "./SaveBar";
 import { Sectioned, sectionOf, type SectionDef } from "./Sectioned";
@@ -59,8 +59,8 @@ function ThemeSection({ value, onPick }: { value: string; onPick: (id: string) =
   }, []);
   const broken = l?.themes.filter((t) => t.warnings.length) ?? [];
   return (
-    <Section title="테마" desc={<>대시보드의 색과 글꼴이에요. 고르면 바로 미리 보이고, 저장해야 유지돼요 · <Key k="theme" /></>}>
-      <Row label="테마" desc="auto는 시스템 설정을 따라 light와 dark 사이를 오가요">
+    <Section title="테마" desc={<Key k="theme" />} tip="대시보드의 색과 글꼴이에요. 고르면 바로 미리 보이고, 저장해야 유지돼요.">
+      <Row label="테마" tip="auto는 시스템 설정을 따라 light와 dark 사이를 오가요.">
         <Select className={selectCls} value={value} onChange={(e) => onPick(e.target.value)}>
           <option value="auto">auto (시스템 설정)</option>
           {l?.themes.filter((t) => t.ok).map((t) => (
@@ -69,7 +69,7 @@ function ThemeSection({ value, onPick }: { value: string; onPick: (id: string) =
           {l && value !== "auto" && !l.themes.some((t) => t.id === value && t.ok) && <option value={value}>{value} (없음 · light로 보여요)</option>}
         </Select>
       </Row>
-      <Row group label="내 테마" desc={<>이 폴더의 JSON 파일 하나가 테마 하나예요. 만드는 법은 도움말의 theme 주제에 있어요: <code className="font-mono">{l?.user_dir ?? "~/tp-work/themes"}</code></>}>
+      <Row group label="내 테마" desc={<code className="font-mono">{l?.user_dir ?? "~/tp-work/themes"}</code>} tip="이 폴더의 JSON 파일 하나가 테마 하나예요. 만드는 법은 도움말의 theme 주제를 참고하세요.">
         <Button size="sm" variant="secondary" onClick={() => void reload()}>
           <RefreshCw className="h-4 w-4" /> 다시 불러오기
         </Button>
@@ -115,11 +115,13 @@ function NotificationSection({
   return (
     <Section
       title="알림"
-      desc={<>브라우저 푸시 알림을 띄울 최소 중요도를 정해요. 수신함 목록과 배지 기준은 바뀌지 않아요 · <Key k="notifications" /></>}
+      desc={<Key k="notifications" />}
+      tip="브라우저 푸시 알림을 띄울 최소 중요도를 정해요. 수신함 목록과 배지 기준은 바뀌지 않아요."
     >
       <Row
         label="브라우저 알림 최소 중요도"
-        desc={<>설정한 중요도 이상인 새 알림만 브라우저 알림으로 띄워요. 기본값은 <strong>조치 필요 이상</strong>이에요 · <Key k="notifications.push_min_priority" /></>}
+        desc={<Key k="notifications.push_min_priority" />}
+        tip="설정한 중요도 이상인 새 알림만 브라우저 알림으로 띄워요. 기본값은 조치 필요 이상이에요."
       >
         <span className="block">
           <Select
@@ -137,7 +139,7 @@ function NotificationSection({
           <span className="mt-1.5 block text-xs text-text-muted">{PRIORITY_META[pushMinPriority].description}</span>
         </span>
       </Row>
-      <Row group label="브라우저 알림 권한" desc="브라우저에서 알림을 허용해야 데스크톱·모바일 푸시가 표시돼요">
+      <Row group label="브라우저 알림 권한" tip="브라우저에서 알림을 허용해야 데스크톱·모바일 푸시가 표시돼요.">
         {perm === "granted" ? (
           <span className="inline-flex h-9 items-center text-sm font-medium text-success-700">허용됨</span>
         ) : perm === "denied" ? (
@@ -171,14 +173,30 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
   const [hide, setHide] = useState("");
   const [imp, setImp] = useState<{ doc: unknown; name: string; changes?: ConfigChange[]; errors?: string[]; done?: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
-  const numField = (label: string, get: (g: GlobalConf) => unknown, put: (g: GlobalConf, v: unknown) => void, desc?: React.ReactNode, cls = numCls) => (
-    <Row label={label} desc={desc}>
-      <Input className={cls} inputMode="numeric" value={text(get(d))} onChange={(e) => set((x) => put(x, num(e.target.value)))} />
+  const numField = (
+    label: string,
+    get: (g: GlobalConf) => unknown,
+    put: (g: GlobalConf, v: unknown) => void,
+    opts?: { unit?: string; hint?: string; tip?: string; desc?: React.ReactNode; cls?: string },
+  ) => (
+    <Row label={label} desc={opts?.desc} tip={opts?.tip}>
+      <UnitInput
+        unit={opts?.unit}
+        hint={opts?.hint}
+        className={opts?.cls}
+        value={text(get(d))}
+        onChange={(v) => set((x) => put(x, num(v)))}
+      />
     </Row>
   );
-  const strField = (label: string, get: (g: GlobalConf) => unknown, put: (g: GlobalConf, v: string) => void, desc?: React.ReactNode, type = "text") => (
-    <Row label={label} desc={desc}>
-      <Input className={cn(inputCls, type === "time" && "w-36")} type={type} value={text(get(d))} onChange={(e) => set((x) => put(x, e.target.value))} />
+  const strField = (
+    label: string,
+    get: (g: GlobalConf) => unknown,
+    put: (g: GlobalConf, v: string) => void,
+    opts?: { desc?: React.ReactNode; tip?: string; type?: string },
+  ) => (
+    <Row label={label} desc={opts?.desc} tip={opts?.tip}>
+      <Input className={cn(inputCls, opts?.type === "time" && "w-36")} type={opts?.type ?? "text"} value={text(get(d))} onChange={(e) => set((x) => put(x, e.target.value))} />
     </Row>
   );
   const pick = async (f: File | undefined) => {
@@ -204,8 +222,8 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
   const cur = sectionOf(GLOBAL_SECTIONS, OLD_SECTIONS[section] ?? section), shown = cur || (GLOBAL_SECTIONS[0]?.[0] ?? "agents");
   const { accounts, error: accErr, reload: loadAccounts } = useAgentAccounts(shown === "agents");
   const { models: agentModels, neonReason: agyNeonReason, loading: modelsLoading, error: modelsErr } = useAgentModels(shown === "agents");
-  const role = (r: Role, title: string, desc: React.ReactNode, children: React.ReactNode) => (
-    <Section title={title} desc={desc}>
+  const role = (r: Role, title: string, tip: string, children: React.ReactNode) => (
+    <Section title={title} tip={tip}>
       <AgentFields
         key={r}
         a={d.agents?.[r] || {}}
@@ -225,25 +243,43 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
   );
   const repos = Object.keys(c.config.repo);
   const instructionFile = useInstructionFileEditor(shown === "agents");
+  const globalWorkPoolCount = d.agents?.work?.mode === "pool" && Array.isArray(d.agents.work.pool)
+    ? d.agents.work.pool.length
+    : 0;
   return (
     <div>
-      <div className="mb-4">
-        <h1 className="text-xl font-bold text-text-main sm:text-2xl">전역 설정</h1>
-        <p className="mt-1 text-sm text-text-muted">
-          모든 레포에 쓰는 값이에요. 저장하면 다음 tick부터 적용되고, 진행 중인 작업은 그대로 둬요.
-          처음 설정은 <a href="#start" className="font-semibold text-primary hover:underline">시작하기</a>에서 한 번에 할 수 있어요.
-          레포별 설정은 <a href="#projects" className="font-semibold text-primary hover:underline">프로젝트</a>에서 각 프로젝트의 설정 탭에 있어요.
-          {c.imported_at && <> · JSON에서 가져온 시각 {fmt(c.imported_at)}</>}
-        </p>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <h1 className="text-xl font-bold text-text-main sm:text-2xl">전역 설정</h1>
+          <HelpTooltip
+            text="모든 레포에 공통 적용되는 값이에요. 저장하면 다음 tick부터 반영되고, 진행 중인 작업은 그대로 유지돼요."
+            label="전역 설정 안내"
+          />
+          {c.imported_at && (
+            <span className="text-xs text-text-muted">JSON 가져옴 {fmt(c.imported_at)}</span>
+          )}
+        </div>
+        <div className="flex items-center gap-3 text-xs">
+          <a href="#start" className="font-semibold text-primary hover:underline">시작하기</a>
+          <span className="text-border">|</span>
+          <a href="#projects" className="font-semibold text-primary hover:underline">프로젝트별 설정</a>
+        </div>
       </div>
       <Sectioned label="설정 목록" groups={[{ defs: GLOBAL_SECTIONS, draft: d, original: orig }]} cur={cur} shown={shown} href={globalHref}>
         {shown === "agents" && (
           <div className="flex flex-col gap-4">
             <Accounts a={accounts} error={accErr} onRefresh={() => { loadAccounts(true); onReload(); }}>
-              <Row label="기본 도구" desc="아래 카드에서 도구를 비우면 이 도구를 써요 · 티켓 작업에서는 레포별 설정이, 프로젝트 채팅에서는 대화 카드와 대화별 선택이 먼저 적용돼요">
-                <Select className={selectCls} value={d.agent} onChange={(e) => set((x) => void (x.agent = e.target.value))}>
-                  {c.agents.map((a) => <option key={a} value={a} disabled={!!accounts?.tools[a] && !accounts.tools[a].logged_in && d.agent !== a}>{a}</option>)}
-                </Select>
+              <Row label="기본 도구" group tip="역할 카드에서 도구를 비우면 이 기본 도구를 사용해요.">
+                <div className="space-y-2.5">
+                  <Select className={selectCls} aria-label="기본 도구" value={d.agent} onChange={(e) => set((x) => void (x.agent = e.target.value))}>
+                    {c.agents.map((a) => <option key={a} value={a} disabled={!!accounts?.tools[a] && !accounts.tools[a].logged_in && d.agent !== a}>{a}</option>)}
+                  </Select>
+                  <AgentPriorityTrail
+                    poolCount={globalWorkPoolCount}
+                    active="global"
+                    tip="오른쪽 단계에 설정이 있으면 왼쪽 전역 설정보다 우선 적용돼요."
+                  />
+                </div>
               </Row>
             </Accounts>
             <AgentPreview draft={{ agent: d.agent, agents: d.agents || {} }} />
@@ -258,26 +294,34 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
             <AgentInstructions editor={instructionFile} value={d.agent_instructions ?? ""}
               onChange={(v) => set((x) => void (x.agent_instructions = v))} />
             {role("work", "투입", "티켓 작업 에이전트: 새 티켓, 리뷰 수정, 충돌 해결, 답장 뒤 재실행.", <>
-              {numField("동시 실행 수", (g) => g.max_active_runs, (g, v) => void (g.max_active_runs = v as number), "1~10")}
-              {numField("에이전트 최대 실행 (분)", (g) => g.agent_max_min, (g, v) => void (g.agent_max_min = v as number), "넘기면 멈추고 막힘으로 보내요 · 0 = 제한 없음")}
-              {numField("에이전트 최대 툴콜 수", (g) => g.agent_max_tool_calls, (g, v) => void (g.agent_max_tool_calls = v as number), <>누적 툴콜이 이 값을 넘기면 멈추고 막힘으로 보내요 · 0 = 제한 없음 · <Key k="agent_max_tool_calls" /></>)}
-              {numField("에이전트 최대 토큰 수", (g) => g.agent_max_tokens, (g, v) => void (g.agent_max_tokens = v as number), <>누적 토큰이 이 값을 넘기면 멈추고 막힘으로 보내요 · 0 = 제한 없음 · <Key k="agent_max_tokens" /></>, "h-9 w-40 text-sm")}
-              <CheckRow label="에이전트 정체 감지 알림" desc={<>무활동·단일 도구 지연·반복 명령/오류를 감지해 수신함·푸시 알림과 경고 배지로 알려요(자동 종료는 하지 않아요) · <Key k="stall.enabled" /></>}
+              {numField("동시 실행 수", (g) => g.max_active_runs, (g, v) => void (g.max_active_runs = v as number), { unit: "개", hint: "1–10" })}
+              {numField("에이전트 최대 실행", (g) => g.agent_max_min, (g, v) => void (g.agent_max_min = v as number), { unit: "분", hint: "0 = 제한 없음", tip: "이 시간을 넘기면 작업을 멈추고 막힘으로 보내요." })}
+              {numField("에이전트 최대 툴콜", (g) => g.agent_max_tool_calls, (g, v) => void (g.agent_max_tool_calls = v as number), { unit: "회", hint: "0 = 제한 없음", desc: <Key k="agent_max_tool_calls" />, tip: "누적 툴콜이 이 값을 넘기면 멈추고 막힘으로 보내요." })}
+              {numField("에이전트 최대 토큰", (g) => g.agent_max_tokens, (g, v) => void (g.agent_max_tokens = v as number), { hint: "0 = 제한 없음", desc: <Key k="agent_max_tokens" />, tip: "누적 토큰이 이 값을 넘기면 멈추고 막힘으로 보내요.", cls: "h-9 w-40 text-sm" })}
+              <CheckRow
+                label="에이전트 정체 감지 알림"
+                desc={<Key k="stall.enabled" />}
+                tip="무활동·단일 도구 지연·반복 명령/오류를 감지해 수신함·푸시 알림과 경고 배지로 알려요(자동 종료는 하지 않아요)."
                 checked={normalizeStallConf(d.stall).enabled}
-                onChange={(v) => set((x) => { x.stall = { ...normalizeStallConf(x.stall), enabled: v }; })} />
-              {numField("정체 감지: 무활동 (분)", (g) => normalizeStallConf(g.stall).idle_min, (g, v) => void (g.stall = { ...normalizeStallConf(g.stall), idle_min: v as number | string | null }), <>새 에이전트 활동이 이 시간 동안 없으면 알림 · 0 = 비활성 · <Key k="stall.idle_min" /></>)}
-              {numField("정체 감지: 단일 도구 (분)", (g) => normalizeStallConf(g.stall).tool_min, (g, v) => void (g.stall = { ...normalizeStallConf(g.stall), tool_min: v as number | string | null }), <>실행 중인 단일 도구가 이 시간을 넘기면 알림 · 0 = 비활성 · <Key k="stall.tool_min" /></>)}
-              {numField("정체 감지: 반복 횟수", (g) => normalizeStallConf(g.stall).repeat_count, (g, v) => void (g.stall = { ...normalizeStallConf(g.stall), repeat_count: v as number | string | null }), <>동일 명령 연속 반복 또는 동일 오류 반복 임계치 · 0 = 비활성 · <Key k="stall.repeat_count" /></>)}
-              <CheckRow label="에이전트의 Asana 쓰기 허용" desc="채팅·티켓 에이전트가 tp asana로 댓글, 태스크 생성, 상태 변경, 태그를 써요. 끄면 읽기 전용이에요."
-                checked={d.agent_asana_write !== false} onChange={(v) => set((x) => void (x.agent_asana_write = v))} />
+                onChange={(v) => set((x) => { x.stall = { ...normalizeStallConf(x.stall), enabled: v }; })}
+              />
+              {numField("정체 감지: 무활동", (g) => normalizeStallConf(g.stall).idle_min, (g, v) => void (g.stall = { ...normalizeStallConf(g.stall), idle_min: v as number | string | null }), { unit: "분", hint: "0 = 비활성", desc: <Key k="stall.idle_min" />, tip: "새 에이전트 활동이 이 시간 동안 없으면 알림을 보내요." })}
+              {numField("정체 감지: 단일 도구", (g) => normalizeStallConf(g.stall).tool_min, (g, v) => void (g.stall = { ...normalizeStallConf(g.stall), tool_min: v as number | string | null }), { unit: "분", hint: "0 = 비활성", desc: <Key k="stall.tool_min" />, tip: "실행 중인 단일 도구가 이 시간을 넘기면 알림을 보내요." })}
+              {numField("정체 감지: 반복 횟수", (g) => normalizeStallConf(g.stall).repeat_count, (g, v) => void (g.stall = { ...normalizeStallConf(g.stall), repeat_count: v as number | string | null }), { unit: "회", hint: "0 = 비활성", desc: <Key k="stall.repeat_count" />, tip: "동일 명령 연속 반복 또는 동일 오류 반복 임계치예요." })}
+              <CheckRow
+                label="에이전트의 Asana 쓰기 허용"
+                tip="채팅·티켓 에이전트가 tp asana로 댓글, 태스크 생성, 상태 변경, 태그를 써요. 끄면 읽기 전용이에요."
+                checked={d.agent_asana_write !== false}
+                onChange={(v) => set((x) => void (x.agent_asana_write = v))}
+              />
             </>)}
             {role("review", "리뷰", "AI PR 리뷰 자동화가 쓰는 에이전트예요.", <>
-              {numField("동시에 리뷰하는 PR 수", (g) => g.review.max_parallel, (g, v) => void (g.review.max_parallel = v as number), <>1~8 · PR당 1개 프로세스로 병렬 실행해요 (1 = 순차) · <Key k="review.max_parallel" /></>)}
-              {numField("수정 왕복 한도", (g) => g.review.max_rework_rounds, (g, v) => void (g.review.max_rework_rounds = v as number), <>0 = 제한 없음 · 레포별로 덮어쓸 수 있어요 · <Key k="review.max_rework_rounds" /></>)}
+              {numField("동시에 리뷰하는 PR 수", (g) => g.review.max_parallel, (g, v) => void (g.review.max_parallel = v as number), { unit: "개", hint: "1–8 (1 = 순차)", desc: <Key k="review.max_parallel" />, tip: "PR당 1개 프로세스로 병렬 실행해요." })}
+              {numField("수정 왕복 한도", (g) => g.review.max_rework_rounds, (g, v) => void (g.review.max_rework_rounds = v as number), { unit: "회", hint: "0 = 제한 없음", desc: <Key k="review.max_rework_rounds" />, tip: "레포별로 덮어쓸 수 있어요." })}
             </>)}
             {role("check", "검사", "판단을 맡는 자동화(배포 diff 요약, worktree 정리 판정, 저장소 고르기, 정원사)의 에이전트와 tp check 설정이에요.", <>
-              {numField("검사 명령 제한 시간 (분)", (g) => g.check.timeout_min, (g, v) => void (g.check.timeout_min = v as number), "검사 명령 하나가 이 시간을 넘기면 실패로 봐요")}
-              {numField("동시에 검사하는 PR 수", (g) => g.check.max_parallel, (g, v) => void (g.check.max_parallel = v as number))}
+              {numField("검사 명령 제한 시간", (g) => g.check.timeout_min, (g, v) => void (g.check.timeout_min = v as number), { unit: "분", tip: "검사 명령 하나가 이 시간을 넘기면 실패로 봐요." })}
+              {numField("동시에 검사하는 PR 수", (g) => g.check.max_parallel, (g, v) => void (g.check.max_parallel = v as number), { unit: "개" })}
             </>)}
             {role("chat", "대화", "프로젝트 채팅의 기본 에이전트예요. 각 대화창에서도 모델과 추론 강도를 바꿀 수 있어요.", null)}
           </div>
@@ -287,13 +331,13 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
         {shown === "git" && (
           <div className="flex flex-col gap-4">
             <GitHubConnect />
-            <Section title="경로 · git" desc="워크트리와 클론을 어디에 두고, 어떤 이름으로 커밋하고 브랜치를 만들지 정해요.">
+            <Section title="경로 · git" tip="워크트리와 클론을 어디에 두고, 어떤 이름으로 커밋하고 브랜치를 만들지 정해요.">
               {strField("git 사용자", (g) => g.git_user, (g, v) => void (g.git_user = v))}
-              {strField("브랜치 접두어", (g) => g.branch_prefix, (g, v) => void (g.branch_prefix = v), "예: tp/ → tp/crsc-349")}
-              {strField("워크트리 위치", (g) => g.worktree_root, (g, v) => void (g.worktree_root = v), "<위치>/<레포>/<티켓>")}
-              {strField("클론 위치", (g) => g.clone_root, (g, v) => void (g.clone_root = v), "프로젝트 추가에서 <위치>/<레포>로 클론해요")}
+              {strField("브랜치 접두어", (g) => g.branch_prefix, (g, v) => void (g.branch_prefix = v), { desc: "예: tp/ → tp/crsc-349" })}
+              {strField("워크트리 위치", (g) => g.worktree_root, (g, v) => void (g.worktree_root = v), { desc: "<위치>/<레포>/<티켓>" })}
+              {strField("클론 위치", (g) => g.clone_root, (g, v) => void (g.clone_root = v), { desc: "<위치>/<레포>" })}
             </Section>
-            <Section title="GitHub 이슈" desc={<>여기 넣은 레포는 열린 이슈 전부가 티켓이에요. GitHub 소스 프로젝트의 레포는 tp 라벨 이슈만 가져와요 · <Key k="github_issues" /></>}>
+            <Section title="GitHub 이슈" desc={<Key k="github_issues" />} tip="여기 넣은 레포는 열린 이슈 전부가 티켓이에요. GitHub 소스 프로젝트의 레포는 tp 라벨 이슈만 가져와요.">
               {Object.entries(d.github_issues).map(([repo, prefix]) => (
                 <Row key={repo} group label={repo} desc={<>티켓 {prefix || "?"}-&lt;이슈 번호&gt;</>}>
                   <div className="flex items-center gap-2">
@@ -304,7 +348,7 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
                   </div>
                 </Row>
               ))}
-              <Row group label="레포 추가" desc="접두어는 티켓 번호 앞에 붙어요">
+              <Row group label="레포 추가" tip="접두어는 티켓 번호 앞에 붙어요.">
                 <div className="flex items-center gap-2">
                   <Select className="h-9 min-w-0 flex-1 sm:max-w-72" value={ghRepo} onChange={(e) => setGhRepo(e.target.value)} aria-label="레포">
                     <option value="">레포 고르기…</option>
@@ -321,11 +365,11 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
         {shown === "asana" && (
           <div className="flex flex-col gap-4">
             <AsanaConnect />
-            <Section title="태그" desc="어떤 Asana 티켓을 가져올지 정해요.">
-              {strField("Asana 태그", (g) => g.asana_tag, (g, v) => void (g.asana_tag = v), "이 태그가 붙은 티켓만 투입해요")}
-              {strField("마일스톤 태그", (g) => g.milestone_tag, (g, v) => void (g.milestone_tag = v), "부모 태스크에 달면 하위작업이 마일스톤 브랜치로 모였다가 한 번에 staging으로 가요")}
+            <Section title="태그" tip="어떤 Asana 티켓을 가져올지 정해요.">
+              {strField("Asana 태그", (g) => g.asana_tag, (g, v) => void (g.asana_tag = v), { tip: "이 태그가 붙은 티켓만 투입해요." })}
+              {strField("마일스톤 태그", (g) => g.milestone_tag, (g, v) => void (g.milestone_tag = v), { tip: "부모 태스크에 달면 하위작업이 마일스톤 브랜치로 모였다가 한 번에 staging으로 가요." })}
             </Section>
-            <Section title="숨김 프로젝트" desc="이 Asana 프로젝트의 티켓은 동기화하지도, 보여주지도 않아요.">
+            <Section title="숨김 프로젝트" tip="이 Asana 프로젝트의 티켓은 동기화하지도, 보여주지도 않아요.">
               <Block>
                 {Object.keys(d.hidden_projects).length ? (
                   <div className="flex flex-wrap gap-2">
@@ -357,12 +401,12 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
           </div>
         )}
         {shown === "notion" && (
-          <Section title="Notion 계정 연결" desc="회사·개인 계정을 각각 연결할 수 있어요. 로그인할 때 공유한 데이터베이스를 여러 프로젝트에서 쓸 수 있어요.">
+          <Section title="Notion 계정 연결" tip="회사·개인 계정을 각각 연결할 수 있어요. 로그인할 때 공유한 데이터베이스를 여러 프로젝트에서 쓸 수 있어요.">
             <NotionAccounts />
           </Section>
         )}
         {shown === "release" && (
-          <Section title="배포 열차" desc={<>정한 요일과 시각에 staging을 프로덕션으로 내보내요. 레포마다 배포 설정에서 열차에 태워요 · <Key k="release" /></>}>
+          <Section title="배포 열차" desc={<Key k="release" />} tip="정한 요일과 시각에 staging을 프로덕션으로 내보내요. 레포마다 배포 설정에서 열차에 태워요.">
             <Row group label="요일">
               <div className="flex flex-wrap gap-x-4 gap-y-2">
                 {DAYS.map((l, i) => (
@@ -371,22 +415,31 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
                 ))}
               </div>
             </Row>
-            {strField("시작 시각", (g) => g.release.at, (g, v) => void (g.release.at = v), undefined, "time")}
-            {numField("창 (분)", (g) => g.release.window_min, (g, v) => void (g.release.window_min = v as number), "시작 시각부터 이 시간 안에만 출발해요")}
+            {strField("시작 시각", (g) => g.release.at, (g, v) => void (g.release.at = v), { type: "time" })}
+            {numField("출발 창", (g) => g.release.window_min, (g, v) => void (g.release.window_min = v as number), { unit: "분", tip: "시작 시각부터 이 시간 안에만 출발해요." })}
             {strField("시간대", (g) => g.release.timezone, (g, v) => void (g.release.timezone = v))}
             {strField("staging 브랜치", (g) => g.release.staging_branch, (g, v) => void (g.release.staging_branch = v))}
             {strField("main 브랜치", (g) => g.release.main_branch, (g, v) => void (g.release.main_branch = v))}
-            {numField("배포 확인 제한 시간 (분)", (g) => g.deploy.deploy_timeout_min, (g, v) => void (g.deploy.deploy_timeout_min = v as number),
-              <>열차만의 값이 아니에요. 열차와 배포 페이지에서 요청한 배포 둘 다, 머지와 프로덕션 반영을 이 시간까지 기다려요 · 5~240 · <Key k="deploy.deploy_timeout_min" /></>)}
+            {numField("배포 확인 제한 시간", (g) => g.deploy.deploy_timeout_min, (g, v) => void (g.deploy.deploy_timeout_min = v as number), {
+              unit: "분",
+              hint: "5–240",
+              desc: <Key k="deploy.deploy_timeout_min" />,
+              tip: "열차와 배포 페이지에서 요청한 배포 둘 다 머지와 프로덕션 반영을 이 시간까지 기다려요.",
+            })}
           </Section>
         )}
         {shown === "garden" && (
-          <Section title="코드베이스 정원사 (Gardener)"
-            desc={<>반복 실수를 주기적으로 분석해 구조적 강제 장치 도입 티켓을 발행해요. Mac·서버 이중 설치본에서 중복 실행되지 않도록 담당 설치본에서만 켜세요 · <Key k="garden" /></>}>
-            <CheckRow label="정원사 자동화 활성화"
-              desc="켜면 각 레포 설정(프로젝트 → 설정 → 레포별 설정 → 정원사)에서 개별적으로 켠 레포만 주기적으로 분석해요."
+          <Section
+            title="코드베이스 정원사 (Gardener)"
+            desc={<Key k="garden" />}
+            tip="반복 실수를 주기적으로 분석해 구조적 강제 장치 도입 티켓을 발행해요. Mac·서버 이중 설치본에서 중복 실행되지 않도록 담당 설치본에서만 켜세요."
+          >
+            <CheckRow
+              label="정원사 자동화 활성화"
+              tip="켜면 각 레포 설정(프로젝트 → 설정 → 레포별 설정 → 정원사)에서 개별적으로 켠 레포만 주기적으로 분석해요."
               checked={!!d.garden?.enabled}
-              onChange={(v) => set((x) => { x.garden = { ...(x.garden || {}), enabled: v }; })} />
+              onChange={(v) => set((x) => { x.garden = { ...(x.garden || {}), enabled: v }; })}
+            />
           </Section>
         )}
         {shown === "notifications" && (
@@ -400,12 +453,16 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
         {shown === "advanced" && (
           <div className="flex flex-col gap-4">
             <Section title="사용자">
-              {strField("사용자 이름", (g) => g.owner_name, (g, v) => void (g.owner_name = v), "에이전트 프롬프트에서 이 이름으로 불러요 (기본값 the user)")}
+              {strField("사용자 이름", (g) => g.owner_name, (g, v) => void (g.owner_name = v), { tip: "에이전트 프롬프트에서 이 이름으로 불러요 (기본값 the user)." })}
             </Section>
-            <Section title="업데이트" desc={<>새 릴리즈를 확인하고 이 컴퓨터의 toothpaste(치약)를 업데이트해요 · <Key k="update" /></>}>
-              <CheckRow label="새 릴리즈 자동 적용" desc="tick이 새 릴리즈를 찾으면 업데이트 버튼과 같은 tp update를 실행해요. 실행할 수 없는 상태면 건너뛰고 알려요."
-                checked={d.update.auto} onChange={(v) => set((x) => void (x.update.auto = v))} />
-              {numField("확인 주기 (분)", (g) => g.update.check_min, (g, v) => void (g.update.check_min = v as number), "새 릴리즈 태그를 이 주기로 가져와요 · 10 이상")}
+            <Section title="업데이트" desc={<Key k="update" />} tip="새 릴리즈를 확인하고 이 컴퓨터의 toothpaste(치약)를 업데이트해요.">
+              <CheckRow
+                label="새 릴리즈 자동 적용"
+                tip="tick이 새 릴리즈를 찾으면 업데이트 버튼과 같은 tp update를 실행해요. 실행할 수 없는 상태면 건너뛰고 알려요."
+                checked={d.update.auto}
+                onChange={(v) => set((x) => void (x.update.auto = v))}
+              />
+              {numField("확인 주기", (g) => g.update.check_min, (g, v) => void (g.update.check_min = v as number), { unit: "분", hint: "10 이상", tip: "새 릴리즈 태그를 이 주기로 가져와요." })}
               <Block><Update onDone={onReload} /></Block>
             </Section>
             <Section title="설정 파일" desc={<>아래 읽기 전용 값은 대시보드를 재시작해야 바뀌어요. 바꾸려면 <code className="font-mono">bin/tp config set global.&lt;키&gt; …</code> 후 재시작해요.</>}>

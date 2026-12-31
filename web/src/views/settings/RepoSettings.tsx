@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
-import { Badge, Button, Input, SegmentedControl, Switch, cn, type SegmentedOption } from "../../ui";
+import { Badge, Button, Input, Switch, cn } from "../../ui";
 import { apiFetch, ConfigError, postConfig, triggerGardenerProseAudit } from "../../api";
 import { Select } from "../../components/Select";
 import { Table } from "../../components/Table";
@@ -12,7 +12,7 @@ import type {
 import { AgentFields, hasAgentOverride } from "./AgentFields";
 import { AgentInstructions, type InstructionFileEditor } from "./AgentInstructions";
 import { AgentPreview } from "./AgentPreview";
-import { Block, Check, CheckRow, Key, Row, Section, areaCls, inputCls, numCls, selectCls } from "./Form";
+import { AgentPriorityTrail, Block, Check, CheckRow, Key, Row, Section, UnitInput, areaCls, inputCls, numCls, selectCls } from "./Form";
 import { SaveBar } from "./SaveBar";
 import type { SectionDef, SectionGroup } from "./Sectioned";
 import { Skills } from "./Skills";
@@ -83,32 +83,57 @@ export const gardenOf = (g: Partial<RepoGardenConf> | null | undefined): RepoGar
 function Basics({ d, set, info, others }: { d: RepoDraft; set: (f: (d: RepoDraft) => void) => void; info?: RepoInfo | null; others: string[] }) {
   const deps = d.depends_on ?? [];
   const available = others.filter((name) => !deps.includes(name));
-  const field = (k: "path" | "github" | "worktree_base" | "description", label: string, desc?: React.ReactNode) => (
-    <Row label={label} desc={desc}>
+  const field = (k: "path" | "github" | "worktree_base" | "description", label: string, desc?: React.ReactNode, tip?: string) => (
+    <Row label={label} desc={desc} tip={tip}>
       <Input className={inputCls} value={text(d[k])} onChange={(e) => set((x) => void (x[k] = e.target.value || null))} />
     </Row>
   );
   return (
     <Section title="기본">
-      {field("path", "경로", info && !info.path_ok ? <span className="text-danger-700">이 폴더가 없어요</span> : "이 Mac의 체크아웃 (~ 사용 가능)")}
+      {field("path", "경로", info && !info.path_ok ? <span className="text-danger-700">이 폴더가 없어요</span> : undefined, "이 Mac의 체크아웃 경로 (~ 사용 가능)")}
       {field("github", "GitHub", "owner/name")}
       {field("description", "설명")}
-      {field("worktree_base", "워크트리 시작 브랜치", "비우면 배포 규칙의 staging(있을 때) 또는 GitHub 기본 브랜치")}
-      <CheckRow label="자동 준비" checked={d.auto_setup !== false} onChange={(v) => set((x) => void (x.auto_setup = v ? null : false))}
-        desc="새 워크트리에 이 체크아웃의 .env / .env.* 파일을 같은 위치로 복사하고(하위 폴더 포함, 이미 있으면 그대로), lockfile을 보고 pnpm → yarn → npm 순으로 골라 install 해요." />
-      <Row label="워크트리 준비 스크립트" desc="자동 준비 다음에, 에이전트보다 먼저 실행돼요. $TP_ROOT_PATH = 이 체크아웃, $TP_WORKTREE_PATH = 새 워크트리">
-        <textarea rows={3} value={text(d.setup)} onChange={(e) => set((x) => void (x.setup = e.target.value || null))}
-          placeholder={"pnpm install\ncp $TP_ROOT_PATH/.env $TP_WORKTREE_PATH/.env"} className={cn(areaCls, "font-mono")} />
+      {field("worktree_base", "워크트리 시작 브랜치", undefined, "비우면 배포 규칙의 staging(있을 때) 또는 GitHub 기본 브랜치를 사용해요.")}
+      <CheckRow
+        label="자동 준비"
+        checked={d.auto_setup !== false}
+        onChange={(v) => set((x) => void (x.auto_setup = v ? null : false))}
+        extra={
+          <span className="inline-flex flex-wrap items-center gap-1.5">
+            <Badge status="draft" className="font-mono">.env* 복사</Badge>
+            <Badge status="draft" className="font-mono">pnpm → yarn → npm</Badge>
+          </span>
+        }
+        tip="새 워크트리에 체크아웃의 .env / .env.* 파일을 같은 위치로 복사하고(하위 폴더 포함, 기존 파일 유지), lockfile 기준으로 패키지 매니저를 골라 install 해요."
+      />
+      <Row label="워크트리 준비 스크립트" tip="자동 준비 다음, 에이전트 실행 전에 셸에서 실행돼요.">
+        <span className="block space-y-2">
+          <textarea rows={3} value={text(d.setup)} onChange={(e) => set((x) => void (x.setup = e.target.value || null))}
+            placeholder={"pnpm install\ncp $TP_ROOT_PATH/.env $TP_WORKTREE_PATH/.env"} className={cn(areaCls, "font-mono")} />
+          <span className="flex flex-wrap items-center gap-1.5 text-xs text-text-muted">
+            <span className="inline-flex items-center gap-1 rounded-md border border-border bg-grey-50 px-2 py-0.5 font-mono text-text-main">$TP_ROOT_PATH</span>
+            <span>체크아웃</span>
+            <span className="inline-flex items-center gap-1 rounded-md border border-border bg-grey-50 px-2 py-0.5 font-mono text-text-main">$TP_WORKTREE_PATH</span>
+            <span>새 워크트리</span>
+          </span>
+        </span>
       </Row>
-      <Row label="dev 서버 명령" desc={<>마일스톤 페이지의 dev 서버. 비우면 package.json의 dev / start:dev / start 스크립트. {"{port}"} = 고른 포트, $PORT도 넣어줘요</>}>
-        <Input className={cn(inputCls, "font-mono")} value={text(d.dev?.cmd)} placeholder="pnpm dev --port {port}"
-          onChange={(e) => set((x) => void (x.dev = devOf({ ...x.dev, cmd: e.target.value || null })))} />
+      <Row label="dev 서버 명령" tip="마일스톤 페이지의 dev 서버예요. 비우면 package.json의 dev / start:dev / start 스크립트를 사용해요.">
+        <span className="block space-y-2">
+          <Input className={cn(inputCls, "font-mono")} value={text(d.dev?.cmd)} placeholder="pnpm dev --port {port}"
+            onChange={(e) => set((x) => void (x.dev = devOf({ ...x.dev, cmd: e.target.value || null })))} />
+          <span className="flex flex-wrap items-center gap-1.5 text-xs text-text-muted">
+            <span className="inline-flex items-center rounded-md border border-border bg-grey-50 px-2 py-0.5 font-mono text-text-main">{"{port}"}</span>
+            <span className="inline-flex items-center rounded-md border border-border bg-grey-50 px-2 py-0.5 font-mono text-text-main">$PORT</span>
+            <span>자동 할당 포트</span>
+          </span>
+        </span>
       </Row>
-      <Row label="dev 서버 포트" desc="비우면 스크립트, .env PORT, 프레임워크 기본값">
+      <Row label="dev 서버 포트" tip="비우면 스크립트, .env PORT, 프레임워크 기본값을 사용해요.">
         <Input className={numCls} inputMode="numeric" value={d.dev?.port ? String(d.dev.port) : ""}
           onChange={(e) => set((x) => void (x.dev = devOf({ ...x.dev, port: Number(e.target.value.replace(/\D/g, "")) || null })))} />
       </Row>
-      <Row group label="의존 레포" desc={<>이 레포의 staging 변경이 나가려면 먼저 프로덕션에 있어야 할 수 있는 레포. staging 변경 요약이 그 레포의 프로덕션 브랜치를 확인해요 · <Key k="depends_on" /></>}>
+      <Row group label="의존 레포" desc={<Key k="depends_on" />} tip="이 레포의 staging 변경이 나가려면 먼저 프로덕션에 있어야 하는 레포예요. staging 변경 요약이 해당 프로덕션 브랜치를 확인해요.">
         {deps.length > 0 && <ul className="mb-2 flex flex-wrap gap-2">
           {deps.map((name) => (
             <li key={name} className="min-w-0">
@@ -156,27 +181,22 @@ function AgentSection({ d, set, c, agentModels, modelsLoading, modelsError, agyN
       : { label: "전역 설정", tool: String(g.agent || "codex") };
   return (
     <div className="flex flex-col gap-4">
-      <Section title="에이전트" desc="새로 투입하는 티켓과 수정·충돌·답장 재실행에 적용돼요. 이미 돌고 있는 에이전트는 그대로 둬요. 비우면 전역 설정 > 에이전트의 투입 카드를 따라요."
-        aside={<Button size="sm" variant="secondary" onClick={onRefreshModels} loading={modelsLoading}><RefreshCw className="h-4 w-4" /> 모델 새로고침</Button>}>
-        {workPoolCount > 0 && (
-          <Block>
-            <p
-              role="status"
-              className={cn(
-                "rounded-lg border p-3 text-xs leading-relaxed",
-                overridden
-                  ? "border-warning-200 bg-warning-50 text-warning-800"
-                  : "border-info-200 bg-info-50 text-info-800",
-              )}
-            >
-              {overridden ? (
-                <>이 레포에 오버라이드가 설정돼 전역 투입 카드의 <strong>랜덤 풀 ({workPoolCount}개)</strong> 대신 아래 단일 설정이 우선 적용돼요. 모두 비우면 다시 전역 랜덤 풀을 따라요.</>
-              ) : (
-                <>전역 투입 카드가 <strong>랜덤 풀 ({workPoolCount}개)</strong> 모드예요. 아래 항목을 비워 두면 작업마다 풀 후보 중 균등 랜덤으로 선택해요.</>
-              )}
-            </p>
-          </Block>
-        )}
+      <Section
+        title="에이전트"
+        tip="새로 투입하는 티켓과 수정·충돌·답장 재실행에 적용돼요. 진행 중인 에이전트는 그대로 둬요."
+        aside={<Button size="sm" variant="secondary" onClick={onRefreshModels} loading={modelsLoading}><RefreshCw className="h-4 w-4" /> 모델 새로고침</Button>}
+      >
+        <Block>
+          <AgentPriorityTrail
+            poolCount={workPoolCount}
+            active={overridden ? "repo" : "global"}
+            tip={overridden
+              ? "레포 오버라이드가 설정돼 전역 설정 대신 아래 단일 설정이 적용돼요. 모두 비우면 전역 설정을 따라요."
+              : workPoolCount > 0
+                ? "아래 항목을 비워 두면 작업마다 전역 랜덤 풀 후보 중 균등 랜덤으로 선택해요."
+                : "아래 항목을 비워 두면 전역 설정의 투입 에이전트를 따라요."}
+          />
+        </Block>
         <AgentFields a={d.agent || {}} c={c} inherit={work} agentModels={agentModels} modelsLoading={modelsLoading}
           modelsError={modelsError} agyNeonReason={agyNeonReason} onChange={(v) => set((x) => void (x.agent = v))} />
       </Section>
@@ -271,10 +291,10 @@ function TrialPanel({ name, c, info, infoLoading, dirty, onReload }: { name: str
 
 type CheckMode = "none" | "local" | "ci";
 
-const CHECK_MODE_OPTIONS: readonly SegmentedOption<CheckMode>[] = [
-  { value: "none", label: "검사 없음" },
-  { value: "local", label: "로컬 명령" },
-  { value: "ci", label: "GitHub CI 읽기" },
+const CHECK_MODE_CARDS: readonly { value: CheckMode; title: string; summary: string }[] = [
+  { value: "ci", title: "GitHub CI", summary: "PR의 gh pr checks 결과 읽기" },
+  { value: "local", title: "로컬 명령", summary: "PR head마다 로컬 명령 실행" },
+  { value: "none", title: "검사 없음", summary: "tp 검사 없이 AI 리뷰만 진행" },
 ];
 
 /** @testonly */
@@ -303,13 +323,11 @@ function Checks({ name, d, set, c, info, infoLoading, onReload }: { name: string
   const workflows = info?.workflows ?? [];
 
   const appliedBadge = savedMode === "ci"
-    ? { status: "info" as Status, text: "적용 중: GitHub CI 읽기" }
+    ? { status: "info" as Status, text: "적용 중: GitHub CI" }
     : savedMode === "local"
       ? { status: "success" as Status, text: `적용 중: 로컬 명령 (${savedEnabledCount}개)` }
       : { status: "draft" as Status, text: "적용 중: 검사 없음" };
 
-  const savedCi = !!saved?.ci;
-  const ciPending = d.ci !== savedCi;
   const incompleteSavedChecks = d.checks.filter((ck) => !ck.name?.trim() || !ck.cmd?.trim()).length;
 
   const isBlankCheck = (ck: CheckCmd) =>
@@ -345,7 +363,7 @@ function Checks({ name, d, set, c, info, infoLoading, onReload }: { name: string
   return (
     <Section
       title="검사"
-      desc="PR head마다 tp check가 실행하거나 읽을 검사 방식이에요. 실패하면 에이전트에게 돌아가요."
+      tip="PR head마다 tp check가 실행하거나 읽을 검사 방식이에요. 실패하면 에이전트에게 돌려보내요."
       aside={
         <div className="flex flex-wrap items-center gap-1.5">
           <Badge status={appliedBadge.status}>{appliedBadge.text}</Badge>
@@ -353,55 +371,67 @@ function Checks({ name, d, set, c, info, infoLoading, onReload }: { name: string
         </div>
       }
     >
-      <Row
-        group
-        label="검사 모드"
-        desc={<>3가지 모드 중 하나를 골라요 · <Key k="ci" /> / <Key k="checks" /></>}
-      >
-        <div className="flex flex-col gap-2">
-          <SegmentedControl
-            aria-label="검사 모드"
-            options={CHECK_MODE_OPTIONS}
-            value={mode}
-            onChange={selectMode}
-          />
-          <p className="text-xs text-text-muted">
-            {mode === "ci" && "로컬 명령 대신 gh pr checks 결과를 읽어요."}
-            {mode === "local" && "아래 로컬 명령을 PR head마다 실행하고, 실패하면 에이전트에게 돌려보내요."}
-            {mode === "none" && "tp 검사 없이 AI 리뷰만 해요."}
-          </p>
-        </div>
-      </Row>
-      {workflows.length > 0 && (
-        <Block>
-          <div
-            role="status"
-            className={cn(
-              "rounded-lg border p-3 text-xs leading-relaxed",
-              d.ci
-                ? "border-info-200 bg-info-50 text-info-800"
-                : "border-warning-200 bg-warning-50 text-warning-800",
+      <Block>
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm font-semibold text-text-main">
+              검사 모드 <span className="ml-1 font-normal text-xs text-text-muted"><Key k="ci" /> / <Key k="checks" /></span>
+            </span>
+            {mode !== "local" && d.checks.length > 0 && (
+              <Badge status="info">기존 로컬 명령 {d.checks.length}개 자동 보존</Badge>
             )}
-          >
-            <p className="font-medium">
-              {d.ci
-                ? ciPending
-                  ? "감지된 GitHub 워크플로 (저장하면 tp가 gh pr checks 결과를 읽어요)"
-                  : "감지된 GitHub 워크플로 (tp가 gh pr checks 결과를 읽어요)"
-                : ciPending
-                  ? "로컬 체크아웃에서 GitHub 워크플로가 감지됐어요 (저장하면 tp가 결과를 읽지 않아요)"
-                  : "로컬 체크아웃에서 GitHub 워크플로가 감지됐어요 (현재 tp는 결과를 읽지 않아요)"}
-              <span className="ml-1.5 font-normal text-text-muted">· 로컬 체크아웃 기준</span>
-            </p>
-            <div className="mt-2 flex flex-wrap gap-1.5">
+          </div>
+          <div role="radiogroup" aria-label="검사 모드" className="grid gap-2.5 sm:grid-cols-3">
+            {CHECK_MODE_CARDS.map((opt) => {
+              const selected = mode === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  onClick={() => selectMode(opt.value)}
+                  className={cn(
+                    "flex cursor-pointer flex-col items-start gap-1 rounded-lg border p-3 text-left transition-colors",
+                    selected
+                      ? "border-primary bg-primary-50 text-text-main"
+                      : "border-border bg-surface text-text-main hover:border-grey-300 hover:bg-grey-50",
+                  )}
+                >
+                  <span className="flex w-full items-center justify-between gap-2">
+                    <span className="text-sm font-semibold">{opt.title}</span>
+                    <span
+                      aria-hidden
+                      className={cn(
+                        "inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border",
+                        selected ? "border-primary bg-primary" : "border-grey-300 bg-surface",
+                      )}
+                    >
+                      {selected && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
+                    </span>
+                  </span>
+                  <span className="text-xs text-text-muted">{opt.summary}</span>
+                </button>
+              );
+            })}
+          </div>
+          {workflows.length > 0 && (
+            <div role="status" className="flex flex-wrap items-center gap-1.5 pt-1">
+              <span className="text-xs font-medium text-text-muted">감지된 워크플로</span>
+              <Badge status={d.ci ? "info" : "warning"}>{d.ci ? "CI 읽는 중" : "미연동"}</Badge>
               {workflows.map((wf) => (
-                <Badge key={wf} status={d.ci ? "info" : "warning"} className="font-mono">{wf}</Badge>
+                <Badge key={wf} status={d.ci ? "info" : "draft"} className="font-mono">{wf}</Badge>
               ))}
             </div>
-          </div>
-        </Block>
-      )}
-      {mode === "local" ? (
+          )}
+          {mode !== "local" && incompleteSavedChecks > 0 && (
+            <p role="status" className="text-xs text-warning-800">
+              이름 또는 명령이 비어 있는 로컬 명령이 {incompleteSavedChecks}개 있어요. <strong>로컬 명령</strong>에서 채우거나 삭제해 주세요.
+            </p>
+          )}
+        </div>
+      </Block>
+      {mode === "local" && (
         <>
           <Block>
             <div className="space-y-2">
@@ -455,26 +485,6 @@ function Checks({ name, d, set, c, info, infoLoading, onReload }: { name: string
             <TrialPanel name={name} c={c} info={info} infoLoading={infoLoading} dirty={dirty} onReload={onReload} />
           </Block>
         </>
-      ) : (
-        <Block>
-          <p className="text-xs leading-relaxed text-text-muted">
-            {mode === "ci"
-              ? "GitHub CI 읽기 모드에서는 로컬 명령을 실행하지 않고 PR의 GitHub 검사 결과(gh pr checks)를 읽어요."
-              : "검사 없음 모드에서는 tp check를 실행하지 않고 AI 리뷰만 진행해요."}
-            {d.checks.length > 0 && (
-              <>
-                {" "}보존된 로컬 명령 {d.checks.length}개는 삭제하지 않고 꺼진 상태로 유지돼요
-                {savedEnabledCount > 0 ? ` (저장하면 켜져 있던 ${savedEnabledCount}개가 꺼짐 처리돼요)` : ""}.
-                {" "}<strong>로컬 명령</strong>으로 돌아오면 다시 켜거나 편집할 수 있어요.
-              </>
-            )}
-          </p>
-          {incompleteSavedChecks > 0 && (
-            <p role="status" className="mt-2 text-xs text-warning-800">
-              이름 또는 명령이 비어 있는 로컬 명령이 {incompleteSavedChecks}개 있어요. 저장하기 전에 <strong>로컬 명령</strong>에서 채우거나 삭제해 주세요.
-            </p>
-          )}
-        </Block>
       )}
     </Section>
   );
@@ -484,11 +494,16 @@ function Review({ d, set, c, info, infoLoading }: { d: RepoDraft; set: (f: (d: R
   const g = c.config.global.review.max_rework_rounds;
   return (
     <Section title="리뷰">
-      <Row label="수정 왕복 한도" desc={<>비우면 전역 값({g})을 써요 · 0 = 제한 없음 · <Key k="review.max_rework_rounds" /></>}>
-        <Input className={numCls} inputMode="numeric" placeholder={`전역 ${g}`} value={text(d.review.max_rework_rounds)}
-          onChange={(e) => set((x) => { const v = num(e.target.value); if (v === null) delete x.review.max_rework_rounds; else x.review.max_rework_rounds = v; })} />
+      <Row label="수정 왕복 한도" desc={<Key k="review.max_rework_rounds" />} tip={`비우면 전역 값(${g})을 써요. 0 = 제한 없음.`}>
+        <UnitInput
+          unit="회"
+          hint={`기본 전역 ${g} · 0 = 제한 없음`}
+          placeholder={`전역 ${g}`}
+          value={text(d.review.max_rework_rounds)}
+          onChange={(v) => set((x) => { const n = num(v); if (n === null) delete x.review.max_rework_rounds; else x.review.max_rework_rounds = n; })}
+        />
       </Row>
-      <Row group label="REVIEW.md" desc="레포에 이 파일이 있으면 AI 리뷰가 따라요">
+      <Row group label="REVIEW.md" tip="레포에 이 파일이 있으면 AI 리뷰가 따라요.">
         <div className="flex h-9 items-center">
           {infoLoading && !info ? <Badge>확인하는 중…</Badge> : info?.review_md ? <Badge status="success">있음</Badge> : <Badge status="draft">없음</Badge>}
         </div>
@@ -564,17 +579,29 @@ function Garden({ name, d, set, c, onReload }: {
           {GARDEN_INTERVALS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
         </Select>
       </Row>
-      <Row label="회당 최대 발행 티켓 수" desc="1~10 · 한 번의 정원사 실행에서 발행할 최대 티켓 수">
-        <Input className={numCls} inputMode="numeric" value={text(g.max_prs)}
-          onChange={(e) => setGarden((next) => { next.max_prs = num(e.target.value); })} />
+      <Row label="회당 최대 발행 티켓 수" tip="한 번의 정원사 실행에서 발행할 최대 티켓 수예요.">
+        <UnitInput
+          unit="개"
+          hint="1–10"
+          value={text(g.max_prs)}
+          onChange={(v) => setGarden((next) => { next.max_prs = num(v); })}
+        />
       </Row>
-      <Row label="최소 반복 PR 수" desc="1~20 · 서로 다른 PR에서 이 횟수 이상 반복된 실수만 티켓으로 만들어요">
-        <Input className={numCls} inputMode="numeric" value={text(g.min_occurrences)}
-          onChange={(e) => setGarden((next) => { next.min_occurrences = num(e.target.value); })} />
+      <Row label="최소 반복 PR 수" tip="서로 다른 PR에서 이 횟수 이상 반복된 실수만 티켓으로 만들어요.">
+        <UnitInput
+          unit="회"
+          hint="1–20"
+          value={text(g.min_occurrences)}
+          onChange={(v) => setGarden((next) => { next.min_occurrences = num(v); })}
+        />
       </Row>
-      <Row label="최소 머지 PR 수" desc="0~100 · 지난 실행 이후 머지된 PR이 이 수 이상이거나 새 열린 지적이 있어야 실행해요">
-        <Input className={numCls} inputMode="numeric" value={text(g.min_merged_prs)}
-          onChange={(e) => setGarden((next) => { next.min_merged_prs = num(e.target.value); })} />
+      <Row label="최소 머지 PR 수" tip="지난 실행 이후 머지된 PR이 이 수 이상이거나 새 열린 지적이 있어야 실행해요.">
+        <UnitInput
+          unit="개"
+          hint="0–100"
+          value={text(g.min_merged_prs)}
+          onChange={(v) => setGarden((next) => { next.min_merged_prs = num(v); })}
+        />
       </Row>
       <Row group label="분석 대상" desc="하나 이상 고르세요">
         <div className="flex flex-wrap gap-x-4 gap-y-2">
