@@ -5,12 +5,13 @@ use crate::ui::{
     segmented_control, table_min_width, text_badge_size, text_secondary_size,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, BorderStyle, Bounds, Context, Corners, Edges, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathBuilder, Point, StatefulInteractiveElement as _,
-    Styled as _, canvas, div, fill, hsla, point, prelude::FluentBuilder as _, px, quad, rems,
-    size,
+    IntoElement, ParentElement as _, PathBuilder, Point, SharedString,
+    StatefulInteractiveElement as _, Styled as _, canvas, div, fill, hsla, point,
+    prelude::FluentBuilder as _, px, quad, rems, size,
 };
 use std::collections::{HashMap, HashSet};
 use tokio::task::AbortHandle;
@@ -971,8 +972,10 @@ pub fn render_model_eval_section(
         .justify_between()
         .gap_3()
         .child(
-            v_flex()
-                .gap_0p5()
+            h_flex()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
                 .child(
                     div()
                         .text_xl()
@@ -980,12 +983,16 @@ pub fn render_model_eval_section(
                         .text_color(palette.text_main)
                         .child("모델 평가"),
                 )
-                .child(
-                    div()
-                        .text_size(text_secondary_size())
-                        .text_color(palette.text_muted)
-                        .child("실운영 티켓·리뷰 기록 비교와 골든셋 멀티 모델 벤치마크를 한곳에서 확인해요."),
-                ),
+                .child(pill_badge(
+                    if st.mode == ModelEvalMode::Live {
+                        "실운영 기록"
+                    } else {
+                        "골든셋 벤치마크"
+                    },
+                    PillTone::Neutral,
+                    palette,
+                    None,
+                )),
         )
         .child(segmented_control(
             "model-eval-mode-seg",
@@ -1157,7 +1164,7 @@ fn render_live_section(
         hint: format!("n<{threshold}"),
         expanded: low_sample_expanded,
         empty_notice: Some(format!(
-            "표본이 충분한 모델(n≥{threshold})이 없어 표본 적은 모델을 기본으로 표시하고 있어요."
+            "충분한 표본 없음 (n≥{threshold}) · 저표본 기본 표시"
         )),
         select_all_label: if sufficient_only {
             "충분한 표본 선택"
@@ -1169,7 +1176,7 @@ fn render_live_section(
 
     col = col.child(render_model_selector(
         "비교할 모델 선택",
-        "(tool, model, effort) 조합을 켜고 끄면 아래 카드·그래프·비교표가 즉시 갱신돼요.",
+        "",
         &sufficient_chips,
         collapsed_section,
         &effective_selected,
@@ -1368,10 +1375,8 @@ fn render_benchmark_section(
         .and_then(|c| c.agy_neon_reason.as_deref())
         .filter(|s| !s.trim().is_empty())
     {
-        Some(reason) => format!(
-            "실운영 기록이 없는 카탈로그 모델(codex/claude/agy)도 벤치마크 후보로 선택할 수 있어요. (Antigravity 참고: {reason})"
-        ),
-        None => "실운영 기록이 없는 카탈로그 모델(codex/claude/agy)도 벤치마크 후보로 선택할 수 있어요.".to_string(),
+        Some(reason) => format!("Antigravity: {reason}"),
+        None => String::new(),
     };
 
     let refresh_btn = Button::new("model-eval-catalog-refresh")
@@ -1838,12 +1843,14 @@ fn render_model_selector(
                             None,
                         )),
                 )
-                .child(
-                    div()
-                        .text_size(text_badge_size())
-                        .text_color(palette.text_muted)
-                        .child(description.to_string()),
-                ),
+                .when(!description.trim().is_empty(), |col| {
+                    col.child(
+                        div()
+                            .text_size(text_badge_size())
+                            .text_color(palette.text_muted)
+                            .child(description.to_string()),
+                    )
+                }),
         )
         .child(
             h_flex()
@@ -2226,6 +2233,7 @@ fn render_charts_section(
         .gap_3()
         .child(render_radar_card(axes, series, hovered_key, palette, cx))
         .child(render_scatter_card(
+            axes,
             series,
             formula,
             bubble_sizing,
@@ -2567,7 +2575,165 @@ fn render_radar_card(
         .into_any_element()
 }
 
+fn weight_bar_segment_color(idx: usize, palette: &TpPalette) -> Hsla {
+    match idx % 6 {
+        0 => palette.primary_scale.s600,
+        1 => palette.success.s600,
+        2 => palette.info.s600,
+        3 => palette.warning.s500,
+        4 => palette.secondary_scale.s600,
+        _ => palette.grey.s500,
+    }
+}
+
+fn axis_weight_tooltip(key: &str, label: &str, pct: i64) -> String {
+    let desc = match key {
+        "accuracy" => "전체 케이스 중 기대 판정과 일치한 비율",
+        "recall" => "결함/수정 필요 케이스를 놓치지 않고 잡아낸 비율",
+        "specificity" => "정상(승인) 케이스를 오탐 없이 통과시킨 비율 (1 - FP율)",
+        "format" => "출력 스키마·형식 규칙을 준수한 비율",
+        _ => return format!("{label} {pct}%"),
+    };
+    format!("{label} {pct}% — {desc}")
+}
+
+fn render_score_weight_bar(
+    axes: &[ModelEvalAxis],
+    formula: &str,
+    palette: &TpPalette,
+) -> AnyElement {
+    let weighted: Vec<&ModelEvalAxis> = axes.iter().filter(|a| a.weight > 0.0).collect();
+    let total_weight: f64 = weighted.iter().map(|a| a.weight).sum();
+    let formula_tip = SharedString::from(if formula.trim().is_empty() {
+        "가중 정규화 평균(0~100)".to_string()
+    } else {
+        formula.to_string()
+    });
+
+    if weighted.is_empty() || total_weight <= 0.0 {
+        return h_flex()
+            .items_center()
+            .gap_1p5()
+            .text_size(rems(0.7))
+            .text_color(palette.text_muted)
+            .child(
+                div()
+                    .font_semibold()
+                    .text_color(palette.text_main)
+                    .child("종합 점수 가중치"),
+            )
+            .child(
+                div()
+                    .id("eval-formula-help-only")
+                    .size(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(palette.grey.s100)
+                    .text_size(rems(0.6875))
+                    .font_semibold()
+                    .text_color(palette.text_muted)
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| Tooltip::new(formula_tip.clone()).build(window, cx))
+                    .child("?"),
+            )
+            .into_any_element();
+    }
+
+    let mut bar = h_flex()
+        .w_full()
+        .h(px(10.0))
+        .rounded_full()
+        .bg(palette.grey.s200)
+        .overflow_hidden();
+
+    let mut legend = h_flex().w_full().flex_wrap().items_center().gap_x_3().gap_y_1();
+
+    for (idx, axis) in weighted.iter().enumerate() {
+        let ratio = (axis.weight / total_weight).clamp(0.0, 1.0) as f32;
+        let pct = (ratio * 100.0).round() as i64;
+        let color = weight_bar_segment_color(idx, palette);
+        let tip = SharedString::from(axis_weight_tooltip(&axis.key, &axis.label, pct));
+        let tip_legend = tip.clone();
+
+        bar = bar.child(
+            div()
+                .id(("eval-weight-seg", idx))
+                .h_full()
+                .flex_grow(ratio.max(0.01))
+                .bg(color)
+                .cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+        );
+
+        legend = legend.child(
+            h_flex()
+                .id(("eval-weight-leg", idx))
+                .items_center()
+                .gap_1()
+                .text_size(rems(0.6875))
+                .text_color(palette.text_muted)
+                .cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(tip_legend.clone()).build(window, cx))
+                .child(div().size(px(7.0)).rounded_full().bg(color))
+                .child(axis.label.clone())
+                .child(
+                    div()
+                        .font_semibold()
+                        .text_color(palette.text_main)
+                        .child(format!("{pct}%")),
+                ),
+        );
+    }
+
+    v_flex()
+        .w_full()
+        .gap_1p5()
+        .rounded_lg()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.grey.s50)
+        .px_3()
+        .py_2p5()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(rems(0.7))
+                        .font_semibold()
+                        .text_color(palette.text_main)
+                        .child("종합 점수 가중치"),
+                )
+                .child(
+                    div()
+                        .id("eval-formula-help")
+                        .size(px(16.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(palette.grey.s100)
+                        .text_size(rems(0.6875))
+                        .font_semibold()
+                        .text_color(palette.text_muted)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.grey.s200).text_color(palette.text_main))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(formula_tip.clone()).build(window, cx)
+                        })
+                        .child("?"),
+                ),
+        )
+        .child(bar)
+        .child(legend)
+        .into_any_element()
+}
+
 fn render_scatter_card(
+    axes: &[ModelEvalAxis],
     series: &[ChartSeries],
     formula: &str,
     bubble_sizing: bool,
@@ -2881,12 +3047,6 @@ fn render_scatter_card(
         Some((n.label.clone(), tail, n.color))
     });
 
-    let formula_text = if formula.trim().is_empty() {
-        "가중 정규화 평균(0~100)"
-    } else {
-        formula
-    };
-
     v_flex()
         .w(rems(28.0))
         .flex_grow(1.2)
@@ -2936,18 +3096,7 @@ fn render_scatter_card(
                     .child(div().text_color(palette.text_muted).child(detail)),
             )
         })
-        .child(
-            div()
-                .rounded_lg()
-                .border_1()
-                .border_color(palette.border)
-                .bg(palette.grey.s50)
-                .px_3()
-                .py_2()
-                .text_size(rems(0.7))
-                .text_color(palette.text_muted)
-                .child(format!("종합 점수 산식: {formula_text}")),
-        )
+        .child(render_score_weight_bar(axes, formula, palette))
         .child(render_chart_legend(
             series,
             hovered_key,
