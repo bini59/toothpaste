@@ -16,7 +16,7 @@ import type {
   ModelEvalMode,
   ModelEvalRole,
 } from "../types";
-import { Button, Card, SegmentedControl, type SegmentedOption } from "../ui";
+import { Badge, Button, Card, SegmentedControl, type SegmentedOption } from "../ui";
 import { BenchmarkControlPanel, CaseComparisonTable } from "./modelEval/BenchmarkPanel";
 import { DetailMetricsTable, type DetailTableColumn } from "./modelEval/DetailMetricsTable";
 import {
@@ -67,11 +67,9 @@ export function ModelEval() {
   return (
     <div className="mx-auto max-w-7xl space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
+        <div className="flex flex-wrap items-center gap-2">
           <h1 className="text-xl font-bold text-text-main sm:text-2xl">모델 평가</h1>
-          <p className="mt-0.5 text-xs text-text-muted">
-            실운영 티켓·리뷰 기록 비교와 골든셋 멀티 모델 벤치마크를 한곳에서 확인해요.
-          </p>
+          <Badge status="draft">{mode === "live" ? "실운영 기록" : "골든셋 벤치마크"}</Badge>
         </div>
         <SegmentedControl
           aria-label="모델 평가 모드"
@@ -441,14 +439,13 @@ function LiveEvalSection({
         <>
           <ModelSelector
             title="비교할 모델 선택"
-            description="(tool, model, effort) 조합을 켜고 끄면 카드·그래프·표의 상대 점수와 순위가 즉시 재계산돼요."
             options={sufficientChipOptions}
             collapsedOptions={lowSampleChipOptions}
             collapsedSectionLabel="표본 적은 모델"
             collapsedSectionHint={`n<${lowSampleThreshold}`}
             collapsedExpanded={lowSampleExpanded}
             onToggleCollapsed={() => setLowSampleExpandedOverride(!lowSampleExpanded)}
-            collapsedEmptyNotice={`표본이 충분한 모델(n≥${lowSampleThreshold})이 없어 표본 적은 모델을 기본으로 표시하고 있어요.`}
+            collapsedEmptyNotice={`충분한 표본 없음 (n≥${lowSampleThreshold}) · 저표본 기본 표시`}
             selectAllLabel={selectAllTarget.sufficientOnly ? "충분한 표본 선택" : "전체 선택"}
             selectAllDisabled={isSelectAllDisabled}
             selectedKeys={effectiveSelected}
@@ -471,7 +468,6 @@ function LiveEvalSection({
 
           <DetailMetricsTable
             title="모델별 상세 지표표"
-            subtitle="열 헤더를 눌러 정렬할 수 있어요. 표본 수가 부족한 모델은 경고 아이콘으로 표시돼요."
             rows={tableRows}
             columns={tableColumns}
             defaultSortId="score"
@@ -842,11 +838,7 @@ function BenchmarkEvalSection() {
     <div className="space-y-4">
       <ModelSelector
         title="후보 모델 선택 (실행 · 비교)"
-        description={
-          catalog?.agy_neon_reason
-            ? `실운영 기록이 없는 카탈로그 모델(codex/claude/agy)도 벤치마크 후보로 선택할 수 있어요. (Antigravity 참고: ${catalog.agy_neon_reason})`
-            : "실운영 기록이 없는 카탈로그 모델(codex/claude/agy)도 벤치마크 후보로 선택할 수 있어요."
-        }
+        description={catalog?.agy_neon_reason ? `Antigravity: ${catalog.agy_neon_reason}` : undefined}
         options={chipOptions}
         selectedKeys={effectiveSelectedKeys}
         colorIndexByKey={colorIndexByKey}
@@ -930,7 +922,6 @@ function BenchmarkEvalSection() {
 
           <DetailMetricsTable
             title="후보 모델별 벤치마크 상세 지표"
-            subtitle="열 헤더를 눌러 정렬할 수 있어요. 정확도·재현율·오탐률·효율을 비교해 보세요."
             rows={tableRows}
             columns={tableColumns}
             defaultSortId="score"

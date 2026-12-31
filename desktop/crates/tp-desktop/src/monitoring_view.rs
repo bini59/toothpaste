@@ -8,6 +8,7 @@ use crate::ui::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -283,69 +284,111 @@ pub fn render_monitoring_view(
         .into_any_element()
 }
 
+fn help_tip_icon(id: impl Into<String>, tip: &'static str, palette: &TpPalette) -> AnyElement {
+    let tip_text = SharedString::from(tip);
+    div()
+        .id(SharedString::from(id.into()))
+        .size(px(16.0))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(palette.grey.s100)
+        .text_size(rems(0.6875))
+        .font_semibold()
+        .text_color(palette.text_muted)
+        .cursor_pointer()
+        .hover(|s| s.bg(palette.grey.s200).text_color(palette.text_main))
+        .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
+        .child("?")
+        .into_any_element()
+}
+
+fn low_sample_badge(id: impl Into<String>, n: i64, palette: &TpPalette) -> AnyElement {
+    let tip = SharedString::from(format!("표본 부족 (n={n}, 10개 미만)"));
+    div()
+        .id(SharedString::from(id.into()))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(palette.grey.s100)
+        .px_1p5()
+        .py(px(1.0))
+        .text_size(rems(0.625))
+        .font_semibold()
+        .text_color(palette.text_muted)
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .child("n<10")
+        .into_any_element()
+}
+
 // ------------------------------------------------------------ Hub
 
 fn render_monitoring_hub(palette: &TpPalette, cx: &mut Context<DesktopShell>) -> AnyElement {
-    let items: &[(MonitoringSection, IconName, &str, &str)] = &[
+    let items: &[(MonitoringSection, IconName, &str, &[&str])] = &[
         (
             MonitoringSection::Metrics,
             IconName::LayoutDashboard,
             "지표",
-            "무개입 도달률, 티켓당 토큰, 작업·리뷰 시간, CI/CD, 채팅 압축 추이와 시점 비교",
+            &["도달률", "토큰", "작업 시간", "CI/CD"],
         ),
         (
             MonitoringSection::ModelEval,
             IconName::Bot,
             "모델 평가",
-            "실운영 티켓·리뷰 모델 비교와 골든셋 멀티 모델 벤치마크 실행 및 케이스 비교",
+            &["실운영 비교", "벤치마크", "케이스"],
         ),
         (
             MonitoringSection::Dispatch,
             IconName::Info,
             "배차 담당",
-            "티켓 배정·작업 시작·재작업·시간 초과 이벤트 및 배차 자동화 스냅샷",
+            &["배정", "재작업", "시간 초과"],
         ),
         (
             MonitoringSection::Reviews,
             IconName::CircleCheck,
             "리뷰어",
-            "PR AI 리뷰 목록, 판정 배지(괜찮음·수정 필요·막힘), 전체 리뷰 본문 열람",
+            &["AI 리뷰", "판정 배지", "PR"],
         ),
         (
             MonitoringSection::Deploy,
             IconName::ArrowUp,
             "배포 담당",
-            "staging 머지 승인·배포·릴리스·diff 이벤트 및 배포 자동화 스냅샷",
+            &["승인", "머지", "릴리스"],
         ),
         (
             MonitoringSection::Cleanup,
             IconName::Info,
             "청소부",
-            "워크트리·브랜치 정리 이벤트 및 청소부 자동화 스냅샷",
+            &["워크트리", "브랜치 정리"],
         ),
         (
             MonitoringSection::Log,
             IconName::Info,
             "전체 로그",
-            "실시간 이벤트 로그 필터링·검색 및 tp tick 자동화 스냅샷",
+            &["이벤트 검색", "tp tick"],
         ),
         (
             MonitoringSection::SystemJobs,
             IconName::Settings2,
             "시스템 자동화",
-            "launchd, cron, Codex 앱 자동화 상태와 실행 로그 열람",
+            &["launchd", "cron", "실행 로그"],
         ),
         (
             MonitoringSection::SettingsHistory,
             IconName::Settings,
             "설정 이력",
-            "전역·저장소·프로젝트 설정 변경 내역과 이전 → 새 값 비교",
+            &["변경 내역", "diff 비교"],
         ),
     ];
 
     let mut grid = h_flex().w_full().flex_wrap().gap_3();
-    for (sec, icon, title, desc) in items {
+    for (sec, icon, title, tags) in items {
         let target = *sec;
+        let mut badge_row = h_flex().w_full().flex_wrap().gap_1();
+        for tag in *tags {
+            badge_row = badge_row.child(pill_badge(*tag, PillTone::Neutral, palette, None));
+        }
         grid = grid.child(
             div()
                 .id(("mon-hub-card", target as usize))
@@ -391,12 +434,7 @@ fn render_monitoring_hub(palette: &TpPalette, cx: &mut Context<DesktopShell>) ->
                                         .text_color(palette.text_muted),
                                 ),
                         )
-                        .child(
-                            div()
-                                .text_size(text_secondary_size())
-                                .text_color(palette.text_muted)
-                                .child(*desc),
-                        ),
+                        .child(badge_row),
                 ),
         );
     }
@@ -405,21 +443,11 @@ fn render_monitoring_hub(palette: &TpPalette, cx: &mut Context<DesktopShell>) ->
         .w_full()
         .gap_4()
         .child(
-            v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xl()
-                        .font_bold()
-                        .text_color(palette.text_main)
-                        .child("모니터링"),
-                )
-                .child(
-                    div()
-                        .text_size(text_secondary_size())
-                        .text_color(palette.text_muted)
-                        .child("파이프라인 지표, AI 리뷰, 이벤트 로그, 시스템 자동화, 설정 변경 이력을 확인해요."),
-                ),
+            div()
+                .text_xl()
+                .font_bold()
+                .text_color(palette.text_main)
+                .child("모니터링"),
         )
         .child(grid)
         .into_any_element()
@@ -549,55 +577,63 @@ fn render_metrics_section(
     root.into_any_element()
 }
 
-/// Metrics calculation method guide matching `web/src/views/metrics/Method.tsx`.
+/// Concise KPI definitions shown on card `?` hover tooltips.
+fn overview_kpi_help(idx: usize) -> &'static str {
+    match idx {
+        0 => "첫 프로덕션 확인 전 BLOCKED·답장·override·수동 수정 요청이 없던 티켓 비율입니다.",
+        1 => "작업·수정·충돌 해결·리뷰 세션의 신규 토큰(입력+캐시 쓰기+출력) 합계 평균입니다. 캐시 읽기는 별도 집계합니다.",
+        2 => "대기 시간을 뺀 작업·수정·충돌 해결 에이전트 실행 시간입니다(티켓당 합계 / 실행 1회).",
+        3 => "PR별 AI 리뷰 실행 시간입니다. 여러 PR을 본 리뷰는 시작~종료 구간으로 배분합니다.",
+        _ => "에이전트 실행을 뺀 파이프라인 전이 대기시간 합계입니다.",
+    }
+}
+
+/// Concise metrics calculation reference (details open via "계산 방법" button).
 const METRICS_METHOD_PARAGRAPHS: &[(&str, &str)] = &[
+    ("집계 단위", "UTC 일 단위 · 최근 30일(7일·14일·30일 차트)"),
     (
-        "집계 단위",
-        "지표는 UTC 00:00 ~ 다음날 00:00 기준 일 단위로 최근 30일(7일·14일·30일 차트)을 집계해요.",
-    ),
-    (
-        "코호트 · 무개입 기준",
-        "티켓은 PR의 첫 프로덕션 확인 시각(prs.prod_at)에 한 번 셉니다. 그 시각까지 BLOCKED로 제출한 ws-set --status todo(과거에는 수신함과 작업 상태), 오너 답장·재개(reply, unblock), 리뷰·검사 override(review_override, check_override), 수동 수정 요청(review-save --verdict changes)이 없으면 무개입으로 집계합니다.",
+        "무개입 도달률",
+        "첫 프로덕션 확인(prs.prod_at) 전 BLOCKED·답장·override·수동 수정 요청이 없던 티켓 비율",
     ),
     (
         "티켓당 토큰",
-        "첫 프로덕션 확인까지 tp가 시작한 작업·수정·충돌 해결·리뷰 세션에서 새로 처리한 토큰, 곧 입력·캐시 쓰기·출력 토큰을 더한 값입니다(캐시 제외). 에이전트는 API 호출마다 지난 대화 전체를 캐시에서 다시 읽기 때문에 캐시 읽기가 전체의 96~98%를 차지하고, 이를 더하면 실제로 일한 양보다 20~40배 크게 보입니다. 그래서 캐시 읽기 토큰은 별도 지표로 보여 줍니다. Codex의 새 입력은 입력에, Claude의 새 입력은 대부분 캐시 쓰기에 들어가므로 Codex·Claude·Antigravity 모두 같은 식으로 셉니다. 토큰을 나눠 저장하기 전에 집계했고 세션 파일이 남아 있지 않은 실행은 합계만 있어 두 토큰 지표에서 빠집니다. Codex·Claude·Antigravity 모두 남아 있는 하위 에이전트 transcript(또는 자식 rollout)의 토큰과 도구 호출을 합산합니다. 읽을 수 있는 사용량이 있는 티켓으로 평균을 내고, 실행 기록 범위를 함께 표시합니다. 여러 티켓을 처리한 리뷰는 PR별 시작 또는 리뷰 저장 시각으로 사용량을 배분합니다.",
+        "입력+캐시 쓰기+출력 합계 평균(캐시 읽기 별도 집계, 하위 에이전트 포함)",
     ),
     (
         "실행 · 검증 토큰",
-        "실행 토큰은 작업 세션(첫 작업, 재작업, 충돌 해결, 막힘 해소 후 재개)의 합, 검증 토큰은 티켓별로 나눈 AI 리뷰 토큰의 합이며, 티켓당 토큰처럼 캐시 읽기는 뺍니다. 구간 막대는 그 구간에 프로덕션에 도달한 티켓의 합계, 검증 비율은 검증 ÷ (실행 + 검증)입니다. 연결된 실행과 리뷰의 사용량을 모두 읽을 수 있는 티켓만 넣고 그 티켓 수로 나누며, 한 단계라도 읽을 수 없는 티켓은 0으로 세지 않고 빼서 표본이 그 구간 티켓보다 적으면 부분 집계로 표시합니다. 계획 단계, 자동화, 채팅 토큰은 포함하지 않습니다.",
+        "작업 세션 합 ÷ 리뷰 세션 합. 일부 단계가 누락된 티켓은 제외하고 부분 집계로 표시",
     ),
     (
-        "실질 작업 시간",
-        "대기(리뷰 대기, 승인, 배포, 마일스톤 완료 대기)를 뺀 에이전트 실행 시간입니다. 티켓당 작업 시간은 첫 프로덕션 확인 전에 시작한 작업·수정·충돌 해결 실행의 시작부터 종료까지를 더한 분이고, 작업 실행 한 번 시간은 그 실행 각각의 길이입니다. 여러 PR을 본 리뷰 실행은 PR별 리뷰 시작(과거 실행은 리뷰 저장 시각)부터 다음 리뷰 시작 또는 실행 종료까지를 그 티켓 몫으로 나눕니다. 기록된 첫 리뷰 시작 전의 준비 시간은 토큰과 달리 어느 티켓의 리뷰 시간에도 넣지 않습니다. 티켓을 프로덕션 확인 구간에 한 번 세고 평균, p50, p75, p99(가까운 두 순위 사이 선형 보간)를 표시합니다. 티켓 값은 그 티켓의 첫 작업 실행 도구, 실행 값은 각 실행의 도구로 Codex·Claude·Antigravity를 나눕니다.",
+        "실질 작업 · 리뷰 시간",
+        "대기 시간을 뺀 에이전트 실행 시간(평균·p50·p75·p99)",
     ),
     (
         "리뷰 · 수정 · 소요 시간",
-        "첫 AI 리뷰 승인율은 그 구간에 처음 AI 리뷰를 받은 PR 기준입니다. 평균 수정 라운드는 그 구간에 리뷰·검사 또는 수정 실행 기록이 있는 PR당 실제로 다시 보낸 라운드 수입니다. 소요 시간은 머지 또는 프로덕션 확인이 일어난 구간의 중앙값이며 PR 머지 대상별로 표시합니다.",
+        "첫 AI 리뷰 승인율, PR당 수정 라운드, 머지·배포 중앙 소요 시간",
     ),
     (
         "도구 호출 · 반복 패턴",
-        "도구 호출과 반복 패턴은 읽을 수 있는 실행의 종료 구간에 집계합니다. 한 도구 호출에서 tp screenshot --help 또는 tp guide, dev 서버 직접 실행·재시작, sleep·for … in $(seq …)·until을 각각 최대 한 번 셉니다. 오류는 기간 안의 같은 메시지를 하나로 묶고, 충돌 수정 실행도 집계합니다.",
+        "실행 종료 기준 호출 수, 중복 오류 병합, 충돌 수정 실행 집계",
     ),
     (
-        "하위 에이전트 요청 · 토큰",
-        "하위 에이전트 요청은 세 벤더의 호출 도구를 대소문자·네임스페이스 정규화 후 집계합니다: Claude Agent·Task, Codex spawn_agent, Antigravity invoke_subagent. 실행당 요청 횟수와 사용 실행 비율(1회 이상 요청한 실행 비율)은 읽을 수 있는 실행의 종료 구간에 집계합니다. 티켓당 요청 횟수와 사용 티켓 비율(1회 이상 요청한 티켓 비율)은 첫 프로덕션 확인 전에 시작한 작업 실행의 요청 횟수를 티켓마다 더해 프로덕션 확인 구간에 셉니다. 하위 에이전트 토큰 사용률은 종료 구간 기준으로 전체 토큰과 하위 에이전트 토큰을 모두 읽을 수 있는 실행에서 하위 에이전트 총 토큰 합 ÷ 전체 총 토큰 합으로 계산하며(입력·캐시 읽기·캐시 쓰기·출력 모두 포함), 하위 호출이 없는 실행은 0으로 포함합니다.",
+        "하위 에이전트",
+        "Agent·Task / spawn_agent / invoke_subagent 요청 수 및 토큰 사용률",
     ),
     (
-        "비프롬프트 시스템 대기시간",
-        "에이전트 프롬프트 실행을 뺀 파이프라인 전이 대기시간(초 단위 집계, 화면은 초·분·시간 표시)입니다. ① 큐/배정 → 작업 착수(first_seen/assign/queued → dispatch), ② 작업 완료 → 체크·AI 리뷰 시작(ws-set --status in-review/종료 → 첫 검사·리뷰 시작), ③ 리뷰(changes) → 재작업 착수(reviews.created_at → rework_at, 재작업 상한 제외), ④ 승인 요청 → staging 머지(approve → merge, 실패한 승인 제외), ⑤ 배포 요청 → 머지/프로덕션 반영(releases.requested_at/started_at → finished_at/merged_at)의 5개 구간과, 프로덕션 도달 티켓별 합계를 평균·p50·p75·p99로 집계합니다. 추이·시점 비교의 구간별 전이는 전이가 끝난 구간에 세며 배포 대기는 전체 값으로만 집계합니다. 개요의 Stacked Area 차트는 프로덕션 확인 구간(cohort) 기준으로 각 티켓이 겪은 5개 구간의 대기시간을 구간별로 합산하되(해당 전이가 없던 티켓은 0초로 포함, 배포 → 반영도 ticket_deploys로 도구별 cohort에 포함), 5개 구간 기여 평균의 합이 티켓당 대기 합계 평균과 정확히 일치하도록 집계합니다. 비교 보기에서는 도구별 티켓당 대기 합계 평균 선 차트를 표시합니다.",
+        "비프롬프트 시스템 대기",
+        "①큐→착수 ②완료→리뷰 ③수정→재작업 ④승인→머지 ⑤배포→반영 5개 구간 합계",
     ),
     (
         "CI / CD 시간",
-        "tick이 10분마다 받아 온 GitHub Actions 실행의 시작(run_started_at)부터 종료까지의 실행 시간과 생성(created_at)부터 시작까지의 대기열 시간(첫 시도 run_attempt = 1만 집계, 재실행 제외)을 함께 계산하며, 건너뜀·취소된 실행은 제외합니다. 티켓당 CI는 티켓 PR(레포·PR 번호)과 티켓 작업 브랜치의 실행(실패·재실행 포함)을 더해 첫 프로덕션 확인 구간에 세고, 티켓의 첫 작업 실행 도구로 Codex / Claude / Antigravity 값도 냅니다. 릴리스 PR당 CD는 배포 설정의 staging·프로덕션 브랜치로 가는 티켓 외 PR과 머지 뒤 워크플로(그 커밋을 머지 커밋으로 대상 브랜치에 머지된 PR)를 PR마다 더해 마지막 실행이 끝난 구간에 셉니다. 릴리스 PR이 없는 직접 푸시·수동 실행은 워크플로 통계에만 넣습니다. 재실행은 GitHub가 허용하는 30일 안의 것을 모두 받습니다. 과거에 수집돼 created_at이 없는 실행은 대기열 집계에서 빠집니다. GitHub를 연결하지 않았거나 모든 레포의 API 호출이 실패하면 이 값만 비우고, 일부 레포만 실패하면 그 레포 이름을 표시합니다.",
+        "GitHub Actions 실행·대기열 시간(run_attempt=1, 취소·건너뜀 제외)",
     ),
     (
         "ws-set 누락",
-        "ws-set 누락은 직접 추적한 작업 실행과 과거 종료·시간 초과 이벤트에서 확인한 건수를 더합니다. 확인할 수 있는 기록이 없는 기간은 비워 두며, 직접 추적한 실행 수를 전체 작업 실행 수와 함께 표시합니다.",
+        "직접 추적 실행 + 과거 종료·시간 초과 이벤트 누락 합산",
     ),
     (
-        "도구별 집계 기준",
-        "Codex·Claude·Antigravity 보기에서 티켓·PR 지표(도달률, 티켓당 토큰, 실행/검증 토큰, 티켓당 하위 에이전트 요청·사용 비율, 리뷰, 소요 시간)는 티켓의 첫 작업 실행(시작 시각이 기록된 실행 중 가장 먼저 시작한 실행)의 도구로, 실행 지표(도구 호출, 반복 패턴, 실행당 하위 에이전트 요청·사용 비율, 하위 에이전트 토큰 사용률, 직접 추적한 ws-set 누락)는 각 실행의 도구로 나눕니다. 고유 오류와 충돌 수정은 실행과 연결되지 않는 이벤트라 도구별로 나누지 않고 전체 값만 표시합니다. 첫 작업 실행의 도구를 알 수 없는 티켓, 실행과 연결되지 않는 과거 종료·시간 초과 이벤트, Codex·Claude·Antigravity가 아닌 티켓·실행은 전체에만 들어갑니다.",
+        "도구별 기준",
+        "티켓·PR 지표는 첫 작업 실행 도구, 실행 지표는 각 실행 도구 기준",
     ),
 ];
 
@@ -845,6 +881,11 @@ fn render_metrics_overview(
                             .text_color(palette.text_main)
                             .child(spec.label),
                     )
+                    .child(help_tip_icon(
+                        format!("metrics-kpi-help-{idx}"),
+                        overview_kpi_help(idx),
+                        palette,
+                    ))
                     .when_some(single_delta, |row, d| {
                         row.child(pill_badge(d.text, delta_tone_to_pill(d.tone), palette, None))
                     }),
@@ -1133,11 +1174,21 @@ fn render_metrics_overview(
             .p_4()
             .gap_3()
             .child(
-                div()
-                    .text_sm()
-                    .font_bold()
-                    .text_color(palette.text_main)
-                    .child("비프롬프트 시스템 대기시간 · 평균"),
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_bold()
+                            .text_color(palette.text_main)
+                            .child("비프롬프트 시스템 대기시간 · 평균"),
+                    )
+                    .child(help_tip_icon(
+                        "metrics-wait-help-multi",
+                        overview_kpi_help(4),
+                        palette,
+                    )),
             )
             .child(tool_row)
             .child(render_grouped_bar_chart(
@@ -1183,6 +1234,11 @@ fn render_metrics_overview(
                                     .text_color(palette.text_main)
                                     .child("비프롬프트 시스템 대기시간 · 평균"),
                             )
+                            .child(help_tip_icon(
+                                "metrics-wait-help-single",
+                                overview_kpi_help(4),
+                                palette,
+                            ))
                             .when_some(wait_delta, |r, d| {
                                 r.child(pill_badge(
                                     d.text,
@@ -1606,14 +1662,18 @@ fn render_metrics_comparison(
                 .p_3()
                 .gap_1()
                 .child(
-                    div()
-                        .text_sm()
-                        .font_bold()
-                        .text_color(palette.text_main)
-                        .child(if cmp.complete {
-                            "이후"
-                        } else {
-                            "이후 · 관측 중"
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_bold()
+                                .text_color(palette.text_main)
+                                .child("이후"),
+                        )
+                        .when(!cmp.complete, |r| {
+                            r.child(pill_badge("관측 중", PillTone::Info, palette, None))
                         }),
                 )
                 .child(
@@ -1746,6 +1806,8 @@ fn render_metrics_comparison(
             } else {
                 spec.label.to_string()
             };
+            let before_low = before_n < 10 && spec.unit != MetricsUnit::Count;
+            let after_low = after_n < 10 && spec.unit != MetricsUnit::Count;
             rows = rows.child(
                 h_flex()
                     .w_full()
@@ -1761,14 +1823,26 @@ fn render_metrics_comparison(
                             .w(rems(10.0))
                             .items_end()
                             .child(
-                                div()
-                                    .font_semibold()
-                                    .text_color(if before_n < 10 && spec.unit != MetricsUnit::Count {
-                                        palette.text_muted
-                                    } else {
-                                        palette.text_main
-                                    })
-                                    .child(format_metric_value(before_v, spec.unit, false)),
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .text_color(if before_low {
+                                                palette.text_muted
+                                            } else {
+                                                palette.text_main
+                                            })
+                                            .child(format_metric_value(before_v, spec.unit, false)),
+                                    )
+                                    .when(before_low, |r| {
+                                        r.child(low_sample_badge(
+                                            format!("cmp-low-b-{}", s.key),
+                                            before_n,
+                                            palette,
+                                        ))
+                                    }),
                             )
                             .child(
                                 div()
@@ -1782,14 +1856,26 @@ fn render_metrics_comparison(
                             .w(rems(10.0))
                             .items_end()
                             .child(
-                                div()
-                                    .font_semibold()
-                                    .text_color(if after_n < 10 && spec.unit != MetricsUnit::Count {
-                                        palette.text_muted
-                                    } else {
-                                        palette.text_main
-                                    })
-                                    .child(format_metric_value(after_v, spec.unit, false)),
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .text_color(if after_low {
+                                                palette.text_muted
+                                            } else {
+                                                palette.text_main
+                                            })
+                                            .child(format_metric_value(after_v, spec.unit, false)),
+                                    )
+                                    .when(after_low, |r| {
+                                        r.child(low_sample_badge(
+                                            format!("cmp-low-a-{}", s.key),
+                                            after_n,
+                                            palette,
+                                        ))
+                                    }),
                             )
                             .child(
                                 div()

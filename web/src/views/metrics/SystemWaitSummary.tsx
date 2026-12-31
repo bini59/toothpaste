@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { Badge, Button, Card, cn } from "../../ui";
+import { Badge, Button, Card, HelpTip, cn } from "../../ui";
 import { MetricChart } from "./MetricChart";
 import {
   day, display, markerLabel, periodDelta, sample, seriesFor, spreadLine, waitMetrics, waitOverviewChartFor, waitOverviewPoints,
@@ -46,6 +46,10 @@ export function SystemWaitSummary({
             <h2 className="text-sm font-bold text-text-main">
               비프롬프트 시스템 대기시간<span className="font-normal text-text-muted"> · 평균</span>
             </h2>
+            <HelpTip
+              label="비프롬프트 시스템 대기시간 정의"
+              content="에이전트 실행을 뺀 5개 파이프라인 전이(큐→착수, 완료→리뷰, 수정→재작업, 승인→머지, 배포→반영)의 티켓별 대기 합계 평균입니다."
+            />
             {singleDelta && <WaitDeltaBadge delta={singleDelta} />}
           </div>
           {firstWaitMetric && (
