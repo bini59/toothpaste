@@ -10,7 +10,9 @@ import {
   formatDateTime,
   formatRecurrenceChange,
   formatRecurrenceRate,
+  formatRecurrenceSource,
   formatTarget,
+  recurrenceTicketKey,
   summarizeRecurrence,
 } from "./format";
 
@@ -42,13 +44,13 @@ export function GardenerRecurrence({
       <div>
         <h2 className="text-base font-bold text-text-main sm:text-lg">재발률 추적</h2>
         <p className="text-xs text-text-muted">
-          승인 후 완료된 정원사 티켓 기준으로 완료 전후 {windowDays}일간 같은 유형(<code className="font-mono">category</code>)의 <code className="font-mono">review_findings</code> 재발 추이를 집계해요.
+          완료된 정원사 티켓(제안 승인·자동 발행) 기준으로 완료 전후 {windowDays}일간 같은 유형(<code className="font-mono">category</code>)의 <code className="font-mono">review_findings</code> 재발 추이를 집계해요.
         </p>
       </div>
 
       {tickets.length === 0 ? (
         <Card className="p-6 text-center text-sm text-text-muted">
-          아직 완료된 승인 정원사 티켓이 없어 전후 재발 비교를 계산할 수 없어요.
+          아직 완료된 정원사 티켓이 없어 전후 재발 비교를 계산할 수 없어요.
         </Card>
       ) : (
         <div className="space-y-3">
@@ -118,8 +120,10 @@ export function GardenerRecurrence({
               const catLabel = FINDING_CATEGORY_LABELS[item.category] ?? item.category;
               const target = formatTarget(item.path, item.symbol);
               const statusInfo = RECURRENCE_STATUS_INFO[item.status] ?? RECURRENCE_STATUS_INFO.observing;
+              const fallbackLabel = item.proposal_id !== null ? `#${item.proposal_id}` : "-";
+              const primaryLabel = item.ticket_key || item.ticket_gid || fallbackLabel;
               return (
-                <tr key={item.proposal_id}>
+                <tr key={recurrenceTicketKey(item)}>
                   <td className="space-y-1 text-xs">
                     <div className="flex flex-wrap items-center gap-1.5">
                       {item.ticket_url ? (
@@ -129,15 +133,17 @@ export function GardenerRecurrence({
                           rel="noreferrer"
                           className="inline-flex items-center gap-1 font-mono font-semibold text-primary hover:underline"
                         >
-                          {item.ticket_key || `#${item.proposal_id}`}
+                          {primaryLabel}
                           <ExternalLink className="h-3 w-3" aria-hidden />
                         </a>
                       ) : (
                         <span className="font-mono font-semibold text-text-main">
-                          {item.ticket_key || item.ticket_gid || `#${item.proposal_id}`}
+                          {primaryLabel}
                         </span>
                       )}
-                      <span className="font-mono text-text-muted">제안 #{item.proposal_id}</span>
+                      <span className="font-mono text-text-muted">
+                        {formatRecurrenceSource(item.proposal_id)}
+                      </span>
                     </div>
                     <div className="font-medium text-text-main">{item.title}</div>
                     <a href={gardenerHref(item.repo)} className="font-mono text-primary hover:underline">

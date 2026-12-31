@@ -315,7 +315,9 @@ def _raw_launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_
                 images: list[str] | None = None, add_dirs: list[str] | None = None, role: str = "work",
                 compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False,
                 repo: str | None = None, wake_targets: tuple[str, ...] | list[str] = (),
-                stream_events: bool = False, fork_session: bool = False, *, use_raw_env: bool = False) -> str:
+                stream_events: bool = False, fork_session: bool = False,
+                gardener_run_id: int | None = None, gardener_force: bool = False,
+                *, use_raw_env: bool = False) -> str:
     """Start the agent (agent = a repo's agent settings, see resolve()) in cwd with the prompt on stdin, detached;
     returns the handle "<pid> <log>". setup (a repo's worktree setup script) runs first in the same wrapper; its
     failure is logged, the agent still runs. resume = a session id of the same tool to continue. split_stderr
@@ -381,7 +383,7 @@ def _raw_launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_
     parent_env = {k: v for k, v in os.environ.items()
                   if k not in ("ASANA_PAT", "TP_CHAT_ID", "TP_CHAT_TURN_ID", "TP_REVIEW_LOG",
                                "TP_GARDENER_LOG", "TP_GARDENER_HANDLE", "TP_GARDENER_STARTED_AT",
-                               "TP_GARDENER_RUN_ID", "TP_STREAM_EVENTS",
+                               "TP_GARDENER_RUN_ID", "TP_GARDENER_FORCE", "TP_STREAM_EVENTS",
                                "TP_WAKE_TARGETS", "TP_WAKE_DB", "TP_WAKE_PYTHON", "TP_WAKE_ROOT")}
     wake_env = {}
     if wake_targets:
@@ -407,6 +409,10 @@ def _raw_launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_
     if tag == "auto-gardener":
         env["TP_GARDENER_LOG"] = str(log)
         env["TP_GARDENER_STARTED_AT"] = datetime.fromtimestamp(started_ts, timezone.utc).isoformat(timespec="seconds")
+        if gardener_run_id is not None and not isinstance(gardener_run_id, bool) and gardener_run_id > 0:
+            env["TP_GARDENER_RUN_ID"] = str(gardener_run_id)
+        if gardener_force:
+            env["TP_GARDENER_FORCE"] = "1"
     if a["stream_events"]:
         env["TP_STREAM_EVENTS"] = "1"
     if repo_path:
@@ -424,19 +430,22 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
            images: list[str] | None = None, add_dirs: list[str] | None = None, role: str = "work",
            compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False,
            repo: str | None = None, wake_targets: tuple[str, ...] | list[str] = (),
-           stream_events: bool = False, fork_session: bool = False) -> str:
+           stream_events: bool = False, fork_session: bool = False,
+           gardener_run_id: int | None = None, gardener_force: bool = False) -> str:
     if (eff := active_effects()) is not None:
         return eff.agent.launch(
             cwd, prompt, tag, setup=setup, repo_path=repo_path, agent=agent, resume=resume,
             split_stderr=split_stderr, images=images, add_dirs=add_dirs, role=role, compact=compact,
             chat_turn=chat_turn, capture_final=capture_final, repo=repo, wake_targets=wake_targets,
             stream_events=stream_events, fork_session=fork_session,
+            gardener_run_id=gardener_run_id, gardener_force=gardener_force,
         )
     return _raw_launch(
         cwd, prompt, tag, setup=setup, repo_path=repo_path, agent=agent, resume=resume,
         split_stderr=split_stderr, images=images, add_dirs=add_dirs, role=role, compact=compact,
         chat_turn=chat_turn, capture_final=capture_final, repo=repo, wake_targets=wake_targets,
         stream_events=stream_events, fork_session=fork_session,
+        gardener_run_id=gardener_run_id, gardener_force=gardener_force,
     )
 
 
