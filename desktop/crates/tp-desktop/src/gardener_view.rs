@@ -3,7 +3,8 @@ use crate::settings_view::GlobalSettingsSection;
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
-    PendingInputSync, PillTone, format_relative_time, pill_badge, server_color_badge,
+    PendingInputSync, PillTone, format_relative_time, help_tip_badge, pill_badge,
+    server_color_badge,
     text_badge_size, text_secondary_size, toggle_switch, toggle_switch_disabled,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -339,33 +340,41 @@ pub fn render_gardener_view(
 
     let header = h_flex()
         .justify_between()
-        .items_start()
+        .items_center()
         .flex_wrap()
         .gap_3()
         .child(
-            v_flex()
-                .gap_1()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2p5()
-                        .child(
-                            div()
-                                .text_size(rems(1.25))
-                                .font_bold()
-                                .text_color(palette.text_main)
-                                .child("정원사"),
-                        )
-                        .when_some(active_profile, |row, p| {
-                            row.child(server_color_badge(&p.name, p.color, &palette))
-                        }),
-                )
+            h_flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
                 .child(
                     div()
-                        .text_size(text_secondary_size())
-                        .text_color(palette.text_muted)
-                        .child("레포별 반복 실수 분석, 제안 승인 게이트, 실행 기록, 리뷰 지적 현황을 한곳에서 관리해요."),
-                ),
+                        .text_size(rems(1.25))
+                        .font_bold()
+                        .text_color(palette.text_main)
+                        .child("정원사"),
+                )
+                .when_some(active_profile, |row, p| {
+                    row.child(server_color_badge(&p.name, p.color, &palette))
+                })
+                .when(data.is_some(), |row| {
+                    row.child(pill_badge(
+                        format!("활성 {active_repo_count}/{}", all_repos.len()),
+                        if active_repo_count > 0 {
+                            PillTone::Info
+                        } else {
+                            PillTone::Neutral
+                        },
+                        &palette,
+                        None,
+                    ))
+                })
+                .child(help_tip_badge(
+                    "garden-page-help",
+                    "레포별 반복 실수 분석, 제안 승인 게이트, 실행 기록, 리뷰 지적 현황을 관리해요.",
+                    &palette,
+                )),
         )
         .child(
             h_flex()
@@ -386,6 +395,24 @@ pub fn render_gardener_view(
                         this.toggle_gardener_global(!global_enabled, cx);
                     }),
                 ))
+                .when(data.is_some() && !global_enabled, |row| {
+                    row.child(
+                        div()
+                            .id("garden-global-off-badge")
+                            .tooltip(|window, cx| {
+                                Tooltip::new(
+                                    "전역 정원사(global.garden.enabled)가 꺼져 있어 정기 자동 분석은 돌지 않아요. 수동 분석 실행과 제안 승인/기각은 언제든 사용할 수 있어요.",
+                                )
+                                .build(window, cx)
+                            })
+                            .child(pill_badge(
+                                "정기 꺼짐 · 수동 가능",
+                                PillTone::Warning,
+                                &palette,
+                                None,
+                            )),
+                    )
+                })
                 .child(
                     Button::new("garden-global-settings-btn")
                         .icon(IconName::Settings)
@@ -546,20 +573,6 @@ pub fn render_gardener_view(
         .p_5()
         .gap_4()
         .child(header)
-        .when(data.is_some() && !global_enabled, |col| {
-            col.child(
-                div()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(palette.warning.s200)
-                    .bg(palette.warning.s50)
-                    .px_4()
-                    .py_2p5()
-                    .text_size(text_badge_size())
-                    .text_color(palette.warning.s800)
-                    .child("전역 정원사(global.garden.enabled)가 꺼져 있어 정기 자동 분석은 돌지 않아요. 수동 분석 실행과 제안 승인/기각은 언제든 사용할 수 있어요."),
-            )
-        })
         .when(unknown_repo, |col| {
             col.child(
                 h_flex()
@@ -699,8 +712,9 @@ fn render_repo_controls(
             .flex_wrap()
             .gap_2()
             .child(
-                v_flex()
-                    .gap_0p5()
+                h_flex()
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
                             .text_size(rems(1.0))
@@ -708,12 +722,12 @@ fn render_repo_controls(
                             .text_color(palette.text_main)
                             .child("레포별 상태 · 제어"),
                     )
-                    .child(
-                        div()
-                            .text_size(text_badge_size())
-                            .text_color(palette.text_muted)
-                            .child("레포별로 정원사를 켜거나 발행 모드를 바꾸고, 지금 분석 실행이나 /no-prose 감사를 시작할 수 있어요."),
-                    ),
+                    .child(pill_badge(
+                        format!("{}개", visible.len()),
+                        PillTone::Neutral,
+                        palette,
+                        None,
+                    )),
             )
             .when(!effective_repo.is_empty(), |row| {
                 row.child(
@@ -1323,8 +1337,9 @@ fn render_proposals_section(
             .flex_wrap()
             .gap_2()
             .child(
-                v_flex()
-                    .gap_0p5()
+                h_flex()
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
                             .text_size(rems(1.0))
@@ -1332,12 +1347,21 @@ fn render_proposals_section(
                             .text_color(palette.text_main)
                             .child("승인 대기 제안"),
                     )
-                    .child(
-                        div()
-                            .text_size(text_badge_size())
-                            .text_color(palette.text_muted)
-                            .child("propose 모드에서 정원사가 등록한 구조적 강제 장치 제안이에요. 승인하면 티켓이 발행됩니다."),
-                    ),
+                    .child(pill_badge(
+                        format!("{c_pending}건"),
+                        if c_pending > 0 {
+                            PillTone::Warning
+                        } else {
+                            PillTone::Neutral
+                        },
+                        palette,
+                        None,
+                    ))
+                    .child(help_tip_badge(
+                        "garden-proposals-help",
+                        "propose 모드에서 정원사가 등록한 구조적 강제 장치 제안이에요. 승인하면 티켓이 발행됩니다.",
+                        palette,
+                    )),
             )
             .child(filter_bar),
     );
@@ -1827,8 +1851,9 @@ fn render_recurrence_section(
     };
 
     let mut section = v_flex().gap_3().child(
-        v_flex()
-            .gap_0p5()
+        h_flex()
+            .items_center()
+            .gap_2()
             .child(
                 div()
                     .text_size(rems(1.0))
@@ -1836,14 +1861,19 @@ fn render_recurrence_section(
                     .text_color(palette.text_main)
                     .child("재발률 추적"),
             )
-            .child(
-                div()
-                    .text_size(text_badge_size())
-                    .text_color(palette.text_muted)
-                    .child(format!(
-                        "완료된 정원사 티켓(제안 승인·자동 발행) 기준으로 완료 전후 {window_days}일간 같은 유형(category)의 review_findings 재발 추이를 집계해요."
-                    )),
-            ),
+            .child(pill_badge(
+                format!("전후 {window_days}일"),
+                PillTone::Neutral,
+                palette,
+                None,
+            ))
+            .child(help_tip_badge(
+                "garden-recurrence-help",
+                format!(
+                    "완료된 정원사 티켓(제안 승인·자동 발행) 기준으로 완료 전후 {window_days}일간 같은 유형(category)의 review_findings 재발 추이를 집계해요."
+                ),
+                palette,
+            )),
     );
 
     if view.tickets.is_empty() {
@@ -2384,13 +2414,6 @@ fn render_history_section(
                 })),
         );
     }
-    status_row = status_row.child(
-        div()
-            .text_size(text_badge_size())
-            .text_color(palette.text_muted)
-            .child(format!("총 {total_runs}건")),
-    );
-
     let mut section = v_flex().w_full().min_w_0().gap_3().child(
         h_flex()
             .justify_between()
@@ -2398,8 +2421,9 @@ fn render_history_section(
             .flex_wrap()
             .gap_2()
             .child(
-                v_flex()
-                    .gap_0p5()
+                h_flex()
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
                             .text_size(rems(1.0))
@@ -2407,12 +2431,12 @@ fn render_history_section(
                             .text_color(palette.text_main)
                             .child("레포별 실행 기록"),
                     )
-                    .child(
-                        div()
-                            .text_size(text_badge_size())
-                            .text_color(palette.text_muted)
-                            .child("정기 및 수동 정원사 분석 결과와 실행 로그를 확인해요."),
-                    ),
+                    .child(pill_badge(
+                        format!("총 {total_runs}건"),
+                        PillTone::Neutral,
+                        palette,
+                        None,
+                    )),
             )
             .child(status_row),
     );

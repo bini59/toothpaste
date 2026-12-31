@@ -285,7 +285,24 @@ export function NotionSource({ projectId, value, repos, workTag, onChange }: {
         </div>
         {optionRow("tag", "태그", ["multi_select", "select"])}
         {optionRow("status", "상태", ["status", "select"])}
-        <p className="text-xs text-text-muted">해당 프로젝트에서 담당자·태그·상태 조건을 모두 만족하는 페이지를 가져와요. 태그 열에 <strong>{workTag}</strong>가 있고 작업 레포가 정해진 티켓이 자동 시작 대상이에요.</p>
+        <div className="space-y-1.5 rounded-lg border border-border bg-grey-50 p-2.5">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <Badge status="draft">담당자</Badge>
+            <span className="font-semibold text-text-muted" aria-hidden>+</span>
+            <Badge status="draft">태그</Badge>
+            <span className="font-semibold text-text-muted" aria-hidden>+</span>
+            <Badge status="draft">상태</Badge>
+            <span className="font-semibold text-text-muted" aria-hidden>→</span>
+            <Badge status="info">보드 동기화</Badge>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <Badge status="info">태그: {workTag}</Badge>
+            <span className="font-semibold text-text-muted" aria-hidden>+</span>
+            <Badge status="draft">작업 레포</Badge>
+            <span className="font-semibold text-text-muted" aria-hidden>→</span>
+            <Badge status="success">자동 시작</Badge>
+          </div>
+        </div>
       </fieldset>
       <NotionPreview key={JSON.stringify([projectId, value, repos, workTag])} projectId={projectId} value={value} repos={repos} />
       <div className="divide-y divide-border border-y border-border">

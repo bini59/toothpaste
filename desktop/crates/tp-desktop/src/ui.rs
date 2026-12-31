@@ -269,6 +269,30 @@ pub fn pill_badge(
         .into_any_element()
 }
 
+pub fn help_tip_badge(
+    id: impl Into<ElementId>,
+    tooltip_text: impl Into<String>,
+    palette: &TpPalette,
+) -> AnyElement {
+    let tip = tooltip_text.into();
+    h_flex()
+        .id(id)
+        .items_center()
+        .justify_center()
+        .size(rems(1.125))
+        .rounded_full()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.grey.s100)
+        .text_size(rems(0.6875))
+        .font_bold()
+        .text_color(palette.text_muted)
+        .cursor_default()
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .child("?")
+        .into_any_element()
+}
+
 pub fn server_color_badge(name: &str, color: ProfileColor, palette: &TpPalette) -> AnyElement {
     let tokens = profile_color_tokens(palette, color);
     h_flex()

@@ -240,8 +240,12 @@ export function RoutineDetail({ routineId, projects }: { routineId: string; proj
           </a>
         </div>
         {runs.length === 0 ? (
-          <Card className="p-6 text-center text-sm text-text-muted">
-            아직 실행된 이력이 없어요. 상단의 <strong>지금 실행</strong> 버튼으로 바로 테스트해 볼 수 있습니다.
+          <Card className="flex flex-col items-center gap-3 p-6 text-center">
+            <p className="text-sm text-text-muted">실행 이력이 없어요.</p>
+            <Button size="sm" variant="secondary" disabled={busy || routine.running} loading={busy} onClick={handleRunNow}>
+              <Play className="h-3.5 w-3.5" aria-hidden />
+              지금 실행
+            </Button>
           </Card>
         ) : (
           <Table head={["실행", "트리거", "상태", "시작 시각", "소요 시간", "요약", "상세"]}>

@@ -90,9 +90,6 @@ export function RoutineList({ projects }: { projects: Project[] | null }) {
               <Timer className="h-5 w-5" aria-hidden />
             </div>
             <h2 className="text-base font-bold text-text-main">등록된 자동화가 아직 없어요</h2>
-            <p className="text-sm text-text-muted">
-              정해진 주기마다 PR 점검, 이슈 요약, 테스트 확인을 수행하는 사용자 정의 자동화를 만들어 보세요.
-            </p>
             <a href="#automations/new" className="ui-button ui-button-md ui-button-primary mt-1">
               <Plus className="h-4 w-4" aria-hidden />
               새 자동화 만들기
